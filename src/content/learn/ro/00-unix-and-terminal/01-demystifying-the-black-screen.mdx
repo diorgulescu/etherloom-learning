@@ -1,0 +1,197 @@
+---
+title: "Fără teamă de ecranul negru — UNIX, Linux, BSD și diferențele față de Windows și macOS"
+subtitle: "De ce cursorul clipitor pare intimidant la început, de ce nu îți poți strica Mac-ul exersând în mașini virtuale Copy-on-Write, cum au evoluat BSD și Linux din UNIX și cum citești primul tău prompt."
+track: "00-unix-and-terminal"
+chapterOrder: 1
+difficulty: "Absolute Beginner"
+estimatedMinutes: 20
+linkedLabId: "lab-00-unix-terminal-sandbox"
+---
+
+import { UnderTheHood, EtherloomLabCard } from '../../../../components/interactive';
+
+## 1. De ce pare intimidant cursorul clipitor (și de ce reacția ta este perfect firească)
+
+Dacă ți-ai petrecut toți anii la calculator în interfețe grafice precum Windows Explorer sau macOS Finder, prima întâlnire cu o fereastră de terminal seamănă cu intrarea într-o cameră întunecată în care nimeni nu a aprins lumina. Nu există o bară de meniuri sus, nu apar explicații când miști mouse-ul, nu vezi niciun coș de reciclare în colț și niciun buton evident de **„Undo”**. În locul lor primești un dreptunghi tăcut și un cursor care clipește, așteptând parcă să știi deja pe de rost o parolă secretă.
+
+Mai mult, folclorul de pe internet a înconjurat linia de comandă cu o aură dramatică: povești despre o singură literă greșită care ar șterge tot laptopul într-o secundă. Dacă ai simțit vreodată o mică strângere de inimă când un tutorial îți spune *„deschide terminalul și rulează...”*, respiră liniștit. Reacția aceasta nu are nicio legătură cu talentul tehnic sau cu inteligența. Este răspunsul absolut normal al creierului uman în fața unei interfețe **fără repere vizuale imediate**.
+
+### Descoperire vizuală vs. compozabilitate
+
+Interfețele grafice (**GUI** — *Graphical User Interface*) și interfețele în linie de comandă (**CLI** — *Command-Line Interface*) au fost proiectate pentru două nevoi complet diferite:
+
+1. **Interfețele grafice optimizează descoperirea (*discoverability*)**: Chiar dacă deschizi pentru prima dată o aplicație nouă, poți da clic pe meniuri, recunoști pictogramele și descoperi singur ce *poate* face programul. Prețul plătit este că poți executa **doar** acțiunile pentru care autorul a desenat explicit un buton. Dacă trebuie să redenumești 400 de arhive, să verifici latența către 12 routere sau să extragi toate adresele IP care au generat erori dintr-un jurnal de 2 gigaocteți, datul din mouse devine epuizant sau imposibil.
+2. **Terminalul optimizează compozabilitatea, viteza și automatizarea**: În loc de butoane fixe, un sistem UNIX îți oferă un vocabular mic de „verbe” precise (`ls`, `cp`, `grep`, `sort`, `ping`, `tcpdump`) care citesc și scriu text simplu. Odată ce stăpânești douăzeci de astfel de comenzi, le poți îmbina ca pe niște piese LEGO în mii de combinații la care creatorii lor nici nu s-au gândit — iar aceeași linie de text poate fi salvată într-un script repetabil fără erori umane.
+
+### Plasa ta de siguranță Copy-on-Write în Etherloom
+
+Înainte să tastezi primul caracter în acest curs, merită să știi cel mai eliberator adevăr tehnic despre laboratorul tău din **Etherloom Studio**: **este fizic imposibil să îți strici Mac-ul — și nici măcar o mașină virtuală nu poate fi stricată ireversibil.**
+
+Fiecare nod Alpine Linux, FreeBSD, OpenBSD sau Debian pe care îl pornești în Etherloom rulează într-un proces QEMU neprivilegiat în spațiul utilizatorului (`userspace`, zero `sudo`, zero extensii de kernel pe macOS), folosind un **disc diferențial `Copy-on-Write` (`overlay .qcow2`)**. Imaginează-ți imaginea sistemului de operare de bază (*Golden Template*, blocată doar pentru citire cu permisiunea `0444`) ca pe o pagină de atlas acoperită cu o folie transparentă de calc:
+
+```text
+  ┌──────────────────────────────────────────────────────────────────┐
+  │  Sesiunea ta activă: overlays/node-alpine-box.qcow2              │
+  │  (Folia de calc — toate modificările și greșelile rămân DOAR aici)│
+  └───────────────────────────────┬──────────────────────────────────┘
+                                  │ Citește blocurile neschimbate din
+                                  ▼
+  ┌──────────────────────────────────────────────────────────────────┐
+  │  Șablonul de bază protejat: images/alpine-aarch64-base.qcow2     │
+  │  (Mod 0444 read-only — 100% intact, partajat de toate proiectele)│
+  └──────────────────────────────────────────────────────────────────┘
+```
+
+Chiar dacă ai șterge intenționat tot directorul `/etc` dintr-o mașină virtuală, fișierele tale personale de pe Mac sunt complet izolate și inaccesibile. Apeși un singur clic pe **Reset Disk** în Etherloom Studio; aplicația aruncă folia de calc mototolită, creează un fișier `.qcow2` proaspăt de 192 KB în câteva milisecunde, iar două secunde mai târziu sistemul pornește impecabil, ca scos din cutie. Învățarea autentică cere curaj — aici ai voie să experimentezi fără nicio teamă!
+
+---
+
+## 2. Trei straturi adesea confundate: Terminal vs. `Shell` vs. `Kernel`
+
+În conversațiile de zi cu zi, mulți spun *„deschide terminalul”*, *„scrie în bash”* și *„rulează pe Linux”* ca și cum ar fi sinonime perfecte. Separarea lor clară în trei piese distincte îți luminează imediat modul în care funcționează orice sistem UNIX:
+
+```text
+  ┌─────────────────────────────────────────────────────────────────────┐
+  │ 1. EMULATORUL DE TERMINAL (Fereastra, fontul, tastatura și ecranul) │
+  │    macOS Terminal.app • iTerm2 • Ghostty • Consola xterm.js Etherloom│
+  └──────────────────┬───────────────────────────────────▲──────────────┘
+                     │ Taste apăsate ('l', 's', Enter)   │ Text și culori ANSI
+                     ▼                                   │
+  ┌─────────────────────────────────────────────────────────────────────┐
+  │ 2. SHELL-UL (Interpretorul de comenzi și limbajul de scripting)     │
+  │    POSIX sh • bash • zsh (implicit pe macOS) • ksh (OpenBSD) • fish │
+  └──────────────────┬───────────────────────────────────▲──────────────┘
+                     │ Apeluri de sistem: fork(), execve(), open(), read()
+                     ▼                                   │
+  ┌─────────────────────────────────────────────────────────────────────┐
+  │ 3. KERNELUL (Nucleul sistemului: memorie, discuri, stiva de rețea)  │
+  │    Linux Kernel • FreeBSD / OpenBSD / NetBSD Kernel • macOS XNU     │
+  └─────────────────────────────────────────────────────────────────────┘
+```
+
+1. **Emulatorul de terminal (Fereastra și tastatura)**: În anii 1970, un *terminal* era un echipament fizic de pe birou — precum celebrul monitor catodic DEC VT100 cu tastatură mecanică, legat printr-un cablu serial RS-232 de un minicalculator aflat într-o sală frigorifică. Astăzi, aplicația `Terminal.app` de pe Mac, `iTerm2` sau panoul serial integrat în Etherloom (`xterm.js` conectat la portul serial virtual `UART` din QEMU) este un **emulator de terminal**. El nu știe absolut nimic despre ce înseamnă `ls` sau `ping`! Singura lui misiune este să trimită tastele apăsate pe firul virtual și să deseneze caracterele primite înapoi pe ecran.
+2. **`Shell`-ul (Interpretorul de comenzi)**: La celălalt capăt al liniei seriale rulează un program obișnuit numit **`shell`** („înveliș”), botezat astfel deoarece îmbracă nucleul sistemului într-o interfață inteligibilă pentru om. Când tastezi `ls -la` și apeși `Enter`, `shell`-ul desparte linia în cuvinte, rezolvă prescurtările precum `~` sau `*.log`, găsește programul `/bin/ls` pe disc, îi cere kernelului să îl execute și apoi îți afișează un nou `prompt`. Cele mai întâlnite `shell`-uri respectă familia standardului **POSIX `sh`**:
+   - **`zsh`**: `Shell`-ul implicit pe versiunile moderne de **macOS**.
+   - **`bash` (*Bourne-Again Shell*)**: Standardul pe **Debian**, **Ubuntu** și majoritatea serverelor GNU/Linux.
+   - **`ash` (BusyBox `sh`)**: Interpretor POSIX ultra-compact și rapid din **Alpine Linux** și routerele **OpenWrt**.
+   - **`ksh` (*KornShell*) / `sh`**: Interpretoare curate și robuste preinstalate în **OpenBSD**, **NetBSD** și **FreeBSD**.
+3. **`Kernel`-ul (Camera motoarelor)**: Sub toate programele și `shell`-urile rulează **kernelul** — nucleul privilegiat al sistemului de operare care rămâne în memoria RAM de la pornire până la oprire. Nicio comandă nu atinge direct SSD-ul, memoria fizică sau placa de rețea VirtIO; orice operațiune trece prin **apeluri de sistem** (`system calls`: `open`, `read`, `write`, `socket`, `sendto`) verificate strict de kernel.
+
+<UnderTheHood title="Ce se întâmplă în culise când apeși o tastă în consola Etherloom?">
+  Când apeși tasta `p` în consola serială a unei mașini virtuale din Etherloom, `xterm.js` trimite octetul ASCII `0x70` către motorul Rust al aplicației, care îl scrie în portul serial emulat de QEMU (`ttyAMA0` pe arhitectura ARM64 sau `ttyS0` / `com0` pe x86 și OpenBSD). În interiorul kernelului mașinii virtuale, o componentă numită **disciplina de linie TTY (`termios`)** interceptează octetul *înainte* ca `shell`-ul să îl primească: dacă apeși `Backspace` sau combinația `Ctrl+C`, driverul TTY din kernel șterge caracterul sau trimite instantaneu semnalul de întrerupere (`SIGINT`) către procesul activ! Abia când un program citește din dispozitivul său terminal (`/dev/tty` sau pseudoterminalul `/dev/pts/0` în cazul unei conexiuni SSH) primește șirul de octeți procesați.
+</UnderTheHood>
+
+---
+
+## 3. Arborele genealogic fără mitologie: UNIX → BSD vs. Linux
+
+De ce include biblioteca Etherloom atât **Alpine Linux**, **Debian** și **OpenWrt**, cât și **FreeBSD**, **OpenBSD**, **NetBSD** sau **Plan 9 (`9front`)**, în loc să se limiteze la o singură distribuție Linux? Pentru că infrastructura modernă a Internetului se sprijină pe două ramuri majore, deschise și complementare ale familiei **UNIX** — iar înțelegerea diferenței dintre ele face ca toate comenzile din modulele următoare să capete o logică limpede.
+
+În **1969**, Ken Thompson, Dennis Ritchie, Douglas McIlroy și colegii lor de la **AT&T Bell Labs** au creat sistemul **UNIX** (și au inventat limbajul **C** pentru a-i rescrie kernelul într-o formă portabilă). Deoarece legislația antimonopol de atunci interzicea companiei telefonice AT&T să vândă software comercial, Bell Labs a oferit codul sursă UNIX universităților — în special **Universității din California, Berkeley**.
+
+### Ramura 1: Familia BSD (`FreeBSD`, `OpenBSD`, `NetBSD`) — Un sistem de operare unitar
+
+La UC Berkeley, grupul de cercetare CSRG a dezvoltat **Berkeley Software Distribution (`BSD`)**. Un detaliu istoric esențial pentru acest curs: **prima stivă TCP/IP de largă răspândire și interfața `socket()` folosită astăzi de fiecare telefon, laptop și router de pe planetă au fost scrise pentru 4.2BSD!** La începutul anilor 1990 (`4.4BSD-Lite`), din această moștenire s-au desprins trei proiecte open-source cu personalități bine conturate:
+
+- **FreeBSD**: Proiectat pentru performanță maximă în rețea, arhitectură curată, sistemul de fișiere `ZFS`, containere cu stivă de rețea dedicată (`VNET jails`) și stabilitate la scară uriașă (stă la baza serverelor video globale Netflix Open Connect, a sistemului Junos de pe routerele Juniper și a firewall-urilor pfSense/OPNsense).
+- **OpenBSD**: Dedicat fără compromisuri **securității proactive, auditului riguros al codului și criptografiei**. Echipa OpenBSD a creat și întreține **`OpenSSH`** (prezent pe aproape fiecare server și Mac din lume), firewall-ul cu stare **`pf`**, protocolul de redundanță **`CARP`**, **`OpenBGPD`** și utilitarul minimalist **`doas`**.
+- **NetBSD**: Celebru pentru portabilitate și claritatea codului (*„Of course it runs NetBSD”*), oferind propriul filtru modern de pachete (`NPF`) și rulând pe zeci de arhitecturi hardware.
+
+**Trăsătura definitorie BSD**: Fiecare sistem BSD este dezvoltat într-un **singur depozit de cod** ca **un sistem de operare complet și unitar** — atât kernelul, cât și toate uneltele de bază din spațiul utilizatorului (`ifconfig`, `ls`, `ps`, `vi`, `pfctl`, paginile de manual `man`) sunt proiectate, testate și lansate împreună de aceeași echipă.
+
+### Ramura 2: Linux („Distribuțiile”) — Un kernel + componente asamblate
+
+În **1991**, studentul finlandez **Linus Torvalds** a scris de la zero un **kernel** open-source compatibil UNIX (`Linux`) și l-a combinat cu utilitarele în linie de comandă (`ls`, `cp`, `grep`, `bash`, `gcc`) create deja de **Proiectul GNU**.
+
+**Trăsătura definitorie Linux**: În sens strict tehnic, „Linux” desemnează **doar kernelul**. Pentru a forma un sistem complet, o **distribuție Linux (*distro*)** asamblează kernelul Linux cu o bibliotecă C, utilitare de bază, un gestionar de servicii și un gestionar de pachete:
+
+- **Debian / Ubuntu**: Îmbină kernelul Linux cu suita bogată **GNU Coreutils**, biblioteca `glibc`, `systemd` și gestionarul `apt` (pachete `.deb`) — excelente pentru stații de lucru și analize de securitate cu zeci de unelte Python/C.
+- **Alpine Linux și OpenWrt**: Îmbină kernelul Linux cu biblioteca suplă **`musl`** și **`BusyBox`** (care împachetează `sh`, `ls`, `grep`, `vi`, `awk` și `nc` într-un singur executabil de aproximativ `1 MB`!). Acesta este motivul pentru care un nod Alpine Linux în Etherloom pornește în **mai puțin de 2 secunde** consumând doar `128–256 MB` RAM.
+
+---
+
+## 4. Diferențele față de Windows — și surpriza ascunsă în macOS!
+
+Dacă vii din lumea Windows (sau ai folosit macOS doar din Finder), cinci reguli arhitecturale explică aproape toate diferențele care îi surprind inițial pe începători:
+
+| Concept uzual | Windows (`cmd` / Explorer) | Familia UNIX (Linux, BSD și macOS sub capotă) |
+| :--- | :--- | :--- |
+| **Rădăcina discurilor** | Câte o literă separată per partiție: `C:\`, `D:\`, `E:\` | **Un singur arbore de directoare unificat** pornit din `/` (un SSD extern apare montat într-un director ca `/mnt/usb` sau `/Volumes/T7`) |
+| **Separatorul din căi** | Backslash `\` (`C:\Users\alex\note.txt`) | **Slash normal `/`** (`/home/alex/note.txt` — exact ca în adresele web `https://.../...`!) |
+| **Majuscule vs. minuscule** | Nu diferențiază la deschidere (`Nota.txt` == `nota.txt`) | **Strict sensibil la majuscule (`case-sensitive`)** pe Linux/BSD (`Reguli.conf` și `reguli.conf` sunt două fișiere complet diferite; `ls -l` != `ls -L`!) |
+| **Extensiile fișierelor** | `.exe`, `.bat`, `.txt` dictează comportamentul sistemului | **Extensiile sunt doar convenții vizuale**: execuția depinde de bitul de permisiune (`chmod +x`) și de primii octeți din fișier (`#!/bin/sh`) |
+| **Configurarea sistemului** | Baza de date binară **Registry** (`regedit`) și casete grafice | **Fișiere text simple (UTF-8/ASCII)** în `/etc/`, ușor de citit, căutat, salvat în Git și copiat |
+
+### Surpriza din macOS: Folosești deja un sistem UNIX certificat, înrudit cu BSD!
+
+Dacă rulezi Etherloom pe un MacBook sau Mac mini, iată surpriza care schimbă imediat perspectiva: **macOS nu este „vag inspirat din UNIX” — macOS ESTE un sistem UNIX certificat oficial (`UNIX 03`), al cărui fundament (`Darwin` / kernelul `XNU` și utilitarele de linie de comandă) provine direct din FreeBSD și Mach!**
+
+Interfața grafică Apple (**Aqua** și **Finder**) ascunde în mod intenționat directoarele de sistem (`/bin`, `/etc`, `/usr`, `/var`) pentru a păstra ecranul ordonat, arătându-ți doar `/Applications` și `/Users`. În secunda în care deschizi `Terminal.app` pe propriul tău Mac și scrii `uname -a` sau `ls /etc`, interacționezi cu un văr autentic al mașinilor virtuale FreeBSD și OpenBSD din Etherloom!
+
+---
+
+## 5. Anatomia unui `Prompt` și primele tale comenzi fără stres
+
+După ce o mașină virtuală pornește și te autentifici, `shell`-ul te întâmpină cu un **`prompt`**. Nu îl privi ca pe un text decorativ — citește-l ca pe bordul unui avion, fiindcă îți arată permanent **cine ești**, **pe ce mașină te afli**, **în ce director lucrezi** și **ce nivel de privilegii ai**:
+
+```text
+  alex@alpine-box:/var/log$ ls -la /etc
+  ──┬─ ────┬───── ───┬────┬ ─┬ ──┬─ ──┬─
+    │      │         │    │  │   │    └── Argumentul (calea sau ținta asupra căreia acționează comanda)
+    │      │         │    │  │   └─────── Opțiuni scurte / flags (-l detalii + -a include fișierele ascunse)
+    │      │         │    │  └─────────── Comanda (verbul / programul executat)
+    │      │         │    └────────────── '$' = Utilizator obișnuit  |  '#' = Superutilizatorul root!
+    │      │         └─────────────────── Directorul curent de lucru ('~' înseamnă directorul personal Home)
+    │      └───────────────────────────── Numele mașinii (esențial când ai 5 console deschise simultan!)
+    └──────────────────────────────────── Utilizatorul autentificat în această sesiune
+```
+
+Uită-te cu atenție la ultimul simbol dinaintea cursorului — **`$` față de `#`**:
+- **`$` (Dolar — sau `%` în `zsh`/`csh`)**: Lucrezi ca **utilizator obișnuit neprivilegiat**. Nu poți modifica din greșeală fișierele vitale ale sistemului sau regulile de firewall.
+- **`#` (Diez)**: Lucrezi ca **`root` (`UID 0`, administratorul suprem UNIX)**. În mașinile virtuale izolate din Etherloom (`alpine-box`, `freebsd-box`, `pf-gw`), lucrăm adesea direct cu `#` deoarece configurarea adreselor IP, a tabelelor de rutare și captura de pachete necesită privilegii de sistem — iar discul diferențial `Copy-on-Write` ne protejează complet.
+
+### Primele șase comenzi de orientare, față în față
+
+Aproape orice comandă UNIX urmează același tipar gramatical simplu: **`comandă  [-opțiuni]  [argumente]`**, despărțite prin spații. Observă că opțiunile scurte precum `-l -a` pot fi aproape mereu lipite sub forma `-la`. Să rulăm primele șase comenzi inofensive pe **Alpine Linux** și pe **FreeBSD**:
+
+```sh node=node-alpine-box title="Primele comenzi de orientare pe Alpine Linux"
+# 1. Cine sunt și cu ce mașină / kernel stau de vorbă?
+whoami
+hostname
+uname -a
+
+# 2. În ce director mă aflu acum și ce fișiere se găsesc în rădăcina /?
+pwd
+ls -la /
+
+# 3. Cere un rezumat rapid al opțiunilor acceptate de o comandă:
+ls --help | head -n 12
+```
+
+```sh node=node-freebsd-box title="Aceeași orientare + citirea manualului integrat pe FreeBSD"
+whoami
+uname -srp
+date
+
+# Deschide pagina oficială de manual pentru comanda 'ls' (funcționează 100% offline!):
+man ls
+```
+
+### Cum citești paginile `man` fără să te rătăcești + patru scurtături salvatoare
+
+Pe sistemele BSD (și pe macOS!), `ls --help` afișează uneori o eroare de opțiune necunoscută, deoarece utilitarele BSD clasice oferă documentație completă prin sistemul **paginilor de manual (`man <comandă>`)**, în timp ce imaginile minimaliste Alpine omit implicit manualele pentru a ocupa doar `58 MB`, oferind în schimb `--help`. Ori de câte ori deschizi `man ls` sau `man ifconfig`, ai nevoie de **doar trei taste** pentru a naviga relaxat:
+
+- **`Space` / săgețile `Sus` și `Jos`**: Derulezi cu o pagină întreagă sau rând cu rând.
+- **`/cuvânt` + `Enter`**: Cauți înainte în manual (de exemplu, tastează `/-a` urmat de `Enter` pentru a sări direct la explicația opțiunii `-a`; apasă `n` pentru următoarea apariție).
+- **`q`**: **Ieși imediat (`Quit`)** din manual și revii curat la `prompt`!
+
+În încheiere, deprinde chiar de astăzi aceste **patru scurtături de tastatură** — niciun inginer experimentat nu tastează manual nume lungi de fișiere de la cap la coadă:
+
+1. **`Tab` (Completare automată)**: Scrie `ls /et` și apasă **`Tab`** — `shell`-ul completează instantaneu `/etc/` fără greșeli de tastare! Apasă `Tab` de două ori rapid pentru a vedea toate variantele posibile.
+2. **Săgețile `Sus` / `Jos` (Istoricul comenzilor)**: Readuci pe ecran comenzile rulate anterior pentru a modifica o cifră și a apăsa din nou `Enter`.
+3. **`Ctrl+C` (Oprire / Anulare în siguranță)**: Ai pornit un `ping 10.0.0.20` care nu se mai oprește sau ai scris pe jumătate o comandă încurcată? Apasă **`Ctrl+C`** (tasta *Control*, nu `Cmd+C`!). Trimite semnalul de întrerupere (`SIGINT`) și îți oferă pe loc un `prompt` proaspăt.
+4. **`Ctrl+L` (sau comanda `clear`)**: Curăță ecranul aglomerat al terminalului fără a opri nimic și fără a șterge istoricul.
+
+<EtherloomLabCard labId="lab-00-unix-terminal-sandbox" />
+
+În capitolul următor vom păși prin poarta rădăcinii `/` și vom descoperi de ce cea mai celebră idee din arhitectura UNIX — ***„Totul este un fișier”*** — face ca navigarea prin directoare, dispozitive și permisiuni pe Linux și BSD să fie surprinzător de logică.

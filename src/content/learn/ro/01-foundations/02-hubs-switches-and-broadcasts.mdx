@@ -1,0 +1,184 @@
+---
+title: "Medii partajate vs. comutare L2 și învățarea adreselor MAC"
+subtitle: "De ce hub-urile Layer 1 expun orice conversație privată, cum își construiește singur un switch IEEE 802.1D tabela de adrese MAC și în ce situații chiar și cadrele unicast inundă porturile."
+track: "01-foundations"
+chapterOrder: 2
+difficulty: "Beginner"
+estimatedMinutes: 22
+linkedLabId: "01-ethernet-hubs-switches-arp"
+---
+
+import { PacketXRay, UnderTheHood, EtherloomLabCard } from '../../../../components/interactive';
+
+## 1. Megafonul din tavan vs. recepționerul atent
+
+În Capitolul 1.1 am legat direct două calculatoare printr-un cablu punct-la-punct. Soluția funcționează impecabil pentru două noduri — până în ziua în care în birou apar al treilea, al patrulea și al douăzecilea sistem. Nu poți lipi douăzeci de fire de cupru într-un nod fizic fără să distrugi impedanța electrică a semnalului, așa că ai nevoie de un echipament central de interconectare.
+
+De-a lungul istoriei rețelelor Ethernet au existat două cutii metalice cu porturi RJ-45 care arată aproape identic pe exterior, dar funcționează radical diferit pe interior:
+
+1. **Hub-ul Layer 1 (repetor multi-port)**: Imaginează-ți patru colegi într-o sală fără pereți despărțitori, unde singurul mod de a vorbi este printr-un megafon montat în tavan. Când Alice (`h1`) îi șoptește o parolă lui Bob (`h2`), megafonul redă vocea ei în toată încăperea. Mihai (`h3`), așezat liniștit în colț, aude fiecare cuvânt. Mai rău, dacă Mihai încearcă să vorbească exact în secunda în care vorbește Alice, vocile lor se suprapun într-un zgomot indescifrabil (**coliziune**), obligându-i pe toți să se oprească, să aștepte un interval aleatoriu și să reîncerce.
+2. **Switch-ul Layer 2 (punte cu învățare IEEE `802.1D`)**: Înlocuiește acum megafonul cu un recepționer rapid și tăcut, așezat în fața unor tuburi pneumatice numerotate (`p1`, `p2`, `p3`, `p4`). Luni dimineață, la ora 09:00, carnețelul recepționerului este **complet gol** — nimeni nu a configurat manual cine stă în capătul fiecărui tub! Dar în clipa în care un plic intră prin tubul `p1` având pe spate mențiunea `Expeditor: Alice`, recepționerul își notează o linie: *„`Alice` se află pe portul `p1`.”* Fără nicio comandă de configurare, switch-ul cartografiază singur întreaga rețea în câteva secunde și livrează mesajele private exclusiv pe portul destinatarului.
+
+Înțelegerea exactă a regulilor după care funcționează acel carnețel — inclusiv cronometrul de expirare, **inundarea unicastului necunoscut (`Unknown Unicast Flooding`)** și motivul pentru care o buclă accidentală de cablu poate bloca instantaneu o clădire întreagă — reprezintă temelia ingineriei și securității de Nivel 2.
+
+---
+
+## 2. Hub vs. Switch: domenii de coliziune, domenii de broadcast și învățarea MAC
+
+Compară ce se petrece în motorul `PacketFabric` din **Etherloom** atunci când nodul `h1` (`52:54:00:10:01:01`) trimite un cadru unicast către `h2` (`52:54:00:10:01:02`), în timp ce nodul martor `h3` (`52:54:00:10:01:03`) stă conectat pe portul `p3`:
+
+```text
+  SCENARIUL A: HUB LAYER 1 (hub-1)                SCENARIUL B: SWITCH LAYER 2 (sw-1, după învățare)
+  ┌──────────────┐                                ┌──────────────┐  Tabela MAC (expirare 300s):
+  │ h1 (..:01:01)│──p1─┐                          │ h1 (..:01:01)│──p1─┐  52:54:00:10:01:01 ──▶ p1
+  └──────────────┘     │    ┌──────────────┐      └──────────────┘     │  52:54:00:10:01:02 ──▶ p2
+  ┌──────────────┐     ├───▶│    hub-1     │      ┌──────────────┐     ▼
+  │ h2 (..:01:02)│◀─p2─┤    │ Copiază orb  │      │ h2 (..:01:02)│◀─p2─[ sw-1 ] (Trimite DOAR pe p2!)
+  └──────────────┘     │    │ biții pe p2  │      └──────────────┘     │
+  ┌──────────────┐     ▼    │ ȘI pe p3     │      ┌──────────────┐     ✗  Zero cadre ies pe p3!
+  │ h3 (..:01:03)│◀─p3─┘    └──────────────┘      │ h3 (..:01:03)│  p3─┘  (Firul lui h3 rămâne mut)
+  └──────────────┘  EXPUS!                        └──────────────┘
+```
+
+### 2.1 De ce un hub L1 inundă tot traficul și provoacă coliziuni
+
+Un **hub Layer 1** nu înțelege conceptul de cadru Ethernet, adresă MAC sau `EtherType`. La nivel fizic, el regenerează semnalul sosit pe un port și îl difuzează identic pe **toate celelalte porturi**.
+
+Această simplitate electrică are două consecințe directe:
+- **Zero confidențialitate pe fir**: Fiecare sistem conectat la un hub primește toate cadrele unicast schimbate de vecinii săi. În regim obișnuit, placa de rețea a lui `h3` citește `MAC Destinație = 52:54:00:10:01:02`, observă că nu îi aparține (`..:01:03`) și ignoră cadrul. Dar imediat ce pornești `tcpdump` sau Wireshark pe `h3`, placa trece în **mod promiscuu (`Promiscuous Mode`)** — predând kernelului absolut orice cadru trece pe cablu, inclusiv sesiuni HTTP necriptate, parole în clar sau interogări DNS ale colegilor!
+- **Un singur domeniu de coliziune**: Pe cabluri fizice în regim *half-duplex*, două gazde conectate la un hub nu pot transmite simultan fără să suprapună semnalele electrice (**`CSMA/CD`** — *Carrier Sense Multiple Access with Collision Detection*). Toate porturile unui hub împart **același domeniu de coliziune** și aceeași lățime de bandă.
+
+Ethernet-ul comutat modern funcționează în regim **Full-Duplex** pe perechi separate de fire pentru transmisie (`TX`) și recepție (`RX`) între fiecare nod și portul său de switch. Astfel, fiecare port de switch formează propriul micro-segment fără coliziuni — `h1` și `h2` pot transmite simultan la viteza maximă a liniei! Totuși, până când nu segmentezi rețeaua prin VLAN-uri (în Modulul 02), toate porturile unui switch partajează în continuare **un singur domeniu de difuzare (`Broadcast Domain`)**: orice cadru trimis către `ff:ff:ff:ff:ff:ff` va ajunge pe toate porturile switch-ului.
+
+### 2.2 Algoritmul switch-ului IEEE `802.1D`: două reguli deterministe
+
+Cum descoperă un switch ce adresă MAC se află pe fiecare port fără ca administratorul să configureze nimic? Orice punte IEEE `802.1D` — de la un switch de birou până la un șasiu din centrul de date și `L2SwitchCore` din Etherloom — aplică **exact doi pași independenți** pentru fiecare cadru Ethernet II sosit:
+
+#### Pasul 1 — Învățarea la intrare din `MAC Sursă` (`octeții 6..11`)
+
+Când un cadru intră pe portul `port_intrare` (să spunem `p1`), switch-ul inspectează **exclusiv adresa MAC sursă** (`octeții 6..11`):
+1. Verifică bitul `I/G` (`src_mac[0] & 0x01 == 0`) pentru a se asigura că expeditorul este o adresă unicast validă (o adresă de broadcast nu poate reprezenta niciodată locația fizică a unei gazde).
+2. Înregistrează perechea `(mac_sursa → port_intrare)` în **tabela de adrese MAC** (numită în software **FDB** — *Forwarding Database*, iar în switch-urile hardware **tabelă CAM** — *Content-Addressable Memory*) și resetează cronometrul de expirare la **`300` de secunde** (`5` minute).
+
+Observă două consecințe fundamentale ale Pasului 1:
+- **Un switch NU învață niciodată din adresa MAC destinație!** Cât timp `h2` nu a emis măcar un singur cadru, switch-ul nu are de unde să știe că `h2` este pe `p2`, chiar dacă `h1` trimite zece cadre *către* `h2`.
+- **Mobilitate instantanee a cablurilor (`MAC Move`)**: Dacă scoți cablul lui `h1` din portul `p1` și îl muți în `p5`, primul cadru emis de `h1` intră pe `p5` și suprascrie pe loc înregistrarea în `52:54:00:10:01:01 → p5`! Iar dacă `h1` este oprit definitiv, după `300` de secunde de tăcere intrarea expiră automat din tabelă.
+
+Reexaminează poziția primilor 12 octeți în `<PacketXRay />` — aceste două adrese MAC reprezintă tot ceea ce citește vreodată un switch pur de Nivel 2:
+
+<PacketXRay protocol="ethernet" defaultField="src_mac" />
+
+#### Pasul 2 — Decizia de comutare la ieșire după `MAC Destinație` (`octeții 0..5`)
+
+Apoi switch-ul citește **exclusiv adresa MAC destinație** (`octeții 0..5`) și alege una dintre cele trei acțiuni posibile (respectând întotdeauna regula **Split-Horizon**: *un cadru nu este retrimis niciodată înapoi pe portul exact pe care tocmai a intrat!*):
+
+| Condiția adresei `MAC Destinație` | Acțiunea switch-ului | Ajunge cadrul pe firul martorului `h3` (`p3`)? |
+| :--- | :--- | :--- |
+| **1. Broadcast (`ff:ff:ff:ff:ff:ff`) sau Multicast (`dst_mac[0] & 1 == 1`)** | **Inundare (`Flood`)** pe toate porturile active, cu excepția `port_intrare`. | **Da** — toate porturile din domeniul de broadcast îl primesc. |
+| **2. Unicast necunoscut (`dst_mac` este unicast, dar lipsește din tabela MAC)** | **Inundare unicast necunoscut (`Unknown Unicast Flood`)** pe toate celelalte porturi active. | **Da!** Până când ținta răspunde prima oară, switch-ul inundă cadrul ca să nu-l piardă. |
+| **3. Unicast cunoscut (`dst_mac` există în tabela MAC pe `port_țintă`)** | Dacă `port_țintă == port_intrare`, ignoră; altfel **trimite strict pe `port_țintă`**. | **Nu (`0` cadre)** — izolare completă a traficului unicast! |
+
+Privește cu atenție Rândul 2 (**Inundarea unicastului necunoscut**)! Mulți începători presupun că *„pe un switch, cadrele unicast nu sunt inundate niciodată.”* Fals! Imaginează-ți că `h1` încă mai păstrează adresa MAC a lui `h2` în cache-ul său ARP local, dar switch-ul a fost repornit (sau intrarea a expirat după `300` de secunde de liniște). Primul cadru unicast trimis de `h1` către `52:54:00:10:01:02` este un **unicast necunoscut** pentru switch — deci `sw-1` îl inundă atât pe `p2`, cât și pe `p3`! Câteva microsecunde mai târziu, când `h2` trimite răspunsul pe `p2`, `sw-1` învață `h2 → p2`, iar de la al doilea cadru încolo firul lui `h3` redevine complet mut!
+
+### 2.3 Invariantul de aur la Nivelul 2: switch-ul NU rescrie adresele MAC
+
+O întrebare clasică la interviurile tehnice: *Când `h1` trimite un pachet către `h2` prin switch-ul `sw-1`, își trece `sw-1` propria adresă MAC în antetul Ethernet?*
+
+**Niciodată!** Un switch pur de Nivel 2 este complet transparent pe fir: porturile sale nici măcar nu au nevoie de adrese MAC proprii pentru a comuta trafic (switch-urile cu management au o adresă MAC doar pentru interfața lor administrativă SSH/Web). Pe porturi neetichetate, cei 14 octeți ai antetului Ethernet II care ies pe `p2` sunt **identici bit cu bit** cu cei care au intrat pe `p1`. Doar un **router de Nivel 3** (Capitolul 1.4) rescrie adresele MAC la fiecare salt!
+
+### 2.4 De ce o buclă de Nivel 2 blochează întreaga rețea (`Broadcast Storm`)
+
+Ce se întâmplă dacă cineva conectează din greșeală ambele capete ale unui cablu în porturile `p4` și `p5` ale aceluiași switch — sau leagă două switch-uri prin două cabluri paralele fără **Spanning Tree Protocol (`STP`)**?
+
+Verifică din nou antetul Ethernet II: **la Nivelul 2 NU există niciun câmp `TTL` (contor de hop-uri)!**
+1. `h1` emite un singur cadru ARP broadcast inofensiv (`ff:ff:ff:ff:ff:ff`).
+2. Switch-ul A îl inundă pe ambele cabluri către Switch-ul B.
+3. Switch-ul B primește două copii — fiecare pe alt port — și inundă fiecare copie înapoi pe celălalt cablu către Switch-ul A, suprascriind haotic intrarea MAC a lui `h1` de mii de ori pe secundă (*MAC flapping*).
+4. În câteva milisecunde, mii de duplicate nemuritoare saturează `100%` din capacitatea porturilor și blochează procesoarele tuturor gazdelor prin întreruperi continue (**furtună de difuzare / `broadcast storm`**). Din acest motiv, switch-urile reale rulează `RSTP` (`802.1w`) pentru a bloca logic căile redundante, iar `PacketFabric`-ul din Etherloom include o limită internă de siguranță (`MAX_INTERNAL_HOPS = 16`).
+
+---
+
+## 3. Sub capotă: memoria hardware CAM, punțile din kernel și modul promiscuu
+
+<UnderTheHood title="Cum funcționează L2SwitchCore (fabric.rs) în Etherloom față de memoria siliciu CAM dintr-un ASIC" tag="Rust PacketFabric & ASIC CAM">
+De ce numesc inginerii de rețea tabela MAC a unui switch **„tabelă CAM”**?
+
+Într-un switch fizic cu 48 de porturi de 10 Gbps, cipul trebuie să ia peste **70 de milioane de decizii de comutare pe secundă** — mult prea rapid pentru o căutare secvențială într-un procesor obișnuit. Cipurile ASIC stochează perechile `(VLAN_ID, MAC) → port` în **memorie adresabilă după conținut (`CAM — Content-Addressable Memory`)**: în loc să furnizezi o adresă de memorie și să primești datele, circuitul aplică electric cei 48 de biți ai adresei MAC pe toate liniile simultan și primește portul corespunzător într-un singur ciclu de ceas (`O(1)` în siliciu)! Esențial pentru securitate: memoria fizică CAM are o **capacitate finită fixă** (de pildă `8.192` sau `32.768` de adrese MAC) — limitare pe care o vom analiza practic în **Modulul 04 (`CAM Table Flooding`)**.
+
+În **Etherloom** (`src-tauri/src/fabric.rs`), structura `L2SwitchCore` implementează fidel automatul IEEE `802.1D` în Rust asincron peste `HashMap<[u8; 6], MacEntry>`, cu `DEFAULT_MAC_AGING_TTL = Duration::from_secs(300)`. La fiecare cadru procesat, `process_frame()` elimină intrările mai vechi de `300s`, învață `hdr.src_mac` și trimite instantaneu starea tabelei (`mac`, `port_id`, `age_ms`, `ttl_remaining_ms`, `frames_seen`) către insigna interactivă **MAC Table** de pe nodul `sw-1` din interfață!
+</UnderTheHood>
+
+<UnderTheHood title="Modul promiscuu (IFF_PROMISC): ce modifică de fapt tcpdump în driverul plăcii de rețea" tag="Filtre Hardware NIC">
+În funcționare normală, filtrul hardware al unei plăci de rețea acceptă doar trei tipuri de cadre: (1) unicast către propria adresă MAC, (2) broadcast `ff:ff:ff:ff:ff:ff` și (3) adresele multicast la care sistemul s-a abonat (precum grupurile IPv6 Neighbor Discovery). Orice alt cadru unicast rătăcit pe cablu este aruncat direct în cipul plăcii fără a întrerupe CPU-ul.
+
+Când lansezi `tcpdump -i eth0` (fără opțiunea `-p`), kernelul setează fanionul **`IFF_PROMISC`** (`promiscuity 1` în `ip -d link`), dezactivând filtrul hardware al plăcii pentru ca absolut *fiecare* cadru ajuns la mufa fizică să fie copiat către subsistemul de captură (`AF_PACKET` în Linux, `/dev/bpf` în BSD și macOS). Pe un **hub**, modul promiscuu vede întregul birou; pe un **switch** sănătos, vede doar propriul trafic, difuzările broadcast/multicast și eventualele cadre unicast necunoscute!
+</UnderTheHood>
+
+---
+
+## 4. Exemple CLI multi-OS: inspectarea tabelei MAC pe punți software
+
+Atunci când Linux, OpenWrt, FreeBSD sau OpenBSD acționează ca un switch software de Nivel 2 (de exemplu, unind mai multe porturi LAN într-un `bridge`), poți citi în timp real tabela de adrese MAC învățate direct din terminal.
+
+### 4.1 Pe Linux și OpenWrt (`bridge fdb show`)
+
+În Alpine, Debian și OpenWrt, utilitarul `bridge` din pachetul `iproute2` afișează baza de date de înaintare (**FDB**), portul asociat și numărul de secunde scurse de la ultimul cadru văzut:
+
+```sh os="Linux / OpenWrt" title="Creează un switch software cu 2 porturi și inspectează tabela FDB"
+# Creăm puntea L2 br0 și atașăm interfețele eth1 și eth2 ca porturi de switch
+ip link add name br0 type bridge
+ip link set dev eth1 master br0 up
+ip link set dev eth2 master br0 up
+ip link set dev br0 up
+
+# Afișăm adresele MAC învățate și contoarele de vârstă (used / updated)
+bridge -s fdb show br br0
+```
+
+```text
+52:54:00:10:01:01 dev eth1 master br0 used 00:04/00:04
+52:54:00:10:01:02 dev eth2 master br0 used 00:02/00:02
+33:33:00:00:00:01 dev br0 self permanent
+```
+
+*(Intrările marcate `permanent` aparțin interfețelor locale ale punții; intrările dinamice ale vecinilor expiră automat după `ageing_time`, implicit `30000` sutimi de secundă = `300` de secunde în `/sys/class/net/br0/bridge/ageing_time`!)*
+
+### 4.2 Pe OpenBSD și FreeBSD (`ifconfig bridge0 addr`)
+
+În familia BSD, switch-urile virtuale sunt interfețe `bridge(4)` administrate direct cu `ifconfig`:
+
+```sh os="OpenBSD" title="Inspectează adresele MAC învățate pe un bridge Layer 2 în OpenBSD"
+ifconfig bridge0 create
+ifconfig bridge0 add vio1 add vio2 up
+
+# Afișează tabela dinamică MAC -> port
+ifconfig bridge0 addr
+```
+
+```text
+52:54:00:10:01:01 vio1 1 flags=0<>
+52:54:00:10:01:02 vio2 1 flags=0<>
+```
+
+---
+
+## 5. Exercițiu practic pe fir în Etherloom: scurgeri pe Hub vs. izolare pe Switch
+
+Demonstrează acum practic diferența dintre inundarea de Nivel 1 și învățarea MAC de Nivel 2 în **Laboratorul 01**:
+
+<EtherloomLabCard labId="lab-01-hubs-switches-arp" />
+
+### Verifică singur pe fir
+
+1. **Partea A — Interceptarea traficului privat pe un Hub L1**:
+   - Lansează **Laboratorul 01** în Etherloom (`h1`, `h2` și `h3` pornesc conectate la **`hub-1`**) și configurează adresele `10.0.1.1/24`, `10.0.1.2/24` și `10.0.1.3/24`.
+   - Pornește **Record `.pcap`** (sau **Live Wireshark**) pe **firul martorului `h3` (`link-h3-hub`)** — fără să trimiți niciun pachet de pe `h3`!
+   - Transmite un mesaj TCP în clar de pe `h1` către `h2:9000` cu `nc`, apoi apasă **Stop & Dissect with `tcpflowy`** pe cablul lui `h3`. Vei vedea întregul flux TCP `h1 ↔ h2` reconstruit pe cablul lui `h3`!
+2. **Partea B — Mutarea cablurilor pe `sw-1` și urmărirea tabelei MAC**:
+   - Șterge cele trei cabluri din `hub-1` și trage cabluri noi de la `h1`, `h2` și `h3` către **`sw-1`** (`p1`, `p2`, `p3`).
+   - Dă clic pe insigna **MAC Table** de pe nodul `sw-1` și verifică faptul că pornește goală (**`0 MACs`**).
+   - Pornește **Live Wireshark** pe firul lui `h3`, rulează `ip neigh flush all && ping -c 3 10.0.1.2` pe `h1` și observă captura pe `h3`:
+     - Apare **un singur cadru**: `ARP Request` (`Dst = ff:ff:ff:ff:ff:ff`), deoarece switch-ul trebuie să inunde difuzările broadcast.
+     - Răspunsul `ARP Reply` unicast și toate cele `6` pachete ICMP Echo sunt **complet invizibile** pe firul lui `h3`!
+   - Redeschide insigna **MAC Table** pe `sw-1` și urmărește cum `52:54:00:10:01:01 → p1` și `52:54:00:10:01:02 → p2` numără invers secundele rămase din TTL-ul de `300s`!
+3. **Experiment bonus (Unicast necunoscut)**: Păstrează intrarea ARP activă pe `h1`, șterge și readaugă `sw-1` (astfel încât switch-ul își uită tabela MAC, dar `h1` știe încă MAC-ul lui `h2`) și rulează `ping -c 2 10.0.1.2` — vei surprinde pe firul lui `h3` **doar primul pachet ICMP unicast** (*Unknown Unicast Flood*), după care răspunsul lui `h2` reînvață portul `p2` și readuce liniștea pe `p3`!

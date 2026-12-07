@@ -1,0 +1,84 @@
+---
+title: "802.1Q VLAN Segmentation, Trunking & Inter-VLAN Routing on OpenWrt"
+subtitle: "Configure modern OpenWrt UCI bridge-vlan filtering, verify L2 broadcast isolation across VLANs 10 and 20, and dissect double-traversing 0x8100 tagged frames on a Router-on-a-Stick trunk."
+labId: "07-openwrt-8021q-vlans"
+number: 7
+difficulty: "Intermediate"
+estimatedMinutes: 30
+---
+
+## Node & Interface Addressing Table
+
+| Node | Guest OS | Interfaces | VLAN / IPv4 Role |
+| :--- | :--- | :--- | :--- |
+| `host-eng` (`node-host-eng`) | Alpine Linux (`aarch64`) | `eth0` (`52:54:00:70:10:10`) | Untagged **VLAN 10** • `10.10.10.10/24` (gw `.10.1`) |
+| `host-guest` (`node-host-guest`) | Alpine Linux (`aarch64`) | `eth0` (`52:54:00:70:20:20`) | Untagged **VLAN 20** • `10.10.20.20/24` (gw `.20.1`) |
+| `openwrt-sw1` (`node-openwrt-sw1`) | OpenWrt (`bridge-vlan`) | `eth0` (`10:u*`), `eth1` (`20:u*`), `eth2` (`10:t, 20:t`) | Managed `802.1Q` Switch (`br-sw`) |
+| `openwrt-rtr` (`node-openwrt-rtr`) | OpenWrt (`fw4` + Router) | `eth0.10` (`.10.1/24`), `eth0.20` (`.20.1/24`) | Router-on-a-Stick over `link-dot1q-trunk` |
+
+---
+
+## Step-by-Step Console Walkthrough
+
+### Step 1: Configure Untagged Endpoints (`VLAN 10` & `VLAN 20`)
+Notice neither workstation knows a VLAN exists—both send plain untagged Ethernet II frames:
+
+```sh node=node-host-eng title="Configure host-eng (10.10.10.10/24)"
+ip addr flush dev eth0
+ip addr add 10.10.10.10/24 dev eth0
+ip link set eth0 up
+ip route replace default via 10.10.10.1
+```
+
+```sh node=node-host-guest title="Configure host-guest (10.10.20.20/24)"
+ip addr flush dev eth0
+ip addr add 10.10.20.20/24 dev eth0
+ip link set eth0 up
+ip route replace default via 10.10.20.1
+```
+
+### Step 2: Configure Modern UCI `bridge-vlan` Filtering on `openwrt-sw1`
+
+```sh node=node-openwrt-sw1 title="Configure VLAN-aware bridge br-sw (eth0=10u*, eth1=20u*, eth2=10t/20t)"
+ip link add name br-sw type bridge vlan_filtering 1 2>/dev/null || true
+for p in eth0 eth1 eth2; do
+    ip addr flush dev $p
+    ip link set $p master br-sw
+    ip link set $p up
+done
+ip link set br-sw up
+bridge vlan del dev eth0 vid 1 2>/dev/null || true
+bridge vlan del dev eth1 vid 1 2>/dev/null || true
+bridge vlan del dev eth2 vid 1 2>/dev/null || true
+bridge vlan add dev eth0 vid 10 pvid untagged
+bridge vlan add dev eth1 vid 20 pvid untagged
+bridge vlan add dev eth2 vid 10
+bridge vlan add dev eth2 vid 20
+bridge vlan show
+```
+
+### Step 3: Configure Router-on-a-Stick Sub-Interfaces on `openwrt-rtr`
+Start **Record `.pcap`** on **`link-dot1q-trunk`** (`openwrt-sw1:eth2 ── openwrt-rtr:eth0`) and **`link-guest-access`**, then bring up `eth0.10` and `eth0.20`:
+
+```sh node=node-openwrt-rtr title="Create 802.1Q sub-interfaces eth0.10 & eth0.20 on openwrt-rtr"
+ip addr flush dev eth0
+ip link set eth0 up
+ip link add link eth0 name eth0.10 type vlan id 10
+ip link add link eth0 name eth0.20 type vlan id 20
+ip addr add 10.10.10.1/24 dev eth0.10
+ip addr add 10.10.20.1/24 dev eth0.20
+ip link set eth0.10 up
+ip link set eth0.20 up
+sysctl -w net.ipv4.ip_forward=1
+```
+
+```sh node=node-host-eng title="Test inter-VLAN routing across the 802.1Q trunk"
+ping -c 2 10.10.20.20
+```
+
+---
+
+## What to Look For in Wireshark & `tcpflowy`
+- **Wireshark Display Filters**: `vlan.id == 10 || vlan.id == 20` and `eth.type == 0x8100`.
+- **Broadcast Isolation Proof (`link-guest-access`)**: When `host-eng` broadcasts an `ARP Request` in VLAN 10, **zero** VLAN 10 broadcast frames leak onto `link-guest-access`!
+- **Double Trunk Traversal (`link-dot1q-trunk`)**: Every inter-VLAN ping crosses `link-dot1q-trunk` **twice**: first tagged `VID = 10` (`TTL = 64`) entering `openwrt-rtr:eth0.10`, and `0.2 ms` later tagged `VID = 20` (`TTL = 63`) returning out `eth0.20`!

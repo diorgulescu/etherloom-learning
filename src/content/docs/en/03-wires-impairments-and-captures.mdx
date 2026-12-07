@@ -1,0 +1,58 @@
+---
+title: "Virtual Wires, Link Impairments, Wireshark & tcpflowy"
+subtitle: "How the zero-root UDP PacketFabric switches raw Ethernet II & 802.1Q frames, injecting live latency/loss/cable cuts, streaming FIFO wiretaps to Wireshark, and dissecting TCP + 9P2000 flows."
+order: 3
+---
+
+import { UnderTheHood } from '../../../components/interactive';
+
+## 1. Inside the Zero-Root UDP `PacketFabric`
+
+Every cable you draw between two hollow **Ring-Jack** port handles on Etherloom's canvas is a real, virtualized Layer-1/Layer-2 Ethernet II link managed by Etherloom's async Rust **`PacketFabric` (`src-tauri/src/fabric.rs`)**:
+
+- **100% Loopback UDP Transport**: Each QEMU NIC connects via `-netdev socket,udp=127.0.0.1:<fabric_port>,localaddr=127.0.0.1:<vm_port>`. Raw Ethernet II frames—including **IEEE `802.1Q` (`0x8100`)**, **QinQ (`0x88a8`)**, and **`9,216`-byte Jumbo Frames**—cross `127.0.0.1` losslessly without touching your MacBook's physical `en0` Wi-Fi or requiring `sudo`.
+- **Four Built-In Zero-VM Network Appliances**:
+  1. **IEEE `802.1D` L2 Switch (`l2_switch`)**: Learns `(Src MAC → Port)` dynamically with aging timers and exposes a live clickable **MAC Table** badge right on the canvas card.
+  2. **Shared-Medium L1 Hub (`l1_hub`)**: Repeats every incoming frame out all other connected ports (used in **Lab 01** to contrast hub flooding against switched unicast privacy).
+  3. **Zero-Root Host NAT Gateway (`nat_gateway`)**: Translates guest `NAT44` / `NAT66` TCP, UDP, DNS (`:53` proxy), and ICMP pings out through unprivileged macOS user sockets—complete with live NAT session tables and wiretappable WAN frames!
+  4. **Dual-Stack DHCPv4/v6 + SLAAC Server (`dhcp_server`)**: Instant in-process appliance serving `DHCPv4 DORA`, `ICMPv6 Router Advertisements (SLAAC + RDNSS)`, and `DHCPv6 IA_NA` with zero extra VM RAM.
+
+---
+
+## 2. Simulating Real-World Link Impairments & Live Cable Cuts
+
+Select any virtual cable on the canvas (or open the **Link & Wiretap** inspector tab) to apply real-time physical impairments without restarting any VM:
+
+| Impairment Control | Range | Real-Time Effect on `PacketFabric` |
+| :--- | :--- | :--- |
+| **One-Way Latency (`ms`)** | `0 – 2,000 ms` | Holds each frame in an order-preserving Tokio delay queue (`80 ms` each way = `160 ms` RTT in **Lab 05**). |
+| **Jitter (`±ms`)** | `0 – 500 ms` | Adds realistic stochastic propagation variance around base latency. |
+| **Packet Loss (`%`)** | `0.0 – 100.0%` | Uniformly drops frames on the wire—triggering `3× Dup ACKs`, `SACK` blocks, Fast Retransmits, or RTO backoff! |
+| **Admin State / Cut Cable** | `Link Up` ↔ `Cut` | Simulates yanking an RJ45 / fiber patch cord (`Scissors` icon)—essential for testing **CARP + `pfsync` (`Lab 04`)** and **eBGP reconvergence (`Lab 08`)**! |
+
+---
+
+## 3. Wiretaps, Atomic `.pcap` Export & Live Wireshark (`mkfifo`)
+
+Click any virtual cable to launch simultaneous live streaming and lossless file recording—marked visually on the canvas by a glowing **ECG waveform badge** and live `REC MM:SS • pkts • KB` counter:
+
+1. **Live Wireshark (`mkfifo`)**: Etherloom creates `/tmp/etherloom/tap_<link_id>.pcap` as a POSIX named pipe, writes the `24`-byte `LINKTYPE_ETHERNET` global header, and launches `/Applications/Wireshark.app -k -i /tmp/etherloom/tap_<link_id>.pcap`—streaming frames in real time alongside active `.pcap` recording!
+2. **Three Zero-Truncation Stop Actions**:
+   - **Stop & Save PCAP…**: Drains in-flight buffers, `fsync`s `<nodeA>-<nicA>__<nodeB>-<nicB>__<YYYYMMDD-HHMMSS>.pcap` inside `<project>.etherloom/captures/`, opens a native macOS Save dialog, and displays a 1-click **Reveal in Finder** button.
+   - **Stop & Open in Wireshark**: Flushes the `.pcap` cleanly and opens `Wireshark.app -r <pcap_path>`.
+   - **Stop & Dissect with `tcpflowy`**: Flushes the `.pcap` and immediately opens the visual flow dissector inside Etherloom's Bottom Dock!
+
+<UnderTheHood title="How Etherloom Prevents Truncated Last Packets in .pcap Captures" tag="PcapTapManager">
+Naive packet recorders close the `.pcap` file descriptor the instant the user clicks Stop—often slicing the final `FIN, ACK` frame in half or leaving buffered kernel pages unwritten. Etherloom's `PcapTapManager` sends an explicit barrier message through the `PacketFabric` channel, drains all queued frames up to the barrier timestamp, flushes the `BufWriter`, and calls `File::sync_all()` (`fsync`) *before* handing the `.pcap` path to `Wireshark.app` or `tcpflowy`.
+</UnderTheHood>
+
+---
+
+## 4. Visual Dissection with `tcpflowy` & the `9P2000` Inspector
+
+Opening any capture in **`Captures & tcpflowy`** gives you five forensic views right inside Etherloom Studio:
+1. **Conversation Table & State Badges**: Instantly spots `COMPLETE (FIN)`, `ESTABLISHED`, `RESET (RST)`, and `SYN_TIMEOUT` flows while suppressing background multicast noise.
+2. **Interactive TCP Packet Ladder**: Step chronologically through `SYN`, `SYN,ACK`, `ACK`, `PSH,ACK` byte offsets, `3× Dup ACKs`, `[RETRANS]` segments, and `ZeroWindow` stalls.
+3. **Stream Payload Reconstructor**: Inspect reassembled `Client → Server` and `Server → Client` streams in **ASCII** or **Hex** side by side.
+4. **SPLT Timing, Shannon Entropy & Rule Synthesis**: Profiles packet lengths/inter-arrival times, computes payload **Shannon Entropy (`0.00 – 8.00 bits/byte`)** to verify encryption vs. cleartext, and generates 1-click copyable **Wireshark**, **tcpdump BPF**, and **Suricata IDS** filters.
+5. **Pure-Rust `9P2000` Protocol Tab (`ninep_dissector.rs`)**: Automatically activates whenever a capture contains Plan 9 `9P2000` / `9P2000.u` / `9P2000.L` traffic (`TCP/564` in **Lab 09**), pairing asynchronous `T*` → `R*` RPCs by `tag[2]`, tracking walked `fid → /net/tcp/0/ctl` paths, highlighting `Rerror` strings, and measuring per-RPC latency (`rtt_ms`)!

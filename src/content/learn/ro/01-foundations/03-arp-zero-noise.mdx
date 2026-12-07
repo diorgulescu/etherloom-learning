@@ -1,0 +1,162 @@
+---
+title: "Descoperirea vecinilor prin ARP (Disecție fără zgomot cu FreeDOS și mTCP)"
+subtitle: "Rezolvarea paradoxului dintre IP și Ethernet prin protocolul ARP (RFC 826), compararea tabelelor de vecini în Linux/BSD/macOS și capturarea celor 4 cadre pure pe un fir silențios FreeDOS."
+track: "01-foundations"
+chapterOrder: 3
+difficulty: "Beginner"
+estimatedMinutes: 22
+linkedLabId: "06-freedos-mtcp-zero-noise"
+---
+
+import { PacketXRay, UnderTheHood, EtherloomLabCard } from '../../../../components/interactive';
+
+## 1. Paradoxul oului și al găinii pe firul local
+
+Imaginează-ți că deschizi un terminal pe mașina `10.0.60.10/24` și tastezi `ping 10.0.60.1`. Aplicația îi predă sistemului de operare o adresă IPv4 destinație pe 32 de biți: `10.0.60.1`.
+
+În acea fracțiune de milisecundă, kernelul se lovește de un paradox clasic:
+1. Comparând `10.0.60.10/24` cu `10.0.60.1/24`, kernelul constată că ambele mașini se află pe **același segment Ethernet local** — nu este nevoie de niciun router.
+2. Construiește un antet IPv4 curat de 20 de octeți urmat de cererea `ICMP Echo Request` și trimite pachetul în jos către driverul Ethernet.
+3. Driverul Ethernet se oprește brusc: **nu poate pune pe fir niciun cadru Ethernet II fără să completeze cei 6 octeți ai câmpului `MAC Destinație` (`octeții 0..5`)!**
+
+Observă dilema: adresele IP (`10.0.60.1`) sunt numere logice alocate din software de administrator sau prin DHCP, în timp ce adresele MAC (`52:54:00:60:00:01`) sunt identificatori fizici pe 48 de biți ai plăcilor de rețea. Nu există nicio formulă matematică prin care să deduci adresa MAC din adresa IP. Cum întrebi gazda `10.0.60.1` ce adresă MAC are, *când ai nevoie tocmai de adresa ei MAC ca să îi poți trimite un cadru*?
+
+În 1982, David C. Plummer a rezolvat această problemă în **RFC 826** prin unul dintre cele mai elegante protocoale din istoria informaticii: **Address Resolution Protocol (`ARP`)**. Mai întâi pui pachetul ICMP în așteptare într-o coadă scurtă din memorie; apoi strigi o întrebare **Broadcast de Nivel 2** (`ff:ff:ff:ff:ff:ff`) către toate plăcile de pe switch (*„Cine deține adresa `10.0.60.1`?”*); doar posesorul de drept răspunde direct către MAC-ul tău prin **Unicast**; în final, salvezi răspunsul în **cache-ul ARP** și eliberezi pachetul parcat!
+
+---
+
+## 2. Mecanica pas cu pas a protocolului ARP: întrebare Broadcast, răspuns Unicast
+
+Hai să urmărim la nivel de octet ce circulă pe cablu la un prim `ping -count 1 10.0.60.1` trimis de pe `dos-client` (`10.0.60.10`, MAC `52:54:00:60:00:10`) către `alpine-srv` (`10.0.60.1`, MAC `52:54:00:60:00:01`), cu cache-ul ARP gol:
+
+```text
+  dos-client (10.0.60.10)                             Firul A                             alpine-srv (10.0.60.1)
+  MAC: 52:54:00:60:00:10                                                                   MAC: 52:54:00:60:00:01
+           │                                                                                        │
+           │  1. ARP Request (OPER=1) • Eth Dst = ff:ff:ff:ff:ff:ff (Broadcast!)                    │
+           │     SHA=..:00:10, SPA=10.0.60.10  ──▶  THA=00:00:00:00:00:00, TPA=10.0.60.1            │
+           ├───────────────────────────────────────────────────────────────────────────────────────▶│
+           │                                                     [Salvează 10.0.60.10 -> ..:00:10!] │
+           │  2. ARP Reply   (OPER=2) • Eth Dst = 52:54:00:60:00:10 (Unicast!)                      │
+           │     SHA=..:00:01, SPA=10.0.60.1   ◀──  THA=52:54:00:60:00:10, TPA=10.0.60.10           │
+           │◀───────────────────────────────────────────────────────────────────────────────────────┤
+  [Salvează 10.0.60.1 -> ..:00:01!]                                                                 │
+           │  3. ICMP Echo Request  (EthType 0x0800 • MAC Dst = 52:54:00:60:00:01)                  │
+           ├───────────────────────────────────────────────────────────────────────────────────────▶│
+           │  4. ICMP Echo Reply    (EthType 0x0800 • MAC Dst = 52:54:00:60:00:10)                  │
+           │◀───────────────────────────────────────────────────────────────────────────────────────┤
+```
+
+Observă trei detalii esențiale în acest schimb de exact 4 cadre:
+
+1. **`ff:ff:ff:ff:ff:ff` pe exterior vs. `00:00:00:00:00:00` în interior**:
+   - În **Cadrul 1 (`ARP Request`)**, câmpul **`MAC Destinație` din antetul Ethernet II** (`octeții 0..5`) este **`ff:ff:ff:ff:ff:ff`**, obligând orice switch să inunde întrebarea pe toate porturile.
+   - În schimb, în interiorul pachetului ARP de 28 de octeți (`EtherType = 0x0806`), câmpul **Target Hardware Address (`THA`)** este **`00:00:00:00:00:00`** — șase octeți goi care așteaptă să fie completați de destinatar!
+2. **Învățarea bidirecțională oportunistă**:
+   - De ce nu a fost nevoit `alpine-srv` să trimită, la rândul său, un `ARP Request` invers (*„Cine are `10.0.60.10`?”*) înainte să poată răspunde cu Cadrul 2 sau Cadrul 4?
+   - Fiindcă Cadrul 1 conținea deja `Sender Hardware Address` (`52:54:00:60:00:10`) și `Sender Protocol Address` (`10.0.60.10`)! Conform RFC 826, imediat ce destinatarul vede că `TPA` este propriul său IP, el salvează perechea `(SPA → SHA)` în propriul cache ARP *înainte* să emită răspunsul unicast!
+3. **De ce al doilea `ping` generează doar 2 cadre**:
+   - Dacă rulezi din nou `ping` peste cinci secunde, pe fir nu mai apare **niciun cadru ARP**: ambele noduri găsesc instantaneu adresa MAC în cache-ul local și schimbă doar `ICMP Echo Request` + `ICMP Echo Reply`.
+
+Explorează toate cele nouă câmpuri ale pachetului ARP în diagrama interactivă `<PacketXRay />` de mai jos — compară codul operației `OPER` (`1` vs. `2`) și perechile `SHA`/`SPA` față de `THA`/`TPA`:
+
+<PacketXRay protocol="arp" defaultField="arp_oper" />
+
+### 2.1 Gratuitous ARP și detectarea adreselor duplicate (`RFC 5227`)
+
+Ce se întâmplă atunci când o gazdă trimite un `ARP Request` întrebând de **propria sa adresă IP** (`TPA == IP_propriu`)?
+- **Sondă ARP (`ARP Probe`: `SPA = 0.0.0.0`, `TPA = 10.0.60.10`)**: Înainte să activeze o adresă IP primită prin DHCP sau configurată manual, sistemele moderne trimit sonde cu `SPA = 0.0.0.0` (pentru a nu polua prematur tabelele ARP ale vecinilor!). Dacă cineva răspunde, sistemul oprește configurarea și raportează un **conflict de adresă IP**!
+- **Gratuitous ARP (`SPA = 10.0.60.10`, `TPA = 10.0.60.10`)**: După validarea adresei — sau atunci când un firewall OpenBSD de rezervă preia o adresă virtuală `CARP` în mai puțin de o secundă (Modulul 03, Lab 04) — nodul difuzează un anunț nesolicitat care actualizează simultan cache-ul ARP al vecinilor și tabela MAC a switch-urilor.
+
+---
+
+## 3. De ce Wireshark pare haotic pe un laptop modern — și soluția FreeDOS
+
+Dacă ai deschis vreodată Wireshark pe interfața Wi-Fi `en0` a MacBook-ului tău sperând să vezi doar acele patru cadre curate, știi deja ce se întâmplă: înainte să apeși vreo tastă, ecranul se umple cu **sute de pachete de fundal**! Sistemele de operare moderne multitasking generează constant trafic automat:
+- **Autoconfigurarea IPv6 la ridicarea interfeței**: În milisecunda în care o placă trece în starea `UP`, Linux, BSD și macOS își generează o adresă link-local `fe80::` și emit automat pachete **ICMPv6 Neighbor Solicitation (`DAD`)**, **rapoarte multicast MLDv2** și **Router Solicitation (`ff02::2`)**.
+- **Descoperirea serviciilor locale**: macOS Bonjour și Linux Avahi difuzează pachete **mDNS (`UDP/5353` → `224.0.0.251` / `ff02::fb`)**, alături de SSDP, sincronizări NTP și verificări de conectivitate.
+
+Pentru a oferi un veritabil **microscop electronic fără zgomot**, **Laboratorul 06** din Etherloom conectează un server **Alpine Linux** (cu IPv6 dezactivat înainte de activarea plăcii!) la o mașină **FreeDOS 1.3** pe 32 de biți (`i386`, care pornește în sub o secundă în doar **`32 MB` RAM**!) echipată cu driverul Crynwr `PCNTPK.COM` și stiva **`mTCP`** scrisă de Michael Brutman. Deoarece DOS este *single-tasking* și nu rulează niciun serviciu în fundal, captura live în Wireshark rămâne la **exact `0` pachete** oricâte minute aștepți — până în clipa în care apeși tasta `Enter`!
+
+<UnderTheHood title="Cum comunică un Packet Driver Crynwr (INT 0x60) și mTCP fără o stivă TCP/IP în kernel" tag="Arhitectura FreeDOS i386">
+În Linux, BSD și macOS, stiva TCP/IP rezidă în memoria privilegiată a kernelului: aplicațiile apelează `socket()` și `send()`, iar rutinele de întrerupere din kernel împart pachetele între procese.
+
+MS-DOS și **FreeDOS** nu au absolut niciun cod de rețea în kernel. În schimb, **Laboratorul 06** folosește specificația clasică **Crynwr Packet Driver** (1989):
+1. Comanda `PCNTPK.COM INT=0x60` inițializează placa virtuală AMD PCnet-PCI (`pcnet`) din QEMU și lasă rezident în memorie (`TSR`) un micro-driver atașat la întreruperea software x86 **`0x60`**.
+2. Când lansezi `PING.EXE` sau `NC.EXE` din suita **`mTCP`**, întregul cod pentru ARP, IPv4, ICMP și TCP este compilat direct în acel fișier `.EXE`! Programul predă cadre Ethernet II brute către `INT 0x60`, interoghează placa cât timp rulează și dispare complet din RAM imediat ce revii la promptul `C:\>` — garantând **zero** pachete de fundal în repaus.
+</UnderTheHood>
+
+<UnderTheHood title="Stările vecinilor în Linux (NUD): ce înseamnă REACHABLE, STALE, DELAY și PROBE în ip neigh" tag="Subsistemul Neigh din Linux">
+Spre deosebire de implementările ARP vechi care păstrau o intrare timp de 20 de minute și apoi o ștergeau brusc, kernelul Linux modern aplică un automat de verificare a accesibilității vecinilor (**NUD — Neighbor Unreachability Detection**):
+
+- **`REACHABLE`**: Vecinul a fost confirmat bidirecțional în ultimele ~`15–45` de secunde; cadrele folosesc direct adresa MAC din cache.
+- **`STALE`**: Cronometrul a expirat fără confirmări recente. Linux **nu** șterge adresa MAC — o păstrează pregătită!
+- **`DELAY` → `PROBE`**: La următorul pachet trimis către un vecin `STALE`, Linux expediază imediat cadrul către MAC-ul vechi (`DELAY`), așteaptă `5` secunde o confirmare de la nivelul TCP și, dacă aceasta întârzie, trimite **cereri ARP unicast** (`PROBE`) direct către acel MAC înainte de a apela din nou la un broadcast pe toată rețeaua!
+- **`INCOMPLETE` / `FAILED`**: Un `ARP Request` așteaptă răspuns pe fir (`INCOMPLETE`) sau cele `3` încercări au rămas fără răspuns (`FAILED` → generează `ICMP Host Unreachable`).
+</UnderTheHood>
+
+---
+
+## 4. Exemple CLI multi-OS: inspectarea și golirea cache-ului ARP
+
+Iată cum citești și cum golești tabela de vecini ARP pe **Linux**, **OpenBSD / FreeBSD** și **macOS**:
+
+### 4.1 În Alpine / Debian Linux (`ip neigh`)
+
+```sh node=node-alpine-srv title="Afișează și golește intrările ARP pe Linux"
+# Afișează cache-ul ARP IPv4 împreună cu starea NUD a fiecărui vecin
+ip -4 neigh show dev eth0
+
+# Golește intrările dinamice pentru a forța un nou ARP Request pe fir
+ip neigh flush dev eth0
+```
+
+```text
+10.0.60.10 lladdr 52:54:00:60:00:10 REACHABLE
+```
+
+### 4.2 În OpenBSD, FreeBSD și macOS (`arp -an`)
+
+Sistemele BSD și macOS folosesc sintaxa clasică `arp(8)` (`-a` listează toate intrările, iar `-n` dezactivează rezoluția inversă DNS pentru afișare instantanee):
+
+```sh os="OpenBSD / macOS" title="Verifică tabela ARP pe OpenBSD, FreeBSD sau macOS"
+arp -an
+```
+
+```text
+Host                 Ethernet Address    Netif Expire     Flags
+10.0.60.1            52:54:00:60:00:01    vio0 permanent  l
+10.0.60.10           52:54:00:60:00:10    vio0 19m48s
+```
+
+### 4.3 În FreeDOS + `mTCP` (`PCNTPK` și `PING.EXE`)
+
+În consola VGA (`noVNC`) a nodului `dos-client` din **Laboratorul 06**, configurezi întreaga stivă în șapte linii clare:
+
+```bat os="FreeDOS 1.3" title="Încarcă driverul PCNTPK la INT 0x60 și trimite un ping de exact 4 cadre"
+C:\FDOS\BIN\PCNTPK.COM INT=0x60
+MKDIR C:\MTCP
+ECHO PACKETINT 0x60 > C:\MTCP\MTCP.CFG
+ECHO IPADDR 10.0.60.10 >> C:\MTCP\MTCP.CFG
+ECHO NETMASK 255.255.255.0 >> C:\MTCP\MTCP.CFG
+SET MTCPCFG=C:\MTCP\MTCP.CFG
+C:\FDOS\PROGS\MTCP\PING.EXE -count 1 10.0.60.1
+```
+
+---
+
+## 5. Exercițiu practic pe fir în Etherloom: demonstrația celor 4 cadre pure
+
+Deschide **Laboratorul 06** în Etherloom pentru a observa liniștea absolută pe Ethernet urmată de captura chirurgicală a celor 4 cadre:
+
+<EtherloomLabCard labId="lab-06-freedos-zero-noise" />
+
+### Verifică singur pe fir
+
+1. **Oprește IPv6 pe nodul Linux înainte de `link up`**: Pornește **Laboratorul 06**, deschide consola serială a nodului `alpine-srv` și dezactivează IPv6 (`sysctl -w net.ipv6.conf.eth0.disable_ipv6=1`) *înainte* să ridici interfața `eth0` (`10.0.60.1/24`), conform Pasului 1 din ghid.
+2. **Confirmă `0` pachete în repaus**: Pornește **Live Wireshark** pe `link-wire-a` și urmărește contorul timp de 10 secunde — vei vedea **`0` pachete**.
+3. **Generează cele 4 cadre de manual**: În consola `dos-client`, încarcă `PCNTPK.COM INT=0x60`, scrie `MTCP.CFG` și rulează `ping -count 1 10.0.60.1`. Verifică în Wireshark:
+   - **Cadrul 1**: `ARP Request` (`Eth Dst = ff:ff:ff:ff:ff:ff`, `ARP THA = 00:00:00:00:00:00`).
+   - **Cadrul 2**: `ARP Reply` (`Eth Dst = 52:54:00:60:00:10`, `ARP SHA = 52:54:00:60:00:01`).
+   - **Cadrele 3 și 4**: `ICMP Echo Request` și `ICMP Echo Reply` (`EtherType = 0x0800`).
+4. **Experiment de diagnosticare**: Rulează `ping -count 1 10.0.60.99` (un IP inexistent în subrețea!). Urmărește în Wireshark reîncercările `ARP Who-has 10.0.60.99?` fără ca **vreun pachet ICMP** să părăsească vreodată `dos-client` — demonstrând că Nivelul 3 nu poate transmite nimic până când rezoluția de Nivel 2 nu reușește!

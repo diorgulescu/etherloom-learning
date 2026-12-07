@@ -1,0 +1,86 @@
+---
+import { withBase } from '../../i18n/routes';
+
+interface Props {
+  variant?: 'svg' | 'ornament' | 'banner';
+  class?: string;
+}
+
+const { variant = 'svg', class: className = '' } = Astro.props;
+const rasterUrl =
+  variant === 'banner'
+    ? withBase('/brand/banner.png')
+    : variant === 'ornament'
+    ? withBase('/brand/ornament.png')
+    : null;
+---
+
+<div
+  aria-hidden="true"
+  class:list={['pointer-events-none select-none overflow-hidden', className]}
+>
+  {
+    rasterUrl && (
+      <img
+        src={rasterUrl}
+        alt=""
+        decoding="async"
+        loading="lazy"
+        class="h-full w-full object-cover opacity-20"
+        onerror="this.style.display='none'"
+      />
+    )
+  }
+
+  <svg
+    viewBox="0 0 1200 220"
+    fill="none"
+    preserveAspectRatio="xMidYMid slice"
+    xmlns="http://www.w3.org/2000/svg"
+    class:list={['w-full', rasterUrl ? 'hidden' : 'h-full']}
+  >
+    <!-- Left Woven Patchbay Ribbons -->
+    <path d="M -20 38 C 95 38, 130 118, 250 118 L 355 118" stroke="#22D3EE" stroke-width="4.5" stroke-linecap="round" opacity="0.65" />
+    <path d="M -20 102 C 85 102, 135 52, 235 52 L 325 52" stroke="#10B981" stroke-width="4" stroke-linecap="round" opacity="0.65" />
+    <path d="M -20 168 C 95 168, 145 88, 265 88 L 340 88" stroke="#6366F1" stroke-width="3.8" stroke-linecap="round" opacity="0.65" />
+    <path d="M -20 198 C 110 198, 150 152, 280 152 L 365 152" stroke="#22D3EE" stroke-width="2.8" stroke-linecap="round" opacity="0.45" />
+
+    <!-- Left Ring-Jack Port Terminals -->
+    <circle cx="361" cy="118" r="5" fill="#0D1321" stroke="#22D3EE" stroke-width="2.8" />
+    <circle cx="331" cy="52" r="4.8" fill="#0D1321" stroke="#10B981" stroke-width="2.8" />
+    <circle cx="346" cy="88" r="4.8" fill="#0D1321" stroke="#818CF8" stroke-width="2.8" />
+    <circle cx="371" cy="152" r="4.2" fill="#0D1321" stroke="#22D3EE" stroke-width="2.4" />
+
+    <!-- Left ECG Wiretap Waveform -->
+    <path
+      d="M 55 24 H 148 L 156 10 L 164 38 L 172 18 L 179 29 L 185 24 H 288"
+      stroke="#34D399"
+      stroke-width="1.8"
+      stroke-linecap="round"
+      stroke-linejoin="round"
+      class="animate-loom-waveform"
+    />
+
+    <!-- Right Symmetrical Woven Ribbons -->
+    <path d="M 1220 44 C 1105 44, 1070 124, 950 124 L 845 124" stroke="#10B981" stroke-width="4.5" stroke-linecap="round" opacity="0.65" />
+    <path d="M 1220 108 C 1115 108, 1065 58, 965 58 L 875 58" stroke="#22D3EE" stroke-width="4" stroke-linecap="round" opacity="0.65" />
+    <path d="M 1220 174 C 1105 174, 1055 94, 935 94 L 860 94" stroke="#6366F1" stroke-width="3.8" stroke-linecap="round" opacity="0.65" />
+    <path d="M 1220 202 C 1090 202, 1050 156, 920 156 L 835 156" stroke="#10B981" stroke-width="2.8" stroke-linecap="round" opacity="0.45" />
+
+    <!-- Right Ring-Jack Port Terminals -->
+    <circle cx="839" cy="124" r="5" fill="#0D1321" stroke="#10B981" stroke-width="2.8" />
+    <circle cx="869" cy="58" r="4.8" fill="#0D1321" stroke="#22D3EE" stroke-width="2.8" />
+    <circle cx="854" cy="94" r="4.8" fill="#0D1321" stroke="#818CF8" stroke-width="2.8" />
+    <circle cx="829" cy="156" r="4.2" fill="#0D1321" stroke="#10B981" stroke-width="2.4" />
+
+    <!-- Right ECG Wiretap Waveform -->
+    <path
+      d="M 1145 28 H 1052 L 1044 14 L 1036 42 L 1028 22 L 1021 33 L 1015 28 H 912"
+      stroke="#22D3EE"
+      stroke-width="1.8"
+      stroke-linecap="round"
+      stroke-linejoin="round"
+      class="animate-loom-waveform"
+    />
+  </svg>
+</div>

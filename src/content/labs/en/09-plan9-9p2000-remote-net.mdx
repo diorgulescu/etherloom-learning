@@ -1,0 +1,58 @@
+---
+title: "Everything is a File: Plan 9 (9P2000) & Importing a Remote /net Stack"
+subtitle: "Dial TCP without BSD socket() via /net/tcp/clone and mount a dual-homed 9front gateway's /net stack over 9P2000 (TCP/564) across an unrouted subnet with zero NAT."
+labId: "09-plan9-9p2000-remote-net"
+number: 9
+difficulty: "Intermediate"
+estimatedMinutes: 30
+---
+
+## Node & Interface Addressing Table
+
+| Node | Guest OS & Architecture | Interfaces | IPv4 / Namespace Role |
+| :--- | :--- | :--- | :--- |
+| `p9-client` (`node-p9-client`) | `9front` (Plan 9 `x86_64`) | `/net/ether0` (`52:54:00:09:00:02`) | `10.0.9.2/24` (**No** route to `10.0.99.0/24`!) |
+| `p9-gateway` (`node-p9-gateway`) | `9front` (Plan 9 `x86_64`) | `/net/ether0` + `/net/ether1` | `10.0.9.1/24` + `10.0.99.1/24` (**Zero** NAT / forwarding!) |
+| `alpine-web` (`node-alpine-web`) | Alpine Linux (`aarch64`) | `eth0` (`52:54:00:99:00:80`) | `10.0.99.80/24` (`:8080` HTTP Responder) |
+
+---
+
+## Step-by-Step Console Walkthrough
+
+### Step 1: Configure `alpine-web`, `p9-gateway`, and Isolated `p9-client`
+
+```sh node=node-alpine-web title="Configure eth0 (10.0.99.80/24) & start HTTP responder on alpine-web"
+ip addr flush dev eth0
+ip addr add 10.0.99.80/24 dev eth0
+ip link set eth0 up
+sh -c 'while true; do printf "HTTP/1.0 200 OK\r\nContent-Length: 45\r\n\r\nHello from isolated subnet via Plan 9 /net!\n" | nc -l -p 8080; done' &
+```
+
+```sh node=node-p9-gateway title="Bind #l1, assign both /24s, test /net/tcp/clone, and export /net on TCP/564"
+ip/ipconfig ether /net/ether0 10.0.9.1 255.255.255.0
+bind -a '#l1' /net
+ip/ipconfig ether /net/ether1 10.0.99.1 255.255.255.0
+<> /net/tcp/clone {
+    n=`{read}
+    echo 'connect 10.0.99.80!8080' >[1=0]
+    cat /net/tcp/$n/data
+}
+aux/listen1 -tv 'tcp!*!564' /bin/exportfs -r /net &
+```
+
+### Step 2: Record Both Wires & Import Remote `/net` on `p9-client`
+Start **Record `.pcap`** on **both** **Wire A (`link-wire-a`)** and **Wire B (`link-wire-b`)**, then run inside `p9-client`'s `rc` window:
+
+```sh node=node-p9-client title="Fork private namespace & mount p9-gateway's /net over 9P2000"
+ip/ipconfig ether /net/ether0 10.0.9.2 255.255.255.0
+rfork n
+srv tcp!10.0.9.1!564 gw /net
+cat /net/ipifc/*/status
+hget http://10.0.99.80:8080/
+```
+
+---
+
+## What to Look For in Wireshark & `tcpflowy` (`9P2000` Tab)
+- **On Wire A (`link-wire-a` — `9P2000 Protocol` Tab)**: Trace `Tversion (100)` → `Tattach (104)` → `Twalk (110) ["tcp", "clone"]` → `Twrite (118) "connect 10.0.99.80!8080"` → `Rread (117)` returning `"Hello from isolated subnet via Plan 9 /net!"` as pure little-endian file RPCs!
+- **On Wire B (`link-wire-b` — `tcpflowy` Ladder)**: Zero `9P2000` frames and zero `10.0.9.2` packets! `p9-gateway`'s kernel (`10.0.99.1`) originated a standard `TCP/8080` handshake on behalf of `p9-client`'s remote `/net` file writes!

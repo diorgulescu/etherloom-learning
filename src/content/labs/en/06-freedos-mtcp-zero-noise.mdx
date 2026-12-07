@@ -1,0 +1,62 @@
+---
+title: "Zero-Noise ARP & TCP Dissection with FreeDOS (mTCP)"
+subtitle: "Eliminate modern OS multicast chatter completely by pairing 32-bit FreeDOS 1.3 + Crynwr PCNTPK (INT 0x60) + mTCP with an IPv6-quieted Alpine responder."
+labId: "06-freedos-mtcp-zero-noise"
+number: 6
+difficulty: "Beginner"
+estimatedMinutes: 20
+---
+
+## Node & Interface Addressing Table
+
+| Node | Guest OS & Architecture | Driver / Interface | Hardware MAC | IPv4 / Role |
+| :--- | :--- | :--- | :--- | :--- |
+| `dos-client` (`node-dos-client`) | FreeDOS 1.3 (`i386` TCG • `32 MB` RAM!) | AMD `pcnet` (`PCNTPK INT 0x60`) | `52:54:00:60:00:10` | `10.0.60.10/24` (`mTCP` Client) |
+| `alpine-srv` (`node-alpine-srv`) | Alpine Linux (`aarch64` HVF) | `eth0` (IPv6 silenced) | `52:54:00:60:00:01` | `10.0.60.1/24` (`:8080` Responder) |
+
+---
+
+## Step-by-Step Console Walkthrough
+
+### Step 1: Silence IPv6 on `alpine-srv` *Before* Setting `eth0` Up
+Disable IPv6 while `eth0` is `DOWN` so the Linux kernel emits zero `Router Solicitation` / `MLDv2` / `DAD` frames on link-up:
+
+```sh node=node-alpine-srv title="Silence IPv6 BEFORE link-up & start :8080 TCP listener on alpine-srv"
+ip link set eth0 down
+ip addr flush dev eth0
+sysctl -w net.ipv6.conf.all.disable_ipv6=1
+sysctl -w net.ipv6.conf.default.disable_ipv6=1
+sysctl -w net.ipv6.conf.eth0.disable_ipv6=1
+ip addr add 10.0.60.1/24 dev eth0
+ip link set eth0 up
+sh -c 'while true; do printf "ACK_FROM_ALPINE\r\n" | nc -l -p 8080 >/tmp/last_dos_msg.txt; done &'
+```
+
+### Step 2: Arm Capture & Load Crynwr `PCNTPK` + `mTCP` on FreeDOS
+1. Start **Record `.pcap`** on **`link-wire-a`** and observe **`0 pkts`** at idle!
+2. Open **`dos-client`**'s **VGA Screen (`noVNC`)** console and load the packet driver at software interrupt `0x60`:
+
+```sh os="FreeDOS 1.3 (C:\> VGA Console)" title="Load PCNTPK INT 0x60, write MTCP.CFG, and send 1 ping"
+C:\FDOS\BIN\PCNTPK.COM INT=0x60
+MKDIR C:\MTCP
+ECHO PACKETINT 0x60 > C:\MTCP\MTCP.CFG
+ECHO IPADDR 10.0.60.10 >> C:\MTCP\MTCP.CFG
+ECHO NETMASK 255.255.255.0 >> C:\MTCP\MTCP.CFG
+ECHO GATEWAY 10.0.60.1 >> C:\MTCP\MTCP.CFG
+ECHO MTU 1500 >> C:\MTCP\MTCP.CFG
+SET MTCPCFG=C:\MTCP\MTCP.CFG
+C:\FDOS\PROGS\MTCP\PING.EXE -count 1 10.0.60.1
+```
+
+### Step 3: Run a Pure Zero-Noise TCP Exchange
+Still inside `dos-client`, connect to `:8080` via `mTCP` `htget` or `nc`:
+
+```sh os="FreeDOS 1.3 (C:\> VGA Console)" title="Execute clean TCP handshake, payload exchange, and FIN close"
+htget http://10.0.60.1:8080/
+```
+
+---
+
+## What to Look For in Wireshark & `tcpflowy`
+- **Exact 4-Frame Ping Proof**: `PING.EXE -count 1 10.0.60.1` produces **exact `4` frames** on the wire: `1.` Broadcast `ARP Request` (`ff:ff:ff:ff:ff:ff`), `2.` Unicast `ARP Reply`, `3.` `ICMP Echo Request`, `4.` `ICMP Echo Reply`—zero stray noise!
+- **Pure `SEQ`/`ACK` Arithmetic in `tcpflowy`**: `0` suppressed background flows; watch `SYN` (`+1`), `"ACK_FROM_ALPINE\r\n"` (`+17` → `Ack = 18`), and `FIN` (`+1`) add up to the exact byte!

@@ -1,0 +1,83 @@
+# Etherloom Guided Academy Lab Manifest (GPL-3.0-or-later)
+schema_version = 1
+id = "lab-00-unix-terminal-sandbox"
+number = 0
+title = "Fearless UNIX Sandbox: Alpine Linux ↔ FreeBSD Side-by-Side"
+subtitle = "Zero-stress Copy-on-Write practice: explore /, edit files in ee/nano/vi, build log pipes, inspect ss -tulnp vs sockstat -4l, and stream messages over Netcat."
+difficulty = "Beginner"
+estimated_minutes = 25
+tags = ["track-00","unix","terminal","alpine","freebsd","pipes","sockets"]
+required_os_profiles = ["alpine-linux","freebsd"]
+
+[[steps]]
+id = "step-1-explore-hier"
+title = "Explore / Side-by-Side (Linux vs FreeBSD)"
+summary = "Compare pwd, ls -la /, /etc vs /usr/local/etc, and /proc/cpuinfo vs sysctl hw.model across alpine-box and freebsd-box."
+highlight_links = ["link-unix-wire"]
+
+[[steps]]
+id = "step-2-edit-files"
+title = "Create & Edit Text Safely (Heredoc, ee/nano & vi)"
+summary = "Generate /tmp/access.log with a single-quoted Heredoc and edit /tmp/greeting.txt in FreeBSD ee and POSIX vi without fear."
+highlight_links = ["link-unix-wire"]
+
+[[steps]]
+id = "step-3-pipes-and-sockets"
+title = "Build a Log Pipeline & Stream Messages Over Netcat (:8080)"
+summary = "Filter /tmp/access.log with grep | awk | sort | uniq -c, launch nc -l 8080, inspect PIDs via ss -tulnp and sockstat -4l, watch tail -f, and send SIGTERM."
+highlight_links = ["link-unix-wire"]
+
+[topology]
+schema_version = 1
+name = "Lab 00 — Fearless UNIX Sandbox: Alpine Linux ↔ FreeBSD Side-by-Side"
+notes = "Track 00 Copy-on-Write Sandbox: Practice shell navigation, vi/ee editing, pipes, processes, and ss vs sockstat safely"
+
+[[topology.nodes]]
+id = "node-alpine-box"
+name = "alpine-box"
+kind = "vm"
+guest_family = "linux"
+os_profile_id = "alpine-linux"
+disk_size_gb = 4
+vcpus = 1
+memory_mb = 256
+display_mode = "serial"
+notes = "Alpine Linux (musl + BusyBox + iproute2) — eth0 10.0.0.10/24"
+position = { x = 140.0, y = 175.0 }
+
+[[topology.nodes.ports]]
+id = "node-alpine-box-p0"
+index = 0
+label = "eth0"
+mac = "52:54:00:00:00:10"
+ip_label = "10.0.0.10/24"
+
+[[topology.nodes]]
+id = "node-freebsd-box"
+name = "freebsd-box"
+kind = "vm"
+guest_family = "freebsd"
+os_profile_id = "freebsd"
+disk_size_gb = 12
+vcpus = 1
+memory_mb = 512
+display_mode = "serial"
+notes = "FreeBSD RELEASE (integrated BSD base + ee + sockstat) — vtnet0 10.0.0.20/24"
+position = { x = 560.0, y = 175.0 }
+
+[[topology.nodes.ports]]
+id = "node-freebsd-box-p0"
+index = 0
+label = "vtnet0"
+mac = "52:54:00:00:00:20"
+ip_label = "10.0.0.20/24"
+
+[[topology.links]]
+id = "link-unix-wire"
+source_node = "node-alpine-box"
+source_port = "node-alpine-box-p0"
+target_node = "node-freebsd-box"
+target_port = "node-freebsd-box-p0"
+admin_up = true
+impairments = { latency_ms = 0, jitter_ms = 0, loss_percent = 0.0 }
+notes = "Direct virtual Ethernet cable (10.0.0.0/24) between Alpine eth0 and FreeBSD vtnet0"

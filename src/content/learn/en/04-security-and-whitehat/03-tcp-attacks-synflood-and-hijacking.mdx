@@ -1,0 +1,206 @@
+---
+title: "Defending TCP State — Backlog Resilience, SYN Cookies, RST Validation & Stream Forensics"
+subtitle: "Inside SYN_RCVD queue saturation, DJB's cryptographic SYN cookies, OpenBSD pf synproxy state splicing, RFC 5961 Challenge ACKs, diagnosing SEQ/ACK desynchronization storms in tcpflowy, and AEAD transport security."
+track: "04-security-and-whitehat"
+chapterOrder: 3
+difficulty: "Advanced"
+estimatedMinutes: 35
+linkedLabId: "11-tcp-synflood-rst-hijacking"
+---
+
+import { PacketXRay, UnderTheHood, AttackDefenseSplit, EtherloomLabCard } from '../../../../components/interactive';
+
+## 1. The Asymmetric Memory Cost of a 60-Byte `TCP SYN`
+
+In Chapter 2.5, we celebrated how TCP builds a reliable, flow-controlled byte stream out of unreliable IP datagrams using a 3-way handshake (`SYN → SYN,ACK → ACK`) and 32-bit `SEQ`/`ACK` byte counters.
+
+Now put on your security architect's hat and spot the **three trust asymmetries** hidden inside `RFC 793`'s original 1981 state machine:
+
+1. **Asymmetry #1 — Memory Allocation Before Identity Proof (`SYN_RCVD`)**:
+   Suppose a web server (`dmz-srv` `10.110.20.80:8080`) receives a tiny **60-byte `TCP SYN`** claiming `Source IP = 192.0.2.99`. To remember the client's Initial Sequence Number (`ISN`), `MSS`, and `Window Scale` while waiting for the client's final `ACK`, a naive kernel immediately allocates a `~300`-byte half-open socket descriptor in its **`SYN_RCVD` backlog queue**—and keeps retransmitting `SYN, ACK` for up to `60` seconds!
+   If unreachable or forged `Source IP`s send thousands of `SYN` packets per second and never reply to `SYN, ACK`, the fixed `SYN_RCVD` queue fills up in milliseconds, locking legitimate customers out with connection timeouts!
+2. **Asymmetry #2 — Wide Receive Windows vs. Blind `TCP RST`s**:
+   In Chapter 2.5, we learned that high-speed Gigabit links use **Window Scaling (`RFC 7323`)** to advertise `1 MB+` receive windows (`rwnd`). In pre-2010 TCP stacks, *any* incoming `TCP RST` packet whose `SEQ` landed **anywhere inside that `1,048,576`-byte window** tore down the connection immediately! With `2³² / 2²⁰ = 4,096` possible windows across the entire 32-bit `SEQ` space, an off-path sender who knew a long-lived BGP (`:179`) or database 4-tuple could reset the session in seconds!
+3. **Asymmetry #3 — Unauthenticated Byte Counters on Cleartext Streams**:
+   On an unencrypted protocol (`HTTP`, `Telnet`, `FTP`, legacy industrial SCADA), TCP has no cryptographic MAC—it accepts any `PSH, ACK` payload whose `SEQ` matches `RCV.NXT`. If an on-path device inserts `N` extra bytes into one side of a cleartext conversation, the real client and server permanently disagree on `SEQ` vs. `ACK` by `N` bytes, erupting into a dramatic **Duplicate `ACK` desynchronization storm**!
+
+### What You Will Master in This Chapter
+- How **`SYN_RCVD` half-open exhaustion** differs from application-level load, and how **Daniel J. Bernstein's Cryptographic `SYN` Cookies** store handshake state *inside the wire `ISN` itself* with **zero bytes of server RAM**.
+- How **OpenBSD `pf synproxy state`** (and Linux `nftables synproxy`) absorbs 100% of incomplete handshakes at the perimeter firewall—proven by comparing `link-fw-wan` and `link-fw-dmz` simultaneously in **`tcpflowy`**.
+- How **RFC 5961 (`Challenge ACKs`)** defeated blind in-window `RST` and `SYN` resets across modern Linux and BSD kernels.
+- How to recognize the exact forensic signature of **TCP stream desynchronization (`ACK` storms)** in `tcpflowy`, and why **AEAD (`TLS 1.3`, `SSH`, `WireGuard`)** makes payload tampering cryptographically impossible.
+
+---
+
+## 2. Protocol & Defense Mechanics: `SYN` Cookies, `synproxy` & `RFC 5961`
+
+### 2.1 Zero-Memory Handshakes: Inside the 32-Bit Cryptographic `SYN` Cookie
+
+Click **`Sequence Number (SEQ)`** (`tcp_seq`) and **`Acknowledgment Number (ACK)`** (`tcp_ack`) in `<PacketXRay />` below:
+
+<PacketXRay protocol="tcp" defaultField="tcp_seq" />
+
+In 1996, mathematician **Daniel J. Bernstein (`djb`)** noticed a brilliant property of the TCP 3-way handshake: *whatever 32-bit `ISN` the server chooses in its `SYN, ACK` (`Seq = Server_ISN`), an honest client **must echo back `Ack = Server_ISN + 1`** one round-trip later!*
+
+Instead of choosing a purely random `Server_ISN` and wasting kernel RAM to remember the client's `SYN`, **SYN Cookies** pack the state into the 32-bit `Server_ISN` itself whenever the `SYN_RCVD` queue experiences pressure:
+
+```text
+   0                   1                   2                   3
+   0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1
+  +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
+  |   t (5b)  |m(3b)|    s = 24-bit Cryptographic Hash (24b)      |
+  +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
+   • t (5 bits) : Slow clock counter ticking once every 64 seconds (expires stale cookies!)
+   • m (3 bits) : Index (0..7) encoding one of 8 common MSS values (536, 1220, 1440, 1460...)
+   • s (24 bits): Truncated SipHash-2-4(Server_Secret_Key, SrcIP, DstIP, SrcPort, DstPort, Client_ISN, t)
+```
+
+Follow the magic step by step:
+1. `dmz-srv` receives `SYN (Seq = Client_ISN)` → computes the 32-bit `Cookie` → transmits `SYN, ACK (Seq = Cookie, Ack = Client_ISN + 1)` → and **throws away the packet without allocating a single byte of socket memory!**
+2. If the `SYN` had a forged `Src IP`, no valid `ACK` ever returns—cost to `dmz-srv`: **`0` bytes of RAM**!
+3. When a real client (`legit-client`) replies with `ACK (Seq = Client_ISN + 1, Ack = Cookie + 1)`, the kernel computes `Cookie = Ack - 1`, checks that the 5-bit timer `t` is within the last `2` minutes, recomputes the 24-bit `SipHash` over the 4-tuple + `Client_ISN`, verifies `s` matches, reconstructs `MSS` from `m`, and **immediately creates a full `ESTABLISHED` socket** ready for `accept()`!
+
+### 2.2 Perimeter Splicing: How OpenBSD `pf synproxy state` Protects Backend Servers
+
+What if your DMZ hosts legacy appliances, embedded controllers, orBSD/RTOS services that lack modern timestamp-backed `SYN` cookies? You shield the entire subnet at the firewall using **OpenBSD `pf synproxy state`** (`Lab 11`):
+
+```text
+   Untrusted WAN (link-fw-wan)                OpenBSD pf-fw (synproxy state)               Protected DMZ (link-fw-dmz)
+  ┌───────────────────────────┐              ┌──────────────────────────────┐             ┌───────────────────────────┐
+  │ Unverified SYN (#1..#500) │─────────────▶│ Answers SYN,ACK (win=0)      │             │          dmz-srv          │
+  │ (Never sends final ACK!)  │◀─────────────┤ Holds 0 backend sockets!     │   0 pkts!   │      10.110.20.80:8080    │
+  └───────────────────────────┘              ├──────────────────────────────┤             │                           │
+  ┌───────────────────────────┐   1. SYN     │                              │             │                           │
+  │       legit-client        │─────────────▶│ 2. Replies SYN,ACK (ISN_fw)  │             │                           │
+  │       198.51.100.10       │◀─────────────┤                              │   4. SYN    │                           │
+  │                           │   3. ACK! ──▶│ [Handshake Verified!] ───────┼────────────▶│ 5. Replies SYN,ACK(ISN_s) │
+  │                           │              │ Splices ISN_fw ↔ ISN_s delta!│◀────────────┤                           │
+  └───────────────────────────┘              └──────────────────────────────┘   6. ACK    └───────────────────────────┘
+```
+
+Look at what your dual-wire capture in **Lab 11** proves:
+- Uncompleted `SYN` attempts live and die exclusively on **`link-fw-wan`**—**zero packets** ever cross **`link-fw-dmz`** until step 3 (`ACK`) proves a real, reachable TCP stack owns the client IP!
+- Because `pf-fw` chose `ISN_fw` while `dmz-srv` independently chose `ISN_s`, `pf-fw` maintains an active **sequence-number delta (`ISN_s - ISN_fw`)**, rewriting `SEQ` and `ACK` numbers + TCP checksums at wire speed on every packet for the lifetime of the flow (`modulate state`)!
+
+### 2.3 `RFC 5961` Challenge ACKs & Stream Desynchronization Forensics
+
+What happens *after* a connection reaches `ESTABLISHED`? Study two critical forensic patterns in **`tcpflowy`**:
+
+1. **Defeating Blind In-Window `RST`s (`RFC 5961`)**:
+   - Under `RFC 5961` (enabled by default in Linux and modern BSDs), an incoming `RST` tears down the socket **only** if `SEG.SEQ == RCV.NXT` (one single exact 32-bit integer out of `4,294,967,296`!).
+   - If `SEG.SEQ` lands anywhere *else* inside the receive window (`RCV.NXT < SEG.SEQ < RCV.NXT + RCV.WND`), the receiver **ignores the `RST`** and sends back a **Challenge `ACK`** (`Ack = RCV.NXT`)! Only if the peer genuinely lost state will that real peer reply to the Challenge `ACK` with a second `RST` carrying the exact `RCV.NXT`.
+2. **Forensic Signature of Cleartext Stream Desynchronization (`ACK` Storm)**:
+   - Suppose an unencrypted legacy stream (`Client SND.NXT = 500`, `Server RCV.NXT = 500`) suffers an on-path `20`-byte command insertion toward the server. Now the server thinks `RCV.NXT = 520`, while the real client still thinks `SND.NXT = 500`!
+   - The next time the real client sends `10` bytes (`Seq = 500..509`), the server sees `Seq 500 < 520` (*"I already have through 519!"*) and fires back `ACK = 520`. The client sees `Ack = 520` for bytes it never sent, drops or responds with `ACK = 500`, and **`tcpflowy` lights up with a rapid-fire `[TCP Spurious Retransmission]` + `Dup ACK` ping-pong storm**!
+   - Why can this **never** succeed on **`TLS 1.3`**, **`SSH`**, or **`WireGuard`**? Because AEAD ciphers (`ChaCha20-Poly1305` / `AES-256-GCM`) compute a **128-bit cryptographic tag** over every record + an implicit 64-bit record counter: altering or inserting even a single bit causes immediate `bad_record_mac` alert termination before `read()` ever returns data to userspace!
+
+<AttackDefenseSplit
+  title="Backlog Exhaustion & Sequence-Window Anomalies vs. synproxy, RFC 5961 & AEAD"
+  vectorTag="Layer 4 Resilience"
+  attackTitle="Legacy RFC 793 Stateful Weaknesses"
+  defenseTitle="Modern Kernel & Firewall Countermeasures"
+>
+  <div slot="attack">
+    <ul class="list-disc pl-5 space-y-1.5">
+      <li><strong>Pre-Handshake RAM Allocation:</strong> Unprotected listeners allocate <code>SYN_RCVD</code> slots on unverified initial <code>SYN</code> frames.</li>
+      <li><strong>Wide-Window RST Acceptance:</strong> Pre-RFC 5961 stacks accepted any <code>RST</code> within a <code>1 MB</code> scaled window, threatening long-lived BGP (<code>:179</code>) sessions.</li>
+      <li><strong>Cleartext Byte-Stream Trust:</strong> Unencrypted admin protocols validate only 32-bit <code>SEQ</code> bounds, lacking cryptographic payload authenticity.</li>
+    </ul>
+  </div>
+  <div slot="defense">
+    <ul class="list-disc pl-5 space-y-1.5">
+      <li><strong>Zero-RAM Verification:</strong> Enable kernel <code>tcp_syncookies=1</code> on hosts and <strong>OpenBSD <code>pf synproxy state</code></strong> at DMZ perimeters!</li>
+      <li><strong>Exact-Sequence & TCP-AO / GTSM:</strong> Enforce <strong>RFC 5961 Challenge ACKs</strong> globally; protect eBGP (<code>:179</code>) with <code>TTL Security (GTSM, ttl = 255)</code> + <code>tcp md5sig</code> / <code>TCP-AO</code>!</li>
+      <li><strong>Mandatory AEAD Transport:</strong> Replace Telnet/HTTP admin channels with <strong>SSH</strong> (<code>chacha20-poly1305</code>) or <strong>TLS 1.3</strong> so tampered segments fail MAC verification instantly.</li>
+    </ul>
+  </div>
+</AttackDefenseSplit>
+
+---
+
+## 3. Kernel Internals: Dual Listen Queues & Timestamp-Backed `SYN` Cookies
+
+<UnderTheHood title="Inside Linux Dual Accept Queues (SYN Backlog vs. somaxconn) & Timestamp-Encoded SYN Cookies" tag="Linux net/ipv4/syncookies.c & OpenBSD pf">
+When high-traffic production servers drop incoming connections, engineers always inspect **both** kernel listen queues:
+1. **Half-Open SYN Queue (`net.ipv4.tcp_max_syn_backlog`)**: Holds `SYN_RCVD` mini-sockets (`struct request_sock`) waiting for the 3rd packet (`ACK`). Once full (or at all times if `tcp_syncookies = 2`), `net/ipv4/syncookies.c` switches seamlessly to stateless `SYN` cookies and increments `TcpExtSyncookiesSent`!
+2. **Completed Accept Queue (`net.core.somaxconn` & `listen(fd, backlog)`)**: Holds fully `ESTABLISHED` sockets waiting for your Go/Rust/Nginx worker thread to call `accept()`. Monitor overflows live via `nstat -az | grep -E 'ListenOverflows|ListenDrops'`.
+3. **Preserving `Window Scale` & `SACK` Across `SYN` Cookies**:
+   - Look back at the 32-bit `SYN` cookie diagram above: the `ISN` only had `3` bits for `MSS`—where did `Window Scale (WS)` and `SACK Permitted` go?!
+   - Cleverly, if the client sent the **TCP `Timestamps` option (`RFC 7323`)**, Linux stamps the **lower 6 bits of its `TSval` timestamp** (`4` bits for `WScale` + `1` bit `SACK` + `1` bit `ECN`)! When the client echoes that `TSval` back inside `TSecr` on the final `ACK`, Linux recovers `WScale`, `SACK`, and `ECN` losslessly with zero stored state!
+</UnderTheHood>
+
+---
+
+## 4. Multi-OS Blue Team CLI: OpenBSD `pf synproxy` & Linux Kernel Hardening
+
+### 4.1 OpenBSD `pf-fw`: `synproxy state`, `modulate state` & `antispoof` (`Lab 11`)
+
+```sh node=node-pf-fw title="Deploy synproxy state + modulate state perimeter shield on OpenBSD pf-fw"
+cat << 'EOF' > /etc/pf.conf
+wan_if = "vio0"
+dmz_if = "vio1"
+dmz_srv = "10.110.20.80"
+
+set skip on lo
+set block-policy drop
+
+match in all scrub (no-df random-id reassemble tcp)
+
+block log all
+antispoof quick for { $wan_if, $dmz_if }
+
+# Edge SYN Proxy: completes 3-way handshake on vio0 BEFORE touching dmz-srv!
+pass in on $wan_if inet proto tcp from any to $dmz_srv port 8080 \
+    flags S/SA synproxy state (max-src-conn 50, max-src-conn-rate 20/5)
+
+# Modulate backend ISNs with strong cryptographic PRNG offsets
+pass out on $dmz_if inet proto tcp from any to $dmz_srv port 8080 \
+    flags S/SA modulate state
+
+pass inet proto icmp icmp-type echoreq keep state
+EOF
+
+pfctl -nf /etc/pf.conf && pfctl -f /etc/pf.conf && pfctl -e
+
+# Inspect active spliced sequence deltas & bad-offset / synproxy counters:
+pfctl -ss -vv
+pfctl -si | grep -iE "state|synproxy|offset"
+```
+
+### 4.2 Linux Server & `nftables synproxy` Hardening (`Debian` / `Alpine`)
+
+```sh os="Linux DMZ Server & Edge Firewall" title="Harden Linux TCP sysctls (SYN cookies + RFC 5961 + RFC 1337) & monitor telemetry"
+# 1. Kernel TCP stack hardening (/etc/sysctl.d/90-tcp-security.conf)
+sysctl -w net.ipv4.tcp_syncookies=1
+sysctl -w net.ipv4.tcp_max_syn_backlog=4096
+sysctl -w net.core.somaxconn=4096
+sysctl -w net.ipv4.tcp_rfc1337=1                # Protect TIME_WAIT sockets against stray RSTs!
+sysctl -w net.ipv4.tcp_challenge_ack_limit=1000 # RFC 5961 Challenge ACK rate cap
+sysctl -w net.ipv4.conf.all.rp_filter=1         # Strict Reverse-Path Filtering (BCP 38)
+
+# 2. Live telemetry: check half-open sockets, SYN cookies, and Challenge ACKs!
+ss -tan state syn-recv
+nstat -az | grep -iE "Syncookies|ChallengeAck|TCPReqQFull|ListenDrops"
+
+# 3. Equivalent perimeter SYN Proxy in Linux nftables (netfilter nf_synproxy):
+# table inet filter {
+#   chain forward {
+#     type filter hook forward priority filter;
+#     ct state invalid,untracked synproxy mss 1460 wscale 7 timestamp sack-perm
+#   }
+# }
+```
+
+---
+
+## 5. Hands-On Etherloom Wire Exercise: Dual-Wire `synproxy` Proof (`Lab 11`)
+
+<EtherloomLabCard labId="11-tcp-synflood-rst-hijacking" />
+
+### Verify It Yourself on the Wire
+1. **Launch Lab 11 (`11-tcp-synflood-rst-hijacking`)** (or download the **`11-tcp-synflood-rst-hijacking-bundle.zip`** archive) and bring up `pf-fw`, `dmz-srv` (`:8080`), `legit-client`, and `attacker-tcp`.
+2. **Record Both Sides of `pf-fw` Simultaneously**: Click **Record `.pcap`** on **`link-fw-wan`** (`sw-wan ── pf-fw:vio0`) and **`link-fw-dmz`** (`pf-fw:vio1 ── dmz-srv:eth0`), then fetch `:8080` from `legit-client` (`nc -w 2 10.110.20.80 8080`).
+3. **Compare Both Captures in `tcpflowy`**:
+   - On **`link-fw-wan`**, inspect the timestamp of `SYN, ACK` (`win = 0`): `pf-fw` generated that `SYN, ACK` itself in `< 0.1 ms`!
+   - On **`link-fw-dmz`**, look at the timestamp of the very first `SYN` reaching `dmz-srv`: it occurs **after** `legit-client`'s 3rd packet (`ACK`) arrived on `link-fw-wan`! Compare the raw 32-bit `ISN` in both captures (`tcp.flags.syn == 1`)—they are completely different 32-bit numbers spliced seamlessly by `pf-fw`!
+4. **Verify Uncompleted `SYN` Isolation**: Test what happens when an unreachable/filtered return path leaves a `SYN` half-open (for example, temporarily dropping outbound `SYN,ACK` reception on `attacker-tcp` via `iptables`/`nft` while initiating `nc -w 1 10.110.20.80 8080`): `link-fw-wan` records the `PROXY` state in `pfctl -ss`, while **`link-fw-dmz` records `0` packets** and `dmz-srv`'s `ss -tan state syn-recv` stays completely empty (`0`)!

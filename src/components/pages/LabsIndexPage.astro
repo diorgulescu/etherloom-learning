@@ -1,0 +1,287 @@
+---
+import BaseLayout from '../../layouts/BaseLayout.astro';
+import EtherloomLabCard from '../interactive/EtherloomLabCard.astro';
+import {
+  GUEST_OS_FILTERS,
+  LABS_CATALOG,
+  getLabGuestOsTags,
+} from '../../data/labs';
+import type { Locale } from '../../i18n/routes';
+
+interface Props {
+  lang: Locale;
+}
+
+const { lang } = Astro.props;
+const isRo = lang === 'ro';
+
+const title = isRo
+  ? 'Cele 14 laboratoare ghidate multi-OS Etherloom'
+  : 'All 14 Guided Multi-OS Etherloom Labs';
+const lead = isRo
+  ? 'Explorează și filtrează laboratoarele 00–13 după nivel de dificultate și sistem de operare. Fiecare laborator oferă topologie declarativă topology.toml compatibilă cu SSD-uri externe, ghid pas cu pas și semnături Wireshark / tcpflowy.'
+  : 'Filter Labs 00–13 by difficulty tier and guest OS family. Every lab ships a declarative topology.toml + README.md ready for external SSD workspaces, step-by-step console walkthroughs, and Wireshark / tcpflowy wire proofs.';
+
+const difficultyPills = [
+  { id: 'all', label: isRo ? `Toate (${LABS_CATALOG.length})` : `All (${LABS_CATALOG.length})` },
+  { id: 'Absolute Beginner', label: isRo ? 'Începător absolut (Lab 00)' : 'Absolute Beginner (Lab 00)' },
+  { id: 'Beginner', label: isRo ? 'Începător' : 'Beginner' },
+  { id: 'Intermediate', label: isRo ? 'Intermediar' : 'Intermediate' },
+  { id: 'Advanced', label: isRo ? 'Avansat' : 'Advanced' },
+  { id: 'security', label: isRo ? 'Securitate / Red-Blue' : 'Security / Red-Blue' },
+];
+---
+
+<BaseLayout title={title} description={lead} lang={lang}>
+  <main data-pagefind-body class="mx-auto max-w-6xl px-4 py-12 sm:px-6 lg:px-8">
+    <div class="max-w-3xl">
+      <div class="font-mono text-xs font-bold uppercase tracking-wider text-loom-emerald">
+        {isRo ? 'PORTAL INTERACTIV DE LABORATOARE MULTI-OS' : 'INTERACTIVE MULTI-OS LAB BROWSER'}
+      </div>
+      <h1 class="mt-2 font-display text-3xl font-bold text-loom-ink sm:text-4xl">
+        {title}
+      </h1>
+      <p class="mt-3 text-base leading-relaxed text-loom-muted">
+        {lead}
+      </p>
+    </div>
+
+    <etherloom-labs-browser
+      class="mt-8 block"
+      data-total={LABS_CATALOG.length}
+      data-lang={lang}
+    >
+      <!-- Filter Controls -->
+      <section
+        data-pagefind-ignore
+        class="rounded-2xl border border-loom-border bg-loom-card p-4 shadow-sm sm:p-5"
+        aria-label={isRo ? 'Filtre laboratoare' : 'Lab filters'}
+      >
+        <div class="flex flex-col gap-4">
+          <!-- Row 1: Difficulty / Track -->
+          <div>
+            <div class="mb-2 font-mono text-[11px] font-bold uppercase tracking-wider text-loom-muted">
+              {isRo ? 'Nivel de dificultate & categorie' : 'Difficulty & Focus'}
+            </div>
+            <div class="flex flex-wrap gap-2" role="group">
+              {
+                difficultyPills.map((pill, idx) => (
+                  <button
+                    type="button"
+                    data-filter-diff={pill.id}
+                    aria-pressed={idx === 0 ? 'true' : 'false'}
+                    class:list={[
+                      'rounded-lg border px-3 py-1.5 font-mono text-xs font-semibold transition-colors',
+                      idx === 0
+                        ? 'border-cyan-400/60 bg-cyan-500/15 text-loom-cyan'
+                        : 'border-loom-border bg-loom-panel text-loom-muted hover:border-cyan-400/40 hover:text-loom-ink',
+                    ]}
+                  >
+                    {pill.label}
+                  </button>
+                ))
+              }
+            </div>
+          </div>
+
+          <!-- Row 2: Guest OS -->
+          <div>
+            <div class="mb-2 font-mono text-[11px] font-bold uppercase tracking-wider text-loom-muted">
+              {isRo ? 'Sistem de operare (Guest OS)' : 'Guest Operating System'}
+            </div>
+            <div class="flex flex-wrap gap-2" role="group">
+              <button
+                type="button"
+                data-filter-os="all"
+                aria-pressed="true"
+                class="rounded-lg border border-emerald-400/60 bg-emerald-500/15 px-3 py-1.5 font-mono text-xs font-semibold text-loom-emerald transition-colors"
+              >
+                {isRo ? 'Toate OS-urile' : 'All Guest OSes'}
+              </button>
+              {
+                GUEST_OS_FILTERS.map((os) => (
+                  <button
+                    type="button"
+                    data-filter-os={os}
+                    aria-pressed="false"
+                    class="rounded-lg border border-loom-border bg-loom-panel px-3 py-1.5 font-mono text-xs font-semibold text-loom-muted transition-colors hover:border-emerald-400/40 hover:text-loom-ink"
+                  >
+                    {os}
+                  </button>
+                ))
+              }
+            </div>
+          </div>
+
+          <!-- Status Bar -->
+          <div class="flex flex-wrap items-center justify-between gap-2 border-t border-loom-border pt-3 font-mono text-xs text-loom-muted">
+            <span data-labs-count>
+              {
+                isRo
+                  ? `Afișate ${LABS_CATALOG.length} din ${LABS_CATALOG.length} laboratoare`
+                  : `Showing ${LABS_CATALOG.length} of ${LABS_CATALOG.length} guided labs`
+              }
+            </span>
+            <button
+              type="button"
+              data-labs-reset
+              class="hidden font-semibold text-loom-cyan hover:underline"
+            >
+              {isRo ? 'Resetează filtrele' : 'Reset filters'}
+            </button>
+          </div>
+        </div>
+      </section>
+
+      <!-- Empty State -->
+      <div
+        data-labs-empty
+        class="mt-8 hidden rounded-2xl border border-loom-border bg-loom-card p-8 text-center"
+      >
+        <p class="font-display text-base font-bold text-loom-ink">
+          {
+            isRo
+              ? 'Niciun laborator nu corespunde combinației curente de filtre.'
+              : 'No guided labs match this exact Difficulty + Guest OS combination.'
+          }
+        </p>
+        <button
+          type="button"
+          data-labs-reset-empty
+          class="mt-3 rounded-lg bg-cyan-500 px-4 py-1.5 font-display text-xs font-bold text-slate-950 hover:bg-cyan-400"
+        >
+          {isRo ? `Afișează toate cele ${LABS_CATALOG.length} laboratoare` : `Show all ${LABS_CATALOG.length} labs`}
+        </button>
+      </div>
+
+      <!-- Lab Cards List -->
+      <div class="mt-8 space-y-8">
+        {
+          LABS_CATALOG.map((lab) => {
+            const osTags = getLabGuestOsTags(lab.id);
+            const isSec = lab.track === '04-security-and-whitehat';
+            return (
+              <div
+                data-lab-item
+                data-lab-diff={lab.difficulty}
+                data-lab-security={isSec ? 'true' : 'false'}
+                data-lab-os={osTags.join('|')}
+              >
+                <EtherloomLabCard labId={lab.id} lang={lang} />
+              </div>
+            );
+          })
+        }
+      </div>
+    </etherloom-labs-browser>
+  </main>
+</BaseLayout>
+
+<script>
+  class EtherloomLabsBrowser extends HTMLElement {
+    connectedCallback() {
+      const diffBtns = Array.from(
+        this.querySelectorAll<HTMLButtonElement>('[data-filter-diff]')
+      );
+      const osBtns = Array.from(
+        this.querySelectorAll<HTMLButtonElement>('[data-filter-os]')
+      );
+      const items = Array.from(
+        this.querySelectorAll<HTMLElement>('[data-lab-item]')
+      );
+      const countEl = this.querySelector<HTMLElement>('[data-labs-count]');
+      const emptyEl = this.querySelector<HTMLElement>('[data-labs-empty]');
+      const resetBtn = this.querySelector<HTMLButtonElement>('[data-labs-reset]');
+      const resetEmptyBtn = this.querySelector<HTMLButtonElement>(
+        '[data-labs-reset-empty]'
+      );
+      const isRo = this.dataset.lang === 'ro';
+      const total = items.length;
+
+      let activeDiff = 'all';
+      let activeOs = 'all';
+
+      const applyActiveStyle = (
+        buttons: HTMLButtonElement[],
+        activeValue: string,
+        attr: 'filterDiff' | 'filterOs',
+        tone: 'cyan' | 'emerald'
+      ) => {
+        const activeClasses =
+          tone === 'cyan'
+            ? ['border-cyan-400/60', 'bg-cyan-500/15', 'text-loom-cyan']
+            : ['border-emerald-400/60', 'bg-emerald-500/15', 'text-loom-emerald'];
+        const idleClasses = ['border-loom-border', 'bg-loom-panel', 'text-loom-muted'];
+
+        buttons.forEach((btn) => {
+          const isSelected = btn.dataset[attr] === activeValue;
+          btn.setAttribute('aria-pressed', String(isSelected));
+          activeClasses.forEach((c) => btn.classList.toggle(c, isSelected));
+          idleClasses.forEach((c) => btn.classList.toggle(c, !isSelected));
+        });
+      };
+
+      const render = () => {
+        let visible = 0;
+        items.forEach((item) => {
+          const itemDiff = item.dataset.labDiff || '';
+          const isSec = item.dataset.labSecurity === 'true';
+          const osList = (item.dataset.labOs || '').split('|');
+
+          const diffOk =
+            activeDiff === 'all' ||
+            (activeDiff === 'security' ? isSec : itemDiff === activeDiff);
+          const osOk = activeOs === 'all' || osList.includes(activeOs);
+          const show = diffOk && osOk;
+
+          item.classList.toggle('hidden', !show);
+          if (show) visible++;
+        });
+
+        if (countEl) {
+          countEl.textContent = isRo
+            ? `Afișate ${visible} din ${total} laboratoare`
+            : `Showing ${visible} of ${total} guided labs`;
+        }
+        if (emptyEl) {
+          emptyEl.classList.toggle('hidden', visible > 0);
+        }
+        if (resetBtn) {
+          resetBtn.classList.toggle(
+            'hidden',
+            activeDiff === 'all' && activeOs === 'all'
+          );
+        }
+
+        applyActiveStyle(diffBtns, activeDiff, 'filterDiff', 'cyan');
+        applyActiveStyle(osBtns, activeOs, 'filterOs', 'emerald');
+      };
+
+      diffBtns.forEach((btn) => {
+        btn.addEventListener('click', () => {
+          activeDiff = btn.dataset.filterDiff || 'all';
+          render();
+        });
+      });
+
+      osBtns.forEach((btn) => {
+        btn.addEventListener('click', () => {
+          activeOs = btn.dataset.filterOs || 'all';
+          render();
+        });
+      });
+
+      const resetAll = () => {
+        activeDiff = 'all';
+        activeOs = 'all';
+        render();
+      };
+      resetBtn?.addEventListener('click', resetAll);
+      resetEmptyBtn?.addEventListener('click', resetAll);
+    }
+  }
+
+  if (!customElements.get('etherloom-labs-browser')) {
+    customElements.define('etherloom-labs-browser', EtherloomLabsBrowser);
+  }
+</script>

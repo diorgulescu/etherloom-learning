@@ -1,0 +1,812 @@
+---
+import { getLocaleFromPath, type Locale } from '../../i18n/routes';
+
+interface Props {
+  initialPreset?: 'log-pipe' | 'overwrite-vs-append' | 'stderr-blackhole' | 'merge-and-tee';
+  lang?: Locale;
+}
+
+const { initialPreset = 'log-pipe', lang } = Astro.props;
+const locale: Locale = lang ?? getLocaleFromPath(Astro.url.pathname);
+const isRo = locale === 'ro';
+
+interface StageLine {
+  text: string;
+  kept?: boolean;
+}
+
+interface PipelineStage {
+  id: string;
+  cmd: string;
+  badge: string;
+  summary: { en: string; ro: string };
+  stdinSource: { en: string; ro: string };
+  stdinLines: StageLine[];
+  stdoutTarget: { en: string; ro: string };
+  stdoutLines: string[];
+  stderrTarget: { en: string; ro: string };
+  stderrLines: string[];
+  diskNote?: { path: string; mode: 'overwrite' | 'append' | 'sink' | 'tee'; lines: string[] };
+}
+
+interface PipelinePreset {
+  id: string;
+  label: { en: string; ro: string };
+  fullCommand: string;
+  scenario: { en: string; ro: string };
+  stages: PipelineStage[];
+}
+
+const PRESETS: PipelinePreset[] = [
+  {
+    id: 'log-pipe',
+    label: {
+      en: '1. Log Analysis Pipe (|)',
+      ro: '1. Analiză jurnal prin pipe (|)',
+    },
+    fullCommand: `cat access.log | grep "404" | awk '{print $1}' | sort | uniq -c`,
+    scenario: {
+      en: 'Count how many 404 Not Found errors each client IP triggered—chaining 5 tiny UNIX tools over stdout → stdin.',
+      ro: 'Numără câte erori 404 Not Found a generat fiecare IP client — înlănțuind 5 utilitare UNIX simple prin stdout → stdin.',
+    },
+    stages: [
+      {
+        id: 's1',
+        cmd: 'cat access.log',
+        badge: 'Stage 1 • Read File',
+        summary: {
+          en: 'cat opens access.log from disk and streams all 6 plain-text lines out through fd 1 (stdout) into the kernel pipe buffer.',
+          ro: 'cat deschide fișierul access.log de pe disc și trimite toate cele 6 rânduri text prin fd 1 (stdout) către buffer-ul pipe din kernel.',
+        },
+        stdinSource: { en: 'Disk file: access.log (6 lines)', ro: 'Fișier pe disc: access.log (6 rânduri)' },
+        stdinLines: [
+          { text: '203.0.113.45 GET /admin.php 404', kept: true },
+          { text: '192.0.2.10   GET /index.html 200', kept: true },
+          { text: '198.51.100.9 GET /wp-login.php 404', kept: true },
+          { text: '203.0.113.45 GET /.env 404', kept: true },
+          { text: '192.0.2.10   GET /style.css 200', kept: true },
+          { text: '203.0.113.45 GET /backup.zip 404', kept: true },
+        ],
+        stdoutTarget: { en: 'Pipe → grep "404" (fd 0)', ro: 'Pipe → grep "404" (fd 0)' },
+        stdoutLines: [
+          '203.0.113.45 GET /admin.php 404',
+          '192.0.2.10   GET /index.html 200',
+          '198.51.100.9 GET /wp-login.php 404',
+          '203.0.113.45 GET /.env 404',
+          '192.0.2.10   GET /style.css 200',
+          '203.0.113.45 GET /backup.zip 404',
+        ],
+        stderrTarget: { en: 'Terminal screen (unused — 0 errors)', ro: 'Ecranul terminalului (0 erori)' },
+        stderrLines: [],
+      },
+      {
+        id: 's2',
+        cmd: 'grep "404"',
+        badge: 'Stage 2 • Filter Rows',
+        summary: {
+          en: 'grep reads line-by-line from fd 0 (stdin). Lines matching "404" pass to fd 1 (stdout); the two "200" lines are discarded.',
+          ro: 'grep citește rând cu rând din fd 0 (stdin). Rândurile care conțin "404" trec spre fd 1 (stdout); cele două rânduri cu "200" sunt eliminate.',
+        },
+        stdinSource: { en: 'From cat stdout (6 lines)', ro: 'Din stdout-ul lui cat (6 rânduri)' },
+        stdinLines: [
+          { text: '203.0.113.45 GET /admin.php 404', kept: true },
+          { text: '192.0.2.10   GET /index.html 200', kept: false },
+          { text: '198.51.100.9 GET /wp-login.php 404', kept: true },
+          { text: '203.0.113.45 GET /.env 404', kept: true },
+          { text: '192.0.2.10   GET /style.css 200', kept: false },
+          { text: '203.0.113.45 GET /backup.zip 404', kept: true },
+        ],
+        stdoutTarget: { en: "Pipe → awk '{print $1}' (4 lines)", ro: "Pipe → awk '{print $1}' (4 rânduri)" },
+        stdoutLines: [
+          '203.0.113.45 GET /admin.php 404',
+          '198.51.100.9 GET /wp-login.php 404',
+          '203.0.113.45 GET /.env 404',
+          '203.0.113.45 GET /backup.zip 404',
+        ],
+        stderrTarget: { en: 'Terminal screen (0 errors)', ro: 'Ecranul terminalului (0 erori)' },
+        stderrLines: [],
+      },
+      {
+        id: 's3',
+        cmd: "awk '{print $1}'",
+        badge: 'Stage 3 • Slice Column 1',
+        summary: {
+          en: 'awk splits each incoming line on whitespace and prints only field $1 (the client IPv4 address) to fd 1 (stdout).',
+          ro: 'awk împarte fiecare rând după spații și afișează doar câmpul $1 (adresa IPv4 a clientului) pe fd 1 (stdout).',
+        },
+        stdinSource: { en: 'From grep stdout (4 lines)', ro: 'Din stdout-ul lui grep (4 rânduri)' },
+        stdinLines: [
+          { text: '203.0.113.45 GET /admin.php 404', kept: true },
+          { text: '198.51.100.9 GET /wp-login.php 404', kept: true },
+          { text: '203.0.113.45 GET /.env 404', kept: true },
+          { text: '203.0.113.45 GET /backup.zip 404', kept: true },
+        ],
+        stdoutTarget: { en: 'Pipe → sort (4 IP strings)', ro: 'Pipe → sort (4 adrese IP)' },
+        stdoutLines: ['203.0.113.45', '198.51.100.9', '203.0.113.45', '203.0.113.45'],
+        stderrTarget: { en: 'Terminal screen (0 errors)', ro: 'Ecranul terminalului (0 erori)' },
+        stderrLines: [],
+      },
+      {
+        id: 's4',
+        cmd: 'sort',
+        badge: 'Stage 4 • Group Duplicates',
+        summary: {
+          en: 'uniq only merges ADJACENT identical lines! Running sort first groups all identical IPs consecutively.',
+          ro: 'uniq contopește doar rândurile identice ADIACENTE! Rularea lui sort mai întâi grupează consecutiv adresele IP identice.',
+        },
+        stdinSource: { en: 'From awk stdout (unsorted)', ro: 'Din stdout-ul lui awk (nesortat)' },
+        stdinLines: [
+          { text: '203.0.113.45', kept: true },
+          { text: '198.51.100.9', kept: true },
+          { text: '203.0.113.45', kept: true },
+          { text: '203.0.113.45', kept: true },
+        ],
+        stdoutTarget: { en: 'Pipe → uniq -c (sorted)', ro: 'Pipe → uniq -c (sortat)' },
+        stdoutLines: ['198.51.100.9', '203.0.113.45', '203.0.113.45', '203.0.113.45'],
+        stderrTarget: { en: 'Terminal screen (0 errors)', ro: 'Ecranul terminalului (0 erori)' },
+        stderrLines: [],
+      },
+      {
+        id: 's5',
+        cmd: 'uniq -c',
+        badge: 'Stage 5 • Count & Print',
+        summary: {
+          en: 'uniq -c collapses consecutive identical lines and prefixes each unique IP with its occurrence count on the terminal.',
+          ro: 'uniq -c comprimă rândurile identice consecutive și adaugă în față numărul de apariții, afișând rezultatul pe ecran.',
+        },
+        stdinSource: { en: 'From sort stdout (4 sorted lines)', ro: 'Din stdout-ul lui sort (4 rânduri sortate)' },
+        stdinLines: [
+          { text: '198.51.100.9', kept: true },
+          { text: '203.0.113.45', kept: true },
+          { text: '203.0.113.45', kept: true },
+          { text: '203.0.113.45', kept: true },
+        ],
+        stdoutTarget: { en: 'Terminal TTY screen (Final Output)', ro: 'Ecranul terminalului TTY (Rezultat final)' },
+        stdoutLines: ['      1 198.51.100.9', '      3 203.0.113.45'],
+        stderrTarget: { en: 'Terminal screen (0 errors)', ro: 'Ecranul terminalului (0 erori)' },
+        stderrLines: [],
+      },
+    ],
+  },
+  {
+    id: 'overwrite-vs-append',
+    label: {
+      en: '2. > Overwrite vs >> Append',
+      ro: '2. > Suprascriere vs >> Adăugare',
+    },
+    fullCommand: `echo "nameserver 1.1.1.1" > resolv.conf   # vs   echo "nameserver 9.9.9.9" >> resolv.conf`,
+    scenario: {
+      en: 'Compare how single > truncates an existing file to 0 bytes first (O_TRUNC), whereas double >> safely appends at the end (O_APPEND).',
+      ro: 'Compară cum un singur > golește mai întâi fișierul existent la 0 octeți (O_TRUNC), în timp ce >> adaugă în siguranță la final (O_APPEND).',
+    },
+    stages: [
+      {
+        id: 'r1',
+        cmd: 'echo "nameserver 1.1.1.1" > resolv.conf',
+        badge: 'Operator > • Truncate & Overwrite',
+        summary: {
+          en: 'Before echo even runs, the shell opens resolv.conf with O_WRONLY | O_CREAT | O_TRUNC—wiping previous lines instantly—then connects fd 1 (stdout) to the file.',
+          ro: 'Înainte ca echo să pornească, shell-ul deschide resolv.conf cu O_WRONLY | O_CREAT | O_TRUNC — ștergând instantaneu vechile rânduri — și leagă fd 1 (stdout) la fișier.',
+        },
+        stdinSource: {
+          en: 'Prior resolv.conf on disk (WIPED by >)',
+          ro: 'Vechiul resolv.conf pe disc (ȘTERS de >)',
+        },
+        stdinLines: [
+          { text: '# Old corporate DNS config', kept: false },
+          { text: 'nameserver 10.0.0.53', kept: false },
+        ],
+        stdoutTarget: { en: 'Redirected fd 1 → resolv.conf (O_TRUNC)', ro: 'fd 1 redirecționat → resolv.conf (O_TRUNC)' },
+        stdoutLines: ['nameserver 1.1.1.1'],
+        stderrTarget: { en: 'Terminal screen (0 errors)', ro: 'Ecranul terminalului (0 erori)' },
+        stderrLines: [],
+        diskNote: {
+          path: 'resolv.conf (after >)',
+          mode: 'overwrite',
+          lines: ['nameserver 1.1.1.1'],
+        },
+      },
+      {
+        id: 'r2',
+        cmd: 'echo "nameserver 9.9.9.9" >> resolv.conf',
+        badge: 'Operator >> • Safe Append',
+        summary: {
+          en: 'Double >> opens resolv.conf with O_APPEND. Existing lines remain untouched, and the kernel seeks to EOF before writing fd 1 (stdout).',
+          ro: 'Dublul >> deschide resolv.conf cu O_APPEND. Rândurile existente rămân intacte, iar kernelul scrie fd 1 (stdout) exact la sfârșitul fișierului.',
+        },
+        stdinSource: {
+          en: 'Existing resolv.conf on disk (PRESERVED)',
+          ro: 'Fișierul resolv.conf existent (PĂSTRAT)',
+        },
+        stdinLines: [{ text: 'nameserver 1.1.1.1', kept: true }],
+        stdoutTarget: { en: 'Redirected fd 1 >> resolv.conf (O_APPEND)', ro: 'fd 1 redirecționat >> resolv.conf (O_APPEND)' },
+        stdoutLines: ['nameserver 9.9.9.9'],
+        stderrTarget: { en: 'Terminal screen (0 errors)', ro: 'Ecranul terminalului (0 erori)' },
+        stderrLines: [],
+        diskNote: {
+          path: 'resolv.conf (after >>)',
+          mode: 'append',
+          lines: ['nameserver 1.1.1.1', 'nameserver 9.9.9.9'],
+        },
+      },
+    ],
+  },
+  {
+    id: 'stderr-blackhole',
+    label: {
+      en: '3. Isolating Errors (2>/dev/null)',
+      ro: '3. Izolarea erorilor (2>/dev/null)',
+    },
+    fullCommand: `find /etc -name "*.conf" 2>/dev/null | head -n 2`,
+    scenario: {
+      en: 'Why fd 1 (stdout) and fd 2 (stderr) are separate: silence Permission denied noise via 2>/dev/null while keeping clean data in the pipe!',
+      ro: 'De ce fd 1 (stdout) și fd 2 (stderr) sunt separate: elimină erorile Permission denied prin 2>/dev/null păstrând datele curate în pipe!',
+    },
+    stages: [
+      {
+        id: 'e1',
+        cmd: 'find /etc -name "*.conf" 2>/dev/null',
+        badge: 'Stage 1 • Split fd 1 vs fd 2',
+        summary: {
+          en: 'As an unprivileged user, find hits protected folders (/etc/ssl/private). Warnings exit fd 2 (stderr) into /dev/null, so ONLY clean file paths enter the pipe on fd 1!',
+          ro: 'Ca utilizator obișnuit, find întâlnește directoare protejate (/etc/ssl/private). Erorile ies pe fd 2 (stderr) spre /dev/null, astfel încât DOAR căile valide intră în pipe pe fd 1!',
+        },
+        stdinSource: { en: 'Directory walk of /etc', ro: 'Parcurgerea arborelui /etc' },
+        stdinLines: [
+          { text: '/etc/resolv.conf (readable)', kept: true },
+          { text: '/etc/ssl/private (mode 0700 root)', kept: false },
+          { text: '/etc/pf.conf (readable)', kept: true },
+          { text: '/etc/sudoers.d (mode 0750 root)', kept: false },
+          { text: '/etc/ntpd.conf (readable)', kept: true },
+        ],
+        stdoutTarget: { en: 'Pipe → head -n 2 (Clean paths only!)', ro: 'Pipe → head -n 2 (Doar căi valide!)' },
+        stdoutLines: ['/etc/resolv.conf', '/etc/pf.conf', '/etc/ntpd.conf'],
+        stderrTarget: { en: 'Redirected fd 2 → /dev/null (Discarded)', ro: 'fd 2 redirecționat → /dev/null (Ignorat)' },
+        stderrLines: [
+          'find: /etc/ssl/private: Permission denied',
+          'find: /etc/sudoers.d: Permission denied',
+        ],
+        diskNote: {
+          path: '/dev/null (Kernel Bit Bucket)',
+          mode: 'sink',
+          lines: ['(2 stderr lines discarded; 0 bytes stored)'],
+        },
+      },
+      {
+        id: 'e2',
+        cmd: 'head -n 2',
+        badge: 'Stage 2 • Take First 2 Clean Lines',
+        summary: {
+          en: 'Because stderr never entered the pipe, head -n 2 receives pure configuration paths and prints the first two cleanly.',
+          ro: 'Deoarece erorile stderr nu au intrat niciodată în pipe, head -n 2 primește exclusiv căi curate și afișează primele două.',
+        },
+        stdinSource: { en: 'From find stdout (3 clean paths)', ro: 'Din stdout-ul lui find (3 căi curate)' },
+        stdinLines: [
+          { text: '/etc/resolv.conf', kept: true },
+          { text: '/etc/pf.conf', kept: true },
+          { text: '/etc/ntpd.conf', kept: false },
+        ],
+        stdoutTarget: { en: 'Terminal TTY screen', ro: 'Ecranul terminalului TTY' },
+        stdoutLines: ['/etc/resolv.conf', '/etc/pf.conf'],
+        stderrTarget: { en: 'Terminal screen (0 errors)', ro: 'Ecranul terminalului (0 erori)' },
+        stderrLines: [],
+      },
+    ],
+  },
+  {
+    id: 'merge-and-tee',
+    label: {
+      en: '4. Merge & Split (2>&1 | tee)',
+      ro: '4. Unificare și tee (2>&1 | tee)',
+    },
+    fullCommand: `pfctl -vnf /etc/pf.conf 2>&1 | tee /tmp/pf-audit.log`,
+    scenario: {
+      en: 'Merge fd 2 (stderr) into fd 1 (stdout) with 2>&1 so both parsed rules AND syntax warnings are seen live on screen AND saved to disk by tee.',
+      ro: 'Unifică fd 2 (stderr) peste fd 1 (stdout) cu 2>&1 astfel încât atât regulile valide CÂT ȘI erorile de sintaxă să apară pe ecran și în fișier prin tee.',
+    },
+    stages: [
+      {
+        id: 'm1',
+        cmd: 'pfctl -vnf /etc/pf.conf 2>&1',
+        badge: 'Stage 1 • dup2(1, 2) Stream Merge',
+        summary: {
+          en: 'Normally pipes only carry fd 1 (stdout). Adding 2>&1 points fd 2 at the exact same pipe as fd 1, sending both parsed rules and syntax errors downstream.',
+          ro: 'În mod normal, un pipe transportă doar fd 1 (stdout). Adăugarea lui 2>&1 direcționează fd 2 în același pipe cu fd 1, trimițând mai departe și avertismentele.',
+        },
+        stdinSource: { en: 'Config file: /etc/pf.conf', ro: 'Fișier de configurare: /etc/pf.conf' },
+        stdinLines: [
+          { text: 'block drop all', kept: true },
+          { text: 'pass in on vio0 proto tcp to port 22', kept: true },
+          { text: 'pass in proto tcp to port 999999 # typo!', kept: true },
+        ],
+        stdoutTarget: { en: 'Pipe → tee (Merged fd 1 + fd 2)', ro: 'Pipe → tee (fd 1 + fd 2 unificate)' },
+        stdoutLines: [
+          'block drop all',
+          'pass in on vio0 proto tcp from any to any port = 22 flags S/SA keep state',
+          '/etc/pf.conf:3: port 999999 is out of range (from fd 2!)',
+        ],
+        stderrTarget: { en: 'Merged into fd 1 via 2>&1', ro: 'Unificat în fd 1 prin 2>&1' },
+        stderrLines: ['/etc/pf.conf:3: port 999999 is out of range → routed to fd 1'],
+      },
+      {
+        id: 'm2',
+        cmd: 'tee /tmp/pf-audit.log',
+        badge: 'Stage 2 • T-Splitter (Screen + Disk)',
+        summary: {
+          en: 'Named after a plumber’s T-joint, tee reads fd 0 (stdin) and writes identical copies to /tmp/pf-audit.log AND fd 1 (your terminal).',
+          ro: 'Numit după un teu de instalații, tee citește fd 0 (stdin) și scrie simultan o copie în /tmp/pf-audit.log ȘI pe fd 1 (ecranul terminalului).',
+        },
+        stdinSource: { en: 'Merged stream from pfctl (3 lines)', ro: 'Fluxul unificat de la pfctl (3 rânduri)' },
+        stdinLines: [
+          { text: 'block drop all', kept: true },
+          { text: 'pass in on vio0 proto tcp ... port = 22', kept: true },
+          { text: '/etc/pf.conf:3: port 999999 is out of range', kept: true },
+        ],
+        stdoutTarget: { en: 'Terminal TTY screen (Live view)', ro: 'Ecranul terminalului TTY (Vizualizare live)' },
+        stdoutLines: [
+          'block drop all',
+          'pass in on vio0 proto tcp ... port = 22',
+          '/etc/pf.conf:3: port 999999 is out of range',
+        ],
+        stderrTarget: { en: 'Terminal screen (0 tee errors)', ro: 'Ecranul terminalului (0 erori tee)' },
+        stderrLines: [],
+        diskNote: {
+          path: '/tmp/pf-audit.log',
+          mode: 'tee',
+          lines: [
+            'block drop all',
+            'pass in on vio0 proto tcp ... port = 22',
+            '/etc/pf.conf:3: port 999999 is out of range',
+          ],
+        },
+      },
+    ],
+  },
+];
+
+const labels = isRo
+  ? {
+      badge: 'SIMULATOR INTERACTIV DE FLUXURI UNIX & PIPELINES',
+      title: 'Urmărește fd 0 (stdin), fd 1 (stdout) și fd 2 (stderr) pas cu pas',
+      legendStdin: 'fd 0 • stdin (Intrare)',
+      legendStdout: 'fd 1 • stdout (Ieșire date)',
+      legendStderr: 'fd 2 • stderr (Erori)',
+      clickHint: 'Selectează un scenariu și apasă pe fiecare etapă a comenzii:',
+      prevBtn: '← Etapa anterioară',
+      nextBtn: 'Etapa următoare →',
+      colIn: 'INTRARE • fd 0 (stdin)',
+      colOut: 'IEȘIRE • fd 1 (stdout)',
+      colErr: 'CANAL ERORI • fd 2 (stderr) & DISC',
+      noErrors: 'Niciun octet emis pe fd 2 (stderr).',
+      droppedTag: 'filtrat',
+    }
+  : {
+      badge: 'INTERACTIVE UNIX STREAMS & PIPELINE SIMULATOR',
+      title: 'Trace fd 0 (stdin), fd 1 (stdout), and fd 2 (stderr) Stage by Stage',
+      legendStdin: 'fd 0 • stdin (Input)',
+      legendStdout: 'fd 1 • stdout (Data Out)',
+      legendStderr: 'fd 2 • stderr (Errors)',
+      clickHint: 'Choose a preset below, then click each stage in the pipeline:',
+      prevBtn: '← Prev Stage',
+      nextBtn: 'Next Stage →',
+      colIn: 'ENTERING • fd 0 (stdin)',
+      colOut: 'EXITING • fd 1 (stdout)',
+      colErr: 'SIDE CHANNEL • fd 2 (stderr) & DISK',
+      noErrors: 'Zero bytes emitted on fd 2 (stderr).',
+      droppedTag: 'filtered out',
+    };
+
+const startPreset = PRESETS.find((p) => p.id === initialPreset) ?? PRESETS[0];
+const firstStage = startPreset.stages[0];
+---
+
+<etherloom-pipeline-visualizer
+  class="not-prose my-7 block overflow-hidden rounded-2xl border border-loom-border bg-loom-card shadow-loom-card"
+  data-locale={locale}
+  data-initial-preset={startPreset.id}
+>
+  <script
+    type="application/json"
+    data-pipeline-payload
+    set:html={JSON.stringify({ presets: PRESETS, labels })}
+  />
+
+  <!-- Top Header & FD Color Legend -->
+  <div class="border-b border-loom-border bg-loom-panel px-4 py-3.5 sm:px-5">
+    <div class="flex flex-wrap items-center justify-between gap-2">
+      <span class="font-mono text-[11px] font-semibold tracking-wider text-loom-cyan">
+        {labels.badge}
+      </span>
+      <div class="flex flex-wrap items-center gap-2 font-mono text-[11px]">
+        <span class="inline-flex items-center gap-1.5 rounded-md border border-indigo-400/40 bg-indigo-500/10 px-2 py-0.5 font-semibold text-loom-indigo">
+          <span class="h-2 w-2 rounded-full bg-[#6366F1]"></span>
+          {labels.legendStdin}
+        </span>
+        <span class="inline-flex items-center gap-1.5 rounded-md border border-cyan-400/40 bg-cyan-500/10 px-2 py-0.5 font-semibold text-loom-cyan">
+          <span class="h-2 w-2 rounded-full bg-[#22D3EE]"></span>
+          {labels.legendStdout}
+        </span>
+        <span class="inline-flex items-center gap-1.5 rounded-md border border-rose-400/40 bg-rose-500/10 px-2 py-0.5 font-semibold text-loom-rose">
+          <span class="h-2 w-2 rounded-full bg-[#F43F5E]"></span>
+          {labels.legendStderr}
+        </span>
+      </div>
+    </div>
+
+    <h4 class="mt-1.5 font-display text-base font-bold text-loom-ink sm:text-lg">
+      {labels.title}
+    </h4>
+
+    <!-- Preset Selector Tabs -->
+    <div class="mt-3 flex flex-wrap gap-1.5" role="tablist">
+      {
+        PRESETS.map((preset) => {
+          const active = preset.id === startPreset.id;
+          return (
+            <button
+              type="button"
+              role="tab"
+              data-pipe-preset={preset.id}
+              aria-selected={active ? 'true' : 'false'}
+              class:list={[
+                'rounded-lg border px-2.5 py-1 font-mono text-xs font-semibold transition-colors',
+                active
+                  ? 'border-cyan-400/60 bg-cyan-500/15 text-loom-cyan'
+                  : 'border-loom-border bg-loom-card text-loom-muted hover:border-cyan-400/40 hover:text-loom-ink',
+              ]}
+            >
+              {preset.label[locale]}
+            </button>
+          );
+        })
+      }
+    </div>
+  </div>
+
+  <!-- Full Command Banner & Clickable Stage Chain -->
+  <div class="border-b border-loom-border bg-loom-canvas/55 px-4 py-3.5 sm:px-5">
+    <p data-pipe-scenario class="text-xs leading-relaxed text-loom-muted sm:text-sm">
+      {startPreset.scenario[locale]}
+    </p>
+
+    <div class="mt-2.5 rounded-xl border border-loom-border bg-loom-terminal px-3.5 py-2.5 font-mono text-xs text-loom-ink overflow-x-auto">
+      <span class="select-none text-loom-emerald">$ </span>
+      <span data-pipe-fullcmd>{startPreset.fullCommand}</span>
+    </div>
+
+    <div class="mt-3 flex flex-wrap items-center justify-between gap-2">
+      <span class="font-mono text-[11px] text-loom-muted">{labels.clickHint}</span>
+      <div class="flex items-center gap-1.5">
+        <button
+          type="button"
+          data-pipe-prev
+          class="rounded-md border border-loom-border bg-loom-panel px-2.5 py-1 font-mono text-[11px] font-semibold text-loom-muted transition-colors hover:border-cyan-400/40 hover:text-loom-ink disabled:opacity-40"
+        >
+          {labels.prevBtn}
+        </button>
+        <button
+          type="button"
+          data-pipe-next
+          class="rounded-md border border-loom-border bg-loom-panel px-2.5 py-1 font-mono text-[11px] font-semibold text-loom-muted transition-colors hover:border-cyan-400/40 hover:text-loom-ink disabled:opacity-40"
+        >
+          {labels.nextBtn}
+        </button>
+      </div>
+    </div>
+
+    <!-- Interactive Stage Nodes -->
+    <div data-pipe-stages class="mt-2.5 flex flex-wrap items-center gap-2">
+      {
+        startPreset.stages.map((st, idx) => (
+          <>
+            <button
+              type="button"
+              data-stage-idx={idx}
+              class:list={[
+                'rounded-xl border px-3 py-1.5 text-left font-mono text-xs transition-all',
+                idx === 0
+                  ? 'border-cyan-400 bg-cyan-500/15 font-bold text-loom-cyan shadow-sm'
+                  : 'border-loom-border bg-loom-card text-loom-ink hover:border-cyan-400/40',
+              ]}
+            >
+              <span class="block text-[10px] uppercase tracking-wider opacity-75">
+                {st.badge}
+              </span>
+              <span>{st.cmd}</span>
+            </button>
+            {idx < startPreset.stages.length - 1 && (
+              <span class="font-mono text-sm font-bold text-loom-cyan" aria-hidden="true">
+                →
+              </span>
+            )}
+          </>
+        ))
+      }
+    </div>
+  </div>
+
+  <!-- Active Stage Explanation -->
+  <div class="border-b border-loom-border bg-loom-panel/70 px-4 py-3 sm:px-5">
+    <div class="flex flex-wrap items-center gap-2">
+      <span
+        data-stage-badge
+        class="rounded-md border border-cyan-400/40 bg-cyan-500/10 px-2 py-0.5 font-mono text-[11px] font-bold text-loom-cyan"
+      >
+        {firstStage.badge}
+      </span>
+      <code data-stage-cmd class="font-mono text-xs font-bold text-loom-ink sm:text-sm">
+        {firstStage.cmd}
+      </code>
+    </div>
+    <p data-stage-summary class="mt-1.5 text-xs leading-relaxed text-loom-ink sm:text-sm">
+      {firstStage.summary[locale]}
+    </p>
+  </div>
+
+  <!-- 3-Column Stream Inspector (fd 0 Indigo | fd 1 Cyan | fd 2 Rose + Disk) -->
+  <div class="grid grid-cols-1 divide-y divide-loom-border lg:grid-cols-3 lg:divide-x lg:divide-y-0">
+    <!-- Column 1: fd 0 stdin -->
+    <div class="p-4">
+      <div class="flex items-center justify-between gap-2">
+        <span class="font-mono text-[11px] font-bold text-loom-indigo">
+          {labels.colIn}
+        </span>
+        <span class="h-2.5 w-2.5 rounded-full bg-[#6366F1]"></span>
+      </div>
+      <div data-stdin-source class="mt-1 font-mono text-[11px] text-loom-muted">
+        {firstStage.stdinSource[locale]}
+      </div>
+      <ul
+        data-stdin-list
+        class="mt-2.5 space-y-1 rounded-xl border border-indigo-400/30 bg-indigo-500/5 p-2.5 font-mono text-xs"
+      >
+        {
+          firstStage.stdinLines.map((line) => (
+            <li
+              class:list={[
+                'flex items-center justify-between gap-2 rounded px-2 py-1',
+                line.kept === false
+                  ? 'line-through opacity-50 text-loom-muted'
+                  : 'bg-loom-card/80 text-loom-ink',
+              ]}
+            >
+              <span class="truncate">{line.text}</span>
+            </li>
+          ))
+        }
+      </ul>
+    </div>
+
+    <!-- Column 2: fd 1 stdout -->
+    <div class="p-4">
+      <div class="flex items-center justify-between gap-2">
+        <span class="font-mono text-[11px] font-bold text-loom-cyan">
+          {labels.colOut}
+        </span>
+        <span class="h-2.5 w-2.5 rounded-full bg-[#22D3EE]"></span>
+      </div>
+      <div data-stdout-target class="mt-1 font-mono text-[11px] text-loom-muted">
+        {firstStage.stdoutTarget[locale]}
+      </div>
+      <ul
+        data-stdout-list
+        class="mt-2.5 space-y-1 rounded-xl border border-cyan-400/35 bg-cyan-500/10 p-2.5 font-mono text-xs text-loom-ink"
+      >
+        {
+          firstStage.stdoutLines.map((line) => (
+            <li class="rounded bg-loom-card/90 px-2 py-1 truncate">{line}</li>
+          ))
+        }
+      </ul>
+    </div>
+
+    <!-- Column 3: fd 2 stderr & Disk Sink -->
+    <div class="p-4">
+      <div class="flex items-center justify-between gap-2">
+        <span class="font-mono text-[11px] font-bold text-loom-rose">
+          {labels.colErr}
+        </span>
+        <span class="h-2.5 w-2.5 rounded-full bg-[#F43F5E]"></span>
+      </div>
+      <div data-stderr-target class="mt-1 font-mono text-[11px] text-loom-muted">
+        {firstStage.stderrTarget[locale]}
+      </div>
+      <ul
+        data-stderr-list
+        class="mt-2.5 space-y-1 rounded-xl border border-rose-400/30 bg-rose-500/5 p-2.5 font-mono text-xs"
+      >
+        <li class="px-2 py-1 italic text-loom-muted">{labels.noErrors}</li>
+      </ul>
+
+      <div data-disk-box class="mt-3 hidden rounded-xl border border-emerald-400/35 bg-emerald-500/10 p-2.5 font-mono text-xs">
+        <div data-disk-title class="font-bold text-loom-emerald"></div>
+        <ul data-disk-lines class="mt-1.5 space-y-1 text-loom-ink"></ul>
+      </div>
+    </div>
+  </div>
+</etherloom-pipeline-visualizer>
+
+<script>
+  class EtherloomPipelineVisualizer extends HTMLElement {
+    connectedCallback() {
+      const payloadEl = this.querySelector('[data-pipeline-payload]');
+      if (!payloadEl || !payloadEl.textContent) return;
+      const { presets, labels } = JSON.parse(payloadEl.textContent);
+      const locale = this.dataset.locale === 'ro' ? 'ro' : 'en';
+
+      let currentPreset =
+        presets.find((p: any) => p.id === this.dataset.initialPreset) || presets[0];
+      let stageIdx = 0;
+
+      const presetBtns = Array.from(
+        this.querySelectorAll<HTMLButtonElement>('[data-pipe-preset]')
+      );
+      const scenarioEl = this.querySelector<HTMLElement>('[data-pipe-scenario]');
+      const fullCmdEl = this.querySelector<HTMLElement>('[data-pipe-fullcmd]');
+      const stagesWrap = this.querySelector<HTMLElement>('[data-pipe-stages]');
+      const prevBtn = this.querySelector<HTMLButtonElement>('[data-pipe-prev]');
+      const nextBtn = this.querySelector<HTMLButtonElement>('[data-pipe-next]');
+
+      const badgeEl = this.querySelector<HTMLElement>('[data-stage-badge]');
+      const cmdEl = this.querySelector<HTMLElement>('[data-stage-cmd]');
+      const summaryEl = this.querySelector<HTMLElement>('[data-stage-summary]');
+      const stdinSourceEl = this.querySelector<HTMLElement>('[data-stdin-source]');
+      const stdinListEl = this.querySelector<HTMLElement>('[data-stdin-list]');
+      const stdoutTargetEl = this.querySelector<HTMLElement>('[data-stdout-target]');
+      const stdoutListEl = this.querySelector<HTMLElement>('[data-stdout-list]');
+      const stderrTargetEl = this.querySelector<HTMLElement>('[data-stderr-target]');
+      const stderrListEl = this.querySelector<HTMLElement>('[data-stderr-list]');
+      const diskBoxEl = this.querySelector<HTMLElement>('[data-disk-box]');
+      const diskTitleEl = this.querySelector<HTMLElement>('[data-disk-title]');
+      const diskLinesEl = this.querySelector<HTMLElement>('[data-disk-lines]');
+
+      const escapeHtml = (s: string) =>
+        s
+          .replace(/&/g, '&amp;')
+          .replace(/</g, '&lt;')
+          .replace(/>/g, '&gt;');
+
+      const render = () => {
+        presetBtns.forEach((btn) => {
+          const active = btn.dataset.pipePreset === currentPreset.id;
+          btn.setAttribute('aria-selected', active ? 'true' : 'false');
+          btn.className = active
+            ? 'rounded-lg border border-cyan-400/60 bg-cyan-500/15 px-2.5 py-1 font-mono text-xs font-semibold text-loom-cyan transition-colors'
+            : 'rounded-lg border border-loom-border bg-loom-card px-2.5 py-1 font-mono text-xs font-semibold text-loom-muted hover:border-cyan-400/40 hover:text-loom-ink transition-colors';
+        });
+
+        if (scenarioEl) scenarioEl.textContent = currentPreset.scenario[locale];
+        if (fullCmdEl) fullCmdEl.textContent = currentPreset.fullCommand;
+
+        if (stagesWrap) {
+          stagesWrap.innerHTML = currentPreset.stages
+            .map((st: any, idx: number) => {
+              const active = idx === stageIdx;
+              const cls = active
+                ? 'rounded-xl border border-cyan-400 bg-cyan-500/15 px-3 py-1.5 text-left font-mono text-xs font-bold text-loom-cyan shadow-sm transition-all'
+                : 'rounded-xl border border-loom-border bg-loom-card px-3 py-1.5 text-left font-mono text-xs text-loom-ink hover:border-cyan-400/40 transition-all';
+              const arrow =
+                idx < currentPreset.stages.length - 1
+                  ? '<span class="font-mono text-sm font-bold text-loom-cyan" aria-hidden="true">→</span>'
+                  : '';
+              return `<button type="button" data-stage-idx="${idx}" class="${cls}"><span class="block text-[10px] uppercase tracking-wider opacity-75">${escapeHtml(
+                st.badge
+              )}</span><span>${escapeHtml(st.cmd)}</span></button>${arrow}`;
+            })
+            .join('');
+
+          stagesWrap
+            .querySelectorAll<HTMLButtonElement>('[data-stage-idx]')
+            .forEach((b) => {
+              b.addEventListener('click', () => {
+                stageIdx = Number(b.dataset.stageIdx || '0');
+                render();
+              });
+            });
+        }
+
+        if (prevBtn) prevBtn.disabled = stageIdx <= 0;
+        if (nextBtn) nextBtn.disabled = stageIdx >= currentPreset.stages.length - 1;
+
+        const st = currentPreset.stages[stageIdx];
+        if (!st) return;
+
+        if (badgeEl) badgeEl.textContent = st.badge;
+        if (cmdEl) cmdEl.textContent = st.cmd;
+        if (summaryEl) summaryEl.textContent = st.summary[locale];
+        if (stdinSourceEl) stdinSourceEl.textContent = st.stdinSource[locale];
+        if (stdoutTargetEl) stdoutTargetEl.textContent = st.stdoutTarget[locale];
+        if (stderrTargetEl) stderrTargetEl.textContent = st.stderrTarget[locale];
+
+        if (stdinListEl) {
+          stdinListEl.innerHTML = st.stdinLines
+            .map((l: any) => {
+              if (l.kept === false) {
+                return `<li class="flex items-center justify-between gap-2 rounded px-2 py-1 text-loom-muted"><span class="truncate line-through opacity-60">${escapeHtml(
+                  l.text
+                )}</span><span class="shrink-0 rounded border border-rose-400/35 bg-rose-500/10 px-1.5 py-0.5 text-[10px] text-loom-rose">${escapeHtml(
+                  labels.droppedTag
+                )}</span></li>`;
+              }
+              return `<li class="flex items-center justify-between gap-2 rounded bg-loom-card/85 px-2 py-1 text-loom-ink"><span class="truncate">${escapeHtml(
+                l.text
+              )}</span></li>`;
+            })
+            .join('');
+        }
+
+        if (stdoutListEl) {
+          stdoutListEl.innerHTML = st.stdoutLines
+            .map(
+              (l: string) =>
+                `<li class="truncate rounded bg-loom-card/90 px-2 py-1">${escapeHtml(l)}</li>`
+            )
+            .join('');
+        }
+
+        if (stderrListEl) {
+          if (!st.stderrLines || st.stderrLines.length === 0) {
+            stderrListEl.innerHTML = `<li class="px-2 py-1 italic text-loom-muted">${escapeHtml(
+              labels.noErrors
+            )}</li>`;
+          } else {
+            stderrListEl.innerHTML = st.stderrLines
+              .map(
+                (l: string) =>
+                  `<li class="rounded bg-rose-500/15 px-2 py-1 font-semibold text-loom-rose">${escapeHtml(
+                    l
+                  )}</li>`
+              )
+              .join('');
+          }
+        }
+
+        if (diskBoxEl && diskTitleEl && diskLinesEl) {
+          if (st.diskNote) {
+            diskBoxEl.classList.remove('hidden');
+            diskTitleEl.textContent = `💾 ${st.diskNote.path}`;
+            diskLinesEl.innerHTML = st.diskNote.lines
+              .map(
+                (l: string) =>
+                  `<li class="truncate rounded bg-loom-card/85 px-2 py-1">${escapeHtml(l)}</li>`
+              )
+              .join('');
+          } else {
+            diskBoxEl.classList.add('hidden');
+          }
+        }
+      };
+
+      presetBtns.forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const found = presets.find((p: any) => p.id === btn.dataset.pipePreset);
+          if (found) {
+            currentPreset = found;
+            stageIdx = 0;
+            render();
+          }
+        });
+      });
+
+      prevBtn?.addEventListener('click', () => {
+        if (stageIdx > 0) {
+          stageIdx--;
+          render();
+        }
+      });
+
+      nextBtn?.addEventListener('click', () => {
+        if (stageIdx < currentPreset.stages.length - 1) {
+          stageIdx++;
+          render();
+        }
+      });
+
+      render();
+    }
+  }
+
+  if (!customElements.get('etherloom-pipeline-visualizer')) {
+    customElements.define('etherloom-pipeline-visualizer', EtherloomPipelineVisualizer);
+  }
+</script>

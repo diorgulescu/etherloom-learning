@@ -1,0 +1,167 @@
+# Etherloom Network Topology (GPL-3.0-or-later)
+# Open directly in Etherloom Studio via Open Project…
+
+schema_version = 1
+name = "Lab 01 — Ethernet, Hubs vs. Switches & ARP"
+notes = "Academy Sandbox: Move h1..h3 from hub-1 (L1 repeater) to sw-1 (L2 learning bridge)"
+
+[[nodes]]
+id = "node-h1"
+name = "h1"
+kind = "vm"
+guest_family = "linux"
+os_profile_id = "alpine-linux"
+disk_size_gb = 4
+vcpus = 1
+memory_mb = 256
+display_mode = "vnc"
+notes = "Sender host (10.0.1.1/24)"
+position = { x = 80.0, y = 45.0 }
+
+[[nodes.ports]]
+id = "node-h1-p0"
+index = 0
+label = "eth0"
+mac = "52:54:00:10:01:01"
+ip_label = "10.0.1.1/24"
+
+[[nodes]]
+id = "node-h2"
+name = "h2"
+kind = "vm"
+guest_family = "linux"
+os_profile_id = "alpine-linux"
+disk_size_gb = 4
+vcpus = 1
+memory_mb = 256
+display_mode = "vnc"
+notes = "Target responder (10.0.1.2/24)"
+position = { x = 80.0, y = 215.0 }
+
+[[nodes.ports]]
+id = "node-h2-p0"
+index = 0
+label = "eth0"
+mac = "52:54:00:10:01:02"
+ip_label = "10.0.1.2/24"
+
+[[nodes]]
+id = "node-h3"
+name = "h3"
+kind = "vm"
+guest_family = "linux"
+os_profile_id = "alpine-linux"
+disk_size_gb = 4
+vcpus = 1
+memory_mb = 256
+display_mode = "vnc"
+notes = "Bystander observer (10.0.1.3/24)"
+position = { x = 80.0, y = 385.0 }
+
+[[nodes.ports]]
+id = "node-h3-p0"
+index = 0
+label = "eth0"
+mac = "52:54:00:10:01:03"
+ip_label = "10.0.1.3/24"
+
+[[nodes]]
+id = "node-hub1"
+name = "hub-1"
+kind = "l1_hub"
+notes = "Layer-1 multi-port repeater (floods every frame)"
+position = { x = 470.0, y = 85.0 }
+
+[[nodes.ports]]
+id = "node-hub1-p0"
+index = 0
+label = "p1"
+mac = "02:e1:01:00:01:00"
+
+[[nodes.ports]]
+id = "node-hub1-p1"
+index = 1
+label = "p2"
+mac = "02:e1:01:00:01:01"
+
+[[nodes.ports]]
+id = "node-hub1-p2"
+index = 2
+label = "p3"
+mac = "02:e1:01:00:01:02"
+
+[[nodes.ports]]
+id = "node-hub1-p3"
+index = 3
+label = "p4"
+mac = "02:e1:01:00:01:03"
+
+[[nodes]]
+id = "node-sw1"
+name = "sw-1"
+kind = "l2_switch"
+notes = "Layer-2 IEEE 802.1D learning switch (hover MAC badge!)"
+position = { x = 470.0, y = 315.0 }
+
+[[nodes.ports]]
+id = "node-sw1-p0"
+index = 0
+label = "p1"
+mac = "02:e1:01:00:02:00"
+
+[[nodes.ports]]
+id = "node-sw1-p1"
+index = 1
+label = "p2"
+mac = "02:e1:01:00:02:01"
+
+[[nodes.ports]]
+id = "node-sw1-p2"
+index = 2
+label = "p3"
+mac = "02:e1:01:00:02:02"
+
+[[nodes.ports]]
+id = "node-sw1-p3"
+index = 3
+label = "p4"
+mac = "02:e1:01:00:02:03"
+
+[[nodes.ports]]
+id = "node-sw1-p4"
+index = 4
+label = "p5"
+mac = "02:e1:01:00:02:04"
+
+[[nodes.ports]]
+id = "node-sw1-p5"
+index = 5
+label = "p6"
+mac = "02:e1:01:00:02:05"
+
+[[links]]
+id = "link-h1-hub"
+source_node = "node-h1"
+source_port = "node-h1-p0"
+target_node = "node-hub1"
+target_port = "node-hub1-p0"
+admin_up = true
+impairments = { latency_ms = 0, jitter_ms = 0, loss_percent = 0.0 }
+
+[[links]]
+id = "link-h2-hub"
+source_node = "node-h2"
+source_port = "node-h2-p0"
+target_node = "node-hub1"
+target_port = "node-hub1-p1"
+admin_up = true
+impairments = { latency_ms = 0, jitter_ms = 0, loss_percent = 0.0 }
+
+[[links]]
+id = "link-h3-hub"
+source_node = "node-h3"
+source_port = "node-h3-p0"
+target_node = "node-hub1"
+target_port = "node-hub1-p2"
+admin_up = true
+impairments = { latency_ms = 0, jitter_ms = 0, loss_percent = 0.0 }

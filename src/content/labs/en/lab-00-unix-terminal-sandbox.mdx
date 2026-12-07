@@ -1,0 +1,98 @@
+---
+title: "Fearless UNIX Sandbox: Alpine Linux ↔ FreeBSD Side-by-Side"
+subtitle: "Zero-stress Copy-on-Write practice: explore /, edit files in ee/nano/vi, build log-filtering pipelines, compare ss -tulnp vs sockstat -4l, and stream live messages across a virtual wire."
+labId: "lab-00-unix-terminal-sandbox"
+number: 0
+difficulty: "Absolute Beginner"
+estimatedMinutes: 25
+---
+
+## Why You Cannot Break Anything Here
+
+Every virtual machine in Etherloom boots off a disposable **Copy-on-Write (`.qcow2`) overlay** sitting on top of a read-only (`0444`) Golden Template. Even if you delete `/etc` inside `alpine-box` or `freebsd-box`, your MacBook is 100% untouched—and clicking **Reset Disk** restores a fresh machine in two seconds.
+
+## Node & Interface Addressing Table
+
+| Node | Guest OS Family | Interface | Hardware MAC | IPv4 / Role |
+| :--- | :--- | :--- | :--- | :--- |
+| `alpine-box` (`node-alpine-box`) | Alpine Linux (`musl` + BusyBox + `iproute2`) | `eth0` | `52:54:00:00:00:10` | `10.0.0.10/24` (Linux CLI & Netcat sender) |
+| `freebsd-box` (`node-freebsd-box`) | FreeBSD RELEASE (Integrated BSD base) | `vtnet0` | `52:54:00:00:00:20` | `10.0.0.20/24` (BSD CLI & `:8080` listener) |
+
+---
+
+## Step-by-Step Console Walkthrough
+
+### Step 1: Explore `/` Side-by-Side on Linux & FreeBSD
+Log in as `root` (no password required on either Golden Template) and compare how Linux and BSD organize the unified `/` hierarchy:
+
+```sh node=node-alpine-box title="Inspect directory tree & kernel info on Alpine Linux"
+pwd
+whoami && id
+ls -la /
+ls /etc | head -n 8
+cat /proc/version
+```
+
+```sh node=node-freebsd-box title="Compare /etc vs /usr/local/etc & sysctl on FreeBSD"
+pwd
+whoami && id
+ls -la /
+ls -ld /etc /usr/local/etc
+sysctl hw.model kern.ostype kern.osrelease
+```
+
+### Step 2: Edit Text Safely (`ee` & `vi`) and Build a Pipeline
+First, use FreeBSD's friendly modeless **Easy Editor (`ee`)**—type a line, press `Esc` to open the menu, and choose **leave editor → save changes**:
+
+```sh node=node-freebsd-box title="Edit a welcome note with FreeBSD Easy Editor (ee)"
+ee /tmp/greeting.txt
+cat /tmp/greeting.txt
+```
+
+Next, practice the 5-minute **`vi`** survival sequence on `alpine-box` (`vi /tmp/motd.txt` → press `i` to insert text → press `Esc` → type `:wq` and press `Enter`), then generate a sample HTTP log with a single-quoted Heredoc and filter it through a 5-stage UNIX pipeline:
+
+```sh node=node-alpine-box title="Generate a sample log via Heredoc & run a 5-stage pipe"
+cat << 'EOF' > /tmp/access.log
+203.0.113.45 GET /admin.php 404
+192.0.2.10 GET /index.html 200
+198.51.100.9 GET /wp-login.php 404
+203.0.113.45 GET /.env 404
+203.0.113.45 GET /backup.zip 404
+EOF
+
+cat /tmp/access.log | grep "404" | awk '{print $1}' | sort | uniq -c
+```
+
+### Step 3: Bring Up the Wire, Inspect Sockets (`sockstat` vs `ss`) & Send `SIGTERM`
+Assign IPv4 addresses on both ends of `link-unix-wire`, start a background TCP listener on FreeBSD port `8080` writing into `/tmp/inbox.log`, inspect its `PID` with `sockstat -4l`, stream a greeting from Alpine, watch it arrive live with `tail -f`, and terminate the listener cleanly with polite `SIGTERM`:
+
+```sh node=node-freebsd-box title="Bring up vtnet0, start background listener on :8080 & find its PID"
+ifconfig vtnet0 inet 10.0.0.20/24 up
+ifconfig vtnet0
+nc -lk 8080 >> /tmp/inbox.log &
+sockstat -4l
+```
+
+```sh node=node-alpine-box title="Bring up eth0, verify TCP port 8080, and send a message across the wire"
+ip addr add 10.0.0.10/24 dev eth0
+ip link set eth0 up
+ip -br link show eth0
+ping -c 2 10.0.0.20
+echo "Hello FreeBSD from Alpine over fd 1 stdout!" | nc -w 1 10.0.0.20 8080
+ss -tan
+```
+
+```sh node=node-freebsd-box title="Read the arrived message & stop nc cleanly with SIGTERM (15)"
+cat /tmp/inbox.log
+# Replace <PID> with the PID shown in sockstat -4l (or use pkill):
+pkill -TERM nc
+echo "Exit status: $?"
+sockstat -4l
+```
+
+---
+
+## What to Look For in Wireshark & `tcpflowy`
+- Right-click **`link-unix-wire`** in Etherloom Studio and choose **Live Wireshark** (or **Record `.pcap` → Dissect with `tcpflowy`**) before sending the Netcat message in Step 3.
+- **Wireshark Filter**: `arp || icmp || tcp.port == 8080`.
+- Observe how your single terminal pipeline (`echo "..." | nc 10.0.0.20 8080`) turns standard output (`fd 1`) into real Ethernet II frames (`52:54:00:00:00:10 → 52:54:00:00:00:20`), an ARP neighbor lookup, and a complete TCP conversation reconstructed byte-for-byte in **`tcpflowy`**—the exact bridge into **Track 01**!

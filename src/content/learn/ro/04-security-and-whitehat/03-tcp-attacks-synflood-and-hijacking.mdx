@@ -1,0 +1,205 @@
+---
+title: "Apărarea stării TCP — Reziliența cozii SYN, SYN Cookies, validarea RST și criminalistica fluxurilor"
+subtitle: "Saturarea cozii SYN_RCVD, mecanismul criptografic SYN Cookies al lui DJB, interpunerea OpenBSD pf synproxy state, confirmările Challenge ACK (RFC 5961), furtunile de desincronizare SEQ/ACK în tcpflowy și criptarea AEAD."
+track: "04-security-and-whitehat"
+chapterOrder: 3
+difficulty: "Advanced"
+estimatedMinutes: 35
+linkedLabId: "11-tcp-synflood-rst-hijacking"
+---
+
+import { PacketXRay, UnderTheHood, AttackDefenseSplit, EtherloomLabCard } from '../../../../components/interactive';
+
+## 1. Costul asimetric de memorie al unui pachet `TCP SYN` de 60 de octeți
+
+În Capitolul 2.5 am văzut cum TCP construiește un flux ordonat și fiabil de octeți peste pachete IP nesigure folosind inițierea în trei pași (`SYN → SYN,ACK → ACK`) și contoarele pe 32 de biți `SEQ`/`ACK`.
+
+Dacă privești acum același automat de stări din `RFC 793` (`1981`) prin lentila unui arhitect de securitate, observi imediat **trei asimetrii fundamentale**:
+
+1. **Asimetria #1 — Alocarea memoriei înaintea verificării identității (`SYN_RCVD`)**:
+   Când serverul `dmz-srv` (`10.110.20.80:8080`) primește un simplu **pachet `TCP SYN` de 60 de octeți**, o stivă naivă alocă imediat o structură de ~`300` de octeți în coada conexiunilor semi-deschise (**`SYN_RCVD`**) pentru a memora numărul `ISN`, opțiunea `MSS` și `Window Scale` ale clientului — și așteaptă până la un minut confirmarea `ACK`!
+   Dacă mii de pachete `SYN` cu adrese `IP Sursă` inexistente sau inaccesibile sosesc pe secundă fără să trimită vreodată pasul al treilea (`ACK`), coada `SYN_RCVD` se umple, blocând clienții legitimi!
+2. **Asimetria #2 — Ferestrele mari de recepție vs. pachetele `TCP RST` oarbe**:
+   Pe legăturile moderne Gigabit, opțiunea **Window Scaling (`RFC 7323`)** extinde fereastra de recepție (`rwnd`) la peste `1 MB`. În implementările TCP anterioare anului 2010, *orice* pachet `TCP RST` al cărui număr `SEQ` cădea **oriunde în interiorul acelei ferestre de `1.048.576` octeți** închidea instantaneu conexiunea! Împărțind spațiul de `2³²` numere la `2²⁰`, rămâneau doar `4.096` de ferestre posibile — suficient de puține încât o sesiune BGP (`:179`) de lungă durată să fie vulnerabilă la ghicire!
+3. **Asimetria #3 — Contoarele de octeți neautentificate în protocoalele în clar**:
+   Într-o conexiune necriptată (`HTTP`, `Telnet`, `FTP`), TCP verifică doar dacă numărul `SEQ` se încadrează în fereastra așteptată. Dacă pe parcurs sunt introduși `N` octeți suplimentari către server, clientul real și serverul rămân permanent decalați cu `N` octeți între `SND.NXT` și `RCV.NXT`, declanșând o **furtună de confirmări duplicate (`ACK Storm`)** imediat vizibilă în `tcpflowy`!
+
+### Ce vei stăpâni în acest capitol
+- Cum funcționează **epuizarea cozii `SYN_RCVD`** și cum codifică **mecanismul criptografic `SYN Cookies`** (inventat de Daniel J. Bernstein) starea conexiunii *direct în numărul `ISN` de pe fir*, consumând **zero octeți de RAM** pe server.
+- Cum absoarbe **OpenBSD `pf synproxy state`** (și echivalentul Linux `nftables synproxy`) 100% din conexiunile incomplete chiar la marginea rețelei — demonstrat prin captură simultană pe `link-fw-wan` și `link-fw-dmz` în **`tcpflowy`**.
+- Cum a neutralizat standardul **RFC 5961 (`Challenge ACK`)** pachetele `RST` oarbe în nucleele Linux și BSD moderne.
+- Cum recunoști amprenta criminalistică a **desincronizării `SEQ`/`ACK` (`ACK Storm`)** în `tcpflowy` și de ce criptarea **AEAD (`TLS 1.3`, `SSH`, `WireGuard`)** face imposibilă modificarea fluxului.
+
+---
+
+## 2. Mecanica defensivă pe fir: `SYN Cookies`, `synproxy` și `RFC 5961`
+
+### 2.1 Inițiere fără memorie alocată: structura pe 32 de biți a unui `SYN Cookie`
+
+Apasă pe **`Număr de secvență (SEQ)`** (`tcp_seq`) și pe **`Număr de confirmare (ACK)`** (`tcp_ack`) în `<PacketXRay />` de mai jos:
+
+<PacketXRay protocol="tcp" defaultField="tcp_seq" />
+
+În 1996, matematicianul **Daniel J. Bernstein (`djb`)** a exploatat o proprietate genială a protocolului TCP: *indiferent ce număr pe 32 de biți `Server_ISN` alege serverul în pachetul `SYN, ACK`, un client real **este obligat să îl returneze incrementat cu `1` (`Ack = Server_ISN + 1`)** în pachetul final al handshake-ului!*
+
+În loc să aloce memorie în coada `SYN_RCVD`, serverul împachetează parametrii esențiali direct în cei 32 de biți ai propriului `Server_ISN`:
+
+```text
+   0                   1                   2                   3
+   0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1
+  +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
+  |   t (5b)  |m(3b)|    s = Amprentă criptografică SipHash (24b) |
+  +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
+   • t (5 biți) : Ceas lent care avansează o dată la 64 secunde (expiră jetoanele vechi!)
+   • m (3 biți) : Index (0..7) pentru cele 8 valori uzuale de MSS (536, 1220, 1440, 1460...)
+   • s (24 biți): Rezultatul trunchiat SipHash-2-4(Cheie_Secretă_Server, IP_Sursă, IP_Dest, Porturi, Client_ISN, t)
+```
+
+Urmărește eleganța matematică a acestui schimb:
+1. `dmz-srv` primește `SYN (Seq = Client_ISN)` → calculează `Cookie`-ul pe 32 de biți → trimite `SYN, ACK (Seq = Cookie, Ack = Client_ISN + 1)` → și **eliberează pachetul fără să aloce niciun octet în coada de conexiuni!**
+2. Dacă pachetul `SYN` avea o adresă sursă falsă, confirmarea `ACK` nu vine niciodată — costul de memorie pe `dmz-srv` este **exact `0` octeți**!
+3. Când clientul legitim răspunde cu `ACK (Ack = Cookie + 1)`, kernelul scade `1`, verifică încadrarea ceasului `t` în ultimele `2` minute, recalculează funcția `SipHash` peste tuplul conexiunii, validează cei 24 de biți `s`, extrage `MSS`-ul din `m` și **construiește direct socket-ul complet `ESTABLISHED`** pentru aplicație!
+
+### 2.2 Scutul perimetral: cum funcționează OpenBSD `pf synproxy state`
+
+Ce faci însă dacă în DMZ ai echipamente industriale, aplicații vechi sau sisteme care nu implementează optim `SYN Cookies`? Interpui firewall-ul OpenBSD folosind directiva **`synproxy state`** (`Laboratorul 11`):
+
+```text
+   WAN Neîncrezut (link-fw-wan)               OpenBSD pf-fw (synproxy state)               DMZ Protejat (link-fw-dmz)
+  ┌───────────────────────────┐              ┌──────────────────────────────┐             ┌───────────────────────────┐
+  │ SYN neconfirmate (#1..500)│─────────────▶│ Răspunde SYN,ACK (win=0)     │             │          dmz-srv          │
+  │ (Nu trimit niciodată ACK!)│◀─────────────┤ 0 conexiuni spre server!     │   0 pachete!│      10.110.20.80:8080    │
+  └───────────────────────────┘              ├──────────────────────────────┤             │                           │
+  ┌───────────────────────────┐   1. SYN     │                              │             │                           │
+  │       legit-client        │─────────────▶│ 2. Răspunde SYN,ACK (ISN_fw) │             │                           │
+  │       198.51.100.10       │◀─────────────┤                              │   4. SYN    │                           │
+  │                           │   3. ACK! ──▶│ [Client validat!] ───────────┼────────────▶│ 5. Răspunde SYN,ACK(ISN_s)│
+  │                           │              │ Translatează ISN_fw ↔ ISN_s! │◀────────────┤                           │
+  └───────────────────────────┘              └──────────────────────────────┘   6. ACK    └───────────────────────────┘
+```
+
+Privește ce demonstrează captura simultană pe două fire din **Laboratorul 11**:
+- Toate tentativele `SYN` nefinalizate se opresc pe **`link-fw-wan`** — pe cablul intern **`link-fw-dmz`** circulă **zero pachete** până când pasul 3 (`ACK`) dovedește că adresa clientului este reală!
+- Deoarece `pf-fw` a ales propriul număr `ISN_fw`, iar `dmz-srv` a ales independent numărul `ISN_s`, firewall-ul reține diferența `ISN_s - ISN_fw` și translatează numerele `SEQ`/`ACK` + suma de control TCP pe fiecare pachet al sesiunii (`modulate state`)!
+
+### 2.3 Confirmările `Challenge ACK` (`RFC 5961`) și criminalistica furtunilor `ACK`
+
+Cum sunt protejate conexiunile deja stabilite (`ESTABLISHED`)? Analizează două semnături esențiale în **`tcpflowy`**:
+
+1. **Neutralizarea pachetelor `RST` oarbe prin `RFC 5961`**:
+   - Conform `RFC 5961` (activ implicit în Linux și BSD-urile moderne), un pachet `RST` închide conexiunea **exclusiv** dacă `SEG.SEQ == RCV.NXT` (o singură valoare exactă din `4.294.967.296`!).
+   - Dacă `SEG.SEQ` cade în fereastră, dar nu este egal cu `RCV.NXT`, kernelul **ignoră `RST`-ul** și trimite înapoi un pachet de verificare **Challenge `ACK`** (`Ack = RCV.NXT`)!
+2. **Semnătura criminalistică a desincronizării pe fluxurile în clar (`ACK Storm`)**:
+   - Dacă într-o sesiune necriptată apare un decalaj de `N` octeți între `SND.NXT` al clientului real și `RCV.NXT` al serverului, orice segment ulterior trimis de client are `Seq < RCV.NXT`. Serverul răspunde cu `ACK = RCV.NXT`, clientul nu recunoaște acei `N` octeți și răspunde cu propriul `ACK`, generând în `tcpflowy` o cascadă instantanee de **`[TCP Spurious Retransmission]` + `Duplicate ACK`**!
+   - În schimb, în **`TLS 1.3`**, **`SSH`** și **`WireGuard`**, fiecare înregistrare este sigilată cu o etichetă AEAD de 128 de biți (`Poly1305` / `AES-GCM`) calculată peste numărul de secvență implicit pe 64 de biți: orice octet străin invalidează semnătura criptografică și închide sesiunea în siguranță înainte ca aplicația să citească datele!
+
+<AttackDefenseSplit
+  title="Epuizarea cozii SYN și anomalii de fereastră vs. pf synproxy, RFC 5961 și AEAD"
+  vectorTag="Reziliență Nivel 4"
+  attackTitle="Vulnerabilitățile stării clasice RFC 793"
+  defenseTitle="Protecții moderne în Kernel și Firewall"
+>
+  <div slot="attack">
+    <ul class="list-disc pl-5 space-y-1.5">
+      <li><strong>Alocare prematură de RAM:</strong> Stivele neprotejate consumă intrări în coada <code>SYN_RCVD</code> la simpla recepție a primului cadru <code>SYN</code>.</li>
+      <li><strong>Acceptarea largă a RST:</strong> Implementările vechi acceptau orice <code>RST</code> aflat în fereastra de <code>1 MB</code>, expunând conexiunile BGP (<code>:179</code>).</li>
+      <li><strong>Fluxuri neautentificate:</strong> Protocoalele de administrare în clar validează doar încadrarea pe 32 de biți a câmpului <code>SEQ</code>.</li>
+    </ul>
+  </div>
+  <div slot="defense">
+    <ul class="list-disc pl-5 space-y-1.5">
+      <li><strong>Validare cu zero memorie:</strong> Activează <code>tcp_syncookies=1</code> pe servere și <strong>OpenBSD <code>pf synproxy state</code></strong> la intrarea în DMZ!</li>
+      <li><strong>Validare exactă + GTSM:</strong> Aplică <strong>RFC 5961 Challenge ACK</strong> global, iar pe sesiunile eBGP (<code>:179</code>) activează <code>TTL Security (ttl = 255)</code> și <code>TCP-AO</code> / <code>tcp md5sig</code>!</li>
+      <li><strong>Transport AEAD obligatoriu:</strong> Înlocuiește orice canal de administrare în clar cu <strong>SSH</strong> sau <strong>TLS 1.3</strong>.</li>
+    </ul>
+  </div>
+</AttackDefenseSplit>
+
+---
+
+## 3. Sub capotă: cele două cozi `listen()` și codificarea opțiunilor în `TSval`
+
+<UnderTheHood title="Cele două cozi de ascultare din Linux (SYN Backlog vs. somaxconn) și păstrarea Window Scale în SYN Cookies" tag="Linux net/ipv4/syncookies.c & OpenBSD pf">
+Când diagnostichezi un server de producție sub sarcină ridicată, distinge întotdeauna cele **două cozi din kernel**:
+1. **Coada conexiunilor semi-deschise (`net.ipv4.tcp_max_syn_backlog`)**: Păstrează mini-structurile `SYN_RCVD` (`struct request_sock`) până la sosirea pachetului `ACK`. Când coada se umple, `syncookies.c` comută automat pe `SYN Cookies` și incrementează contorul `TcpExtSyncookiesSent`!
+2. **Coada conexiunilor finalizate (`net.core.somaxconn`)**: Conține conexiunile `ESTABLISHED` care așteaptă apelul `accept()` din aplicația Nginx/Rust/Go (monitorizată prin `nstat -az | grep ListenOverflows`).
+3. **Cum păstrează Linux-ul modern `Window Scale` și `SACK` chiar și cu `SYN Cookies` active**:
+   - În cei 32 de biți ai lui `ISN` încăpeau doar `3` biți pentru `MSS`. Unde salvează Linux factorul `Window Scale` și `SACK`?!
+   - Dacă pachetul `SYN` al clientului include opțiunea **TCP `Timestamps` (`RFC 7323`)**, Linux scrie în **ultimii 6 biți ai marcajului temporal `TSval`** (`4` biți `WScale` + `1` bit `SACK` + `1` bit `ECN`)! Când clientul returnează acea valoare în câmpul `TSecr` al pachetului `ACK`, kernelul recuperează toți parametrii de mare viteză fără să fi stocat nimic în RAM!
+</UnderTheHood>
+
+---
+
+## 4. Configurații Blue Team multi-OS: OpenBSD `pf synproxy` și întărirea stivei Linux
+
+### 4.1 OpenBSD `pf-fw`: `synproxy state`, `modulate state` și `antispoof` (`Laboratorul 11`)
+
+```sh node=node-pf-fw title="Configurare scut perimetral synproxy state + modulate state pe OpenBSD pf-fw"
+cat << 'EOF' > /etc/pf.conf
+wan_if = "vio0"
+dmz_if = "vio1"
+dmz_srv = "10.110.20.80"
+
+set skip on lo
+set block-policy drop
+
+match in all scrub (no-df random-id reassemble tcp)
+
+block log all
+antispoof quick for { $wan_if, $dmz_if }
+
+# SYN Proxy perimetral: finalizează handshake-ul pe vio0 ÎNAINTE de a atinge dmz-srv!
+pass in on $wan_if inet proto tcp from any to $dmz_srv port 8080 \
+    flags S/SA synproxy state (max-src-conn 50, max-src-conn-rate 20/5)
+
+# Modulează numerele ISN spre backend cu un generator criptografic puternic
+pass out on $dmz_if inet proto tcp from any to $dmz_srv port 8080 \
+    flags S/SA modulate state
+
+pass inet proto icmp icmp-type echoreq keep state
+EOF
+
+pfctl -nf /etc/pf.conf && pfctl -f /etc/pf.conf && pfctl -e
+
+# Inspectează diferențele de secvență intermediate și statisticile synproxy:
+pfctl -ss -vv
+pfctl -si | grep -iE "state|synproxy|offset"
+```
+
+### 4.2 Întărirea kernelului Linux și telemetria `nstat` (`Debian` / `Alpine`)
+
+```sh os="Server DMZ & Firewall Linux" title="Întărirea parametrilor TCP în Linux (SYN cookies + RFC 5961 + RFC 1337)"
+# 1. Parametri de securitate pentru stiva TCP (/etc/sysctl.d/90-tcp-security.conf)
+sysctl -w net.ipv4.tcp_syncookies=1
+sysctl -w net.ipv4.tcp_max_syn_backlog=4096
+sysctl -w net.core.somaxconn=4096
+sysctl -w net.ipv4.tcp_rfc1337=1                # Protejează starea TIME_WAIT contra RST!
+sysctl -w net.ipv4.tcp_challenge_ack_limit=1000 # Pragul RFC 5961 Challenge ACK
+sysctl -w net.ipv4.conf.all.rp_filter=1         # Filtrare strictă a căii inverse (BCP 38)
+
+# 2. Telemetrie în timp real: conexiuni semi-deschise, SYN cookies și Challenge ACK!
+ss -tan state syn-recv
+nstat -az | grep -iE "Syncookies|ChallengeAck|TCPReqQFull|ListenDrops"
+
+# 3. Echivalentul SYN Proxy perimetral în Linux nftables (nf_synproxy):
+# table inet filter {
+#   chain forward {
+#     type filter hook forward priority filter;
+#     ct state invalid,untracked synproxy mss 1460 wscale 7 timestamp sack-perm
+#   }
+# }
+```
+
+---
+
+## 5. Exercițiu practic pe două fire în Etherloom: demonstrația `synproxy` (`Laboratorul 11`)
+
+<EtherloomLabCard labId="11-tcp-synflood-rst-hijacking" />
+
+### Verifică singur pe fir
+1. **Pornește Laboratorul 11 (`11-tcp-synflood-rst-hijacking`)** (sau descarcă arhiva **`11-tcp-synflood-rst-hijacking-bundle.zip`**) și configurează `pf-fw`, `dmz-srv` (`:8080`), `legit-client` și `attacker-tcp`.
+2. **Înregistrează simultan ambele laturi ale firewall-ului**: Pornește **Record `.pcap`** pe **`link-fw-wan`** și pe **`link-fw-dmz`**, apoi trimite o cerere HTTP de pe `legit-client` (`nc -w 2 10.110.20.80 8080`).
+3. **Compară cele două capturi în `tcpflowy`**:
+   - Pe **`link-fw-wan`**, observă că `pf-fw` a răspuns pe loc cu `SYN, ACK` (`win = 0`)!
+   - Pe **`link-fw-dmz`**, observă momentul exact al primului cadru `SYN` către `dmz-srv`: acesta apare **după** ce pachetul `ACK` al clientului a fost validat pe `link-fw-wan`! Compară numerele brute `ISN` pe 32 de biți (`tcp.flags.syn == 1`) dintre cele două fire — sunt complet diferite, translatate transparent de `pf-fw`!
+4. **Demonstrează izolarea conexiunilor incomplete**: Când o tentativă `SYN` nu trimite confirmarea finală `ACK`, `pfctl -ss` reține temporar starea `PROXY` pe latura externă, în timp ce **`link-fw-dmz` înregistrează `0` pachete**, iar comanda `ss -tan state syn-recv` pe `dmz-srv` rămâne complet goală!

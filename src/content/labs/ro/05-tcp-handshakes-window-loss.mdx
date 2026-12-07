@@ -1,0 +1,60 @@
+---
+title: "Disecția protocolului TCP: Handshake, scalarea ferestrei și pierderi de pachete"
+subtitle: "Transmite 128 KB pe un cablu WAN afectat (latență 80ms, pierderi 5%) pentru a analiza 3× Dup ACK, Fast Retransmit, blocurile SACK și degradarea debitului în tcpflowy."
+labId: "05-tcp-handshakes-window-loss"
+number: 5
+difficulty: "Intermediate"
+estimatedMinutes: 25
+---
+
+## Tabelul nodurilor și adresării interfețelor
+
+| Nod | Sistem de operare *(Linux / FreeBSD)* | Interfață | Adresă MAC | IPv4 / Rol pe fir |
+| :--- | :--- | :--- | :--- | :--- |
+| `tcp-client` (`node-tcp-client`) | Alpine Linux *(sau FreeBSD `vtnet0`)* | `eth0` | `52:54:00:50:00:10` | `10.50.0.10/24` (Emițător) |
+| `tcp-server` (`node-tcp-server`) | Alpine Linux (`aarch64` HVF) | `eth0` | `52:54:00:50:00:20` | `10.50.0.20/24` (Receptor `:9001`) |
+| `link-lossy-wan` | Fir afectat în `PacketFabric` | — | — | `80 ms` pe sens (`160 ms` RTT), `5%` pierderi |
+
+---
+
+## Ghid practic pas cu pas în consolă
+
+### Pasul 1: Configurarea interfețelor și verificarea `RTT = 160 ms`
+
+```sh node=node-tcp-server title="Configurare tcp-server (10.50.0.20/24) și ascultător pe :9001"
+ip addr flush dev eth0
+ip addr add 10.50.0.20/24 dev eth0
+ip link set eth0 up
+sh -c 'nc -l -p 9001 > /tmp/rx.bin &'
+```
+
+```sh node=node-tcp-client title="Configurare tcp-client (10.50.0.10/24) și măsurare RTT"
+ip addr flush dev eth0
+ip addr add 10.50.0.10/24 dev eth0
+ip link set eth0 up
+ping -c 4 10.50.0.20
+```
+
+### Pasul 2: Transferul a `128 KB` peste `5%` pierderi cu înregistrare `.pcap`
+1. Pornește **Record `.pcap`** pe **`link-lossy-wan`** *înainte* de începerea conexiunii (pentru a surprinde opțiunile `Window Scale` și `SACK` din pachetul `SYN`!).
+2. Trimite `128 KB` către `tcp-server:9001` și verifică fereastra `cwnd` (`ss -ti`, respectiv `netstat -x` pe **FreeBSD**):
+
+```sh node=node-tcp-client title="Transmitere 128 KB peste 5% pierderi și inspectare cwnd"
+dd if=/dev/zero bs=1024 count=128 2>/dev/null | tr '\0' 'A' | nc -w 5 10.50.0.20 9001
+ss -ti dst 10.50.0.20
+```
+
+```sh node=node-tcp-server title="Confirmă recepția intactă a celor 131.072 octeți!"
+wc -c /tmp/rx.bin
+```
+
+### Pasul 3: Creșterea pierderilor la `15%` (`RTO Exponential Backoff`)
+Selectează **`link-lossy-wan`** în panoul **Link & Wiretap**, urcă **Packet Loss** la **`15%`**, repornește receptorul `:9001` și repetă transferul pentru a vedea dublarea succesivă a cronometrului `RTO`!
+
+---
+
+## Ce să urmărești în Wireshark și `tcpflowy`
+- **Filtre Wireshark recomandate**: `tcp.analysis.duplicate_ack || tcp.analysis.retransmission` și `tcp.options.wscale.shift`.
+- **În scara de pachete `tcpflowy`**:
+  - **Inițierea (`0 → 160 ms`)**: Negocierea `MSS = 1460`, `SACK Permitted` și `Window Scale = 7` (`×128`).
+  - **Recuperarea la `5%` pierderi**: Cele **3 confirmări duplicate (`Dup ACK`)** cu opțiuni `SACK` declanșează imediat **Fast Retransmit**, livrând toți cei `131.072` octeți fără nicio eroare!

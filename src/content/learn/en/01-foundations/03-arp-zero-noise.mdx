@@ -1,0 +1,164 @@
+---
+title: "Discovering Neighbors with ARP (Zero-Noise Look via FreeDOS & mTCP)"
+subtitle: "Solving the IP-to-Ethernet chicken-and-egg puzzle with RFC 826 ARP, comparing Linux/BSD/macOS neighbor caches, and capturing the exact 4 pure frames on a silent 32 MB FreeDOS wire."
+track: "01-foundations"
+chapterOrder: 3
+difficulty: "Beginner"
+estimatedMinutes: 22
+linkedLabId: "06-freedos-mtcp-zero-noise"
+---
+
+import { PacketXRay, UnderTheHood, EtherloomLabCard } from '../../../../components/interactive';
+
+## 1. The Chicken-and-Egg Dilemma on a Local Wire
+
+Suppose you sit down at a terminal on `10.0.60.10/24` and type `ping 10.0.60.1`. Your application hands the operating system a 32-bit IPv4 destination: `10.0.60.1`.
+
+Immediately, your kernel hits a classic chicken-and-egg wall:
+1. By comparing `10.0.60.10/24` with `10.0.60.1/24`, the kernel knows both machines sit on the **exact same local Ethernet segment**—no router is needed.
+2. It builds a clean 20-byte IPv4 header carrying an 8-byte ICMP Echo Request and hands the packet down to the Ethernet driver.
+3. The Ethernet driver stops dead in its tracks: **it cannot put an Ethernet II frame onto the wire without filling in the 6-byte `Destination MAC` (`bytes[0..5]`)!**
+
+Think about the paradox: IP addresses (`10.0.60.1`) are logical numbers assigned in software by an administrator or DHCP server, whereas MAC addresses (`52:54:00:60:00:01`) are independent 48-bit hardware identifiers on NIC cards. There is no mathematical formula that converts `10.0.60.1` into `52:54:00:60:00:01`. How do you ask `10.0.60.1` for its MAC address *when you need its MAC address just to send it a frame*?
+
+In 1982, David C. Plummer solved this in **RFC 826** with one of the cleanest, most enduring designs in computing: the **Address Resolution Protocol (`ARP`)**. First, you park the waiting ICMP packet in a tiny hold queue; second, you shout a **Layer 2 Broadcast** (`ff:ff:ff:ff:ff:ff`) to every NIC on the local switch asking *"Who owns `10.0.60.1`?"*; third, the owner answers directly to your MAC via **Unicast**; finally, you cache that answer in RAM and release your parked packet!
+
+---
+
+## 2. Step-by-Step ARP Mechanics: Broadcast Question, Unicast Answer
+
+Let's trace every single byte of a cold-cache `ping -count 1 10.0.60.1` from `dos-client` (`10.0.60.10`, MAC `52:54:00:60:00:10`) to `alpine-srv` (`10.0.60.1`, MAC `52:54:00:60:00:01`):
+
+```text
+  dos-client (10.0.60.10)                              Wire A                              alpine-srv (10.0.60.1)
+  MAC: 52:54:00:60:00:10                                                                   MAC: 52:54:00:60:00:01
+           │                                                                                        │
+           │  1. ARP Request (OPER=1) • Eth Dst = ff:ff:ff:ff:ff:ff (Broadcast!)                    │
+           │     SHA=..:00:10, SPA=10.0.60.10  ──▶  THA=00:00:00:00:00:00, TPA=10.0.60.1            │
+           ├───────────────────────────────────────────────────────────────────────────────────────▶│
+           │                                                       [Caches 10.0.60.10 -> ..:00:10!] │
+           │  2. ARP Reply   (OPER=2) • Eth Dst = 52:54:00:60:00:10 (Unicast!)                      │
+           │     SHA=..:00:01, SPA=10.0.60.1   ◀──  THA=52:54:00:60:00:10, TPA=10.0.60.10           │
+           │◀───────────────────────────────────────────────────────────────────────────────────────┤
+  [Caches 10.0.60.1 -> ..:00:01!]                                                                   │
+           │  3. ICMP Echo Request  (EthType 0x0800 • Dst MAC = 52:54:00:60:00:01)                  │
+           ├───────────────────────────────────────────────────────────────────────────────────────▶│
+           │  4. ICMP Echo Reply    (EthType 0x0800 • Dst MAC = 52:54:00:60:00:10)                  │
+           │◀───────────────────────────────────────────────────────────────────────────────────────┤
+```
+
+Look closely at three subtle engineering details in that 4-frame dance:
+
+1. **`ff:ff:ff:ff:ff:ff` vs. `00:00:00:00:00:00` (The Classic Exam & Debugging Detail)**:
+   - In **Frame 1 (`ARP Request`)**, the outer **Ethernet II `Destination MAC`** (`bytes[0..5]`) is **`ff:ff:ff:ff:ff:ff`** so every switch floods the question to every port.
+   - Inside the 28-byte **ARP payload** (`EtherType = 0x0806`), the **Target Hardware Address (`THA`)** is **`00:00:00:00:00:00`**—literally six blank bytes waiting to be filled in!
+2. **Opportunistic Bidirectional Learning**:
+   - Why didn't `alpine-srv` have to broadcast a reverse ARP Request asking *"Wait, who has `10.0.60.10`?"* before sending Frame 2 (`ARP Reply`) or Frame 4 (`ICMP Echo Reply`)?
+   - Because Frame 1 already carried `dos-client`'s `Sender Hardware Address` (`52:54:00:60:00:10`) and `Sender Protocol Address` (`10.0.60.10`)! RFC 826 mandates that when the target sees `TPA == my_ip`, it immediately records `(SPA → SHA)` in its own ARP cache *before* transmitting the unicast reply!
+3. **Why the Second Ping Takes Only 2 Frames**:
+   - If you run `ping` a second time five seconds later, **zero ARP frames** appear on the wire: both endpoints hit their in-memory ARP cache in nanoseconds and emit only `ICMP Echo Request` + `ICMP Echo Reply`.
+
+Click through all nine fields of the 28-byte RFC 826 ARP payload in `<PacketXRay />` below—pay special attention to `OPER` (`1` vs. `2`), `SHA`/`SPA`, and `THA`/`TPA`:
+
+<PacketXRay protocol="arp" defaultField="arp_oper" />
+
+### 2.1 Gratuitous ARP & Duplicate Address Detection (`RFC 5227`)
+
+What happens when a machine sends an ARP Request looking for **its own IP address** (`TPA == my_ip`)?
+- **ARP Probe (`SPA = 0.0.0.0`, `TPA = 10.0.60.10`)**: Before claiming a newly assigned DHCP or static IP, modern OSes send 1–3 probes with `SPA = 0.0.0.0` (so they don't pollute neighbors' ARP caches yet!). If *anyone* replies `"10.0.60.10 is at ..."`, the OS aborts immediately and warns you of an **IP Address Conflict**!
+- **Gratuitous ARP (`SPA = 10.0.60.10`, `TPA = 10.0.60.10`)**: Once the IP is safe—or when a backup OpenBSD `CARP` firewall takes over a virtual IP in `< 1` second (Track 03, Lab 04)—the host broadcasts an unsolicited announcement updating every neighbor's ARP cache and every switch's MAC table in a single shot.
+
+---
+
+## 3. Why Wireshark Looks Chaotic on Modern Laptops — and the FreeDOS Cure
+
+If you have ever opened Wireshark on your MacBook's `en0` interface hoping to see those four clean frames, you know what actually happens: before you even touch the keyboard, **hundreds of mysterious packets** scroll past! Modern multitasking operating systems are relentless chatterboxes:
+- **IPv6 Link-Up Autoconfiguration**: The millisecond an interface comes `UP`, Linux, BSD, and macOS compute an `fe80::` link-local IPv6 address and fire **ICMPv6 Neighbor Solicitations (`DAD`)**, **MLDv2 Multicast Listener Reports**, and **Router Solicitations (`ff02::2`)**.
+- **Zero-Configuration Discovery**: macOS Bonjour and Linux Avahi multicast **mDNS (`UDP/5353` → `224.0.0.251` / `ff02::fb`)**, alongside SSDP, NTP time checks, and captive-portal probes.
+
+To give learners a true **electron-microscope view** of networking, Etherloom's **Lab 06** pairs an IPv6-quieted **Alpine Linux** responder with **FreeDOS 1.3** (`i386`, booting in `< 1` second inside just **`32 MB` of RAM**!) running a 1989 Crynwr packet driver (`PCNTPK.COM`) and Michael Brutman's **`mTCP`** suite. Because DOS has **no background kernel daemons and no multitasking**, a live Wireshark capture on Wire A sits at **literally `0` packets** for ten minutes straight—until the exact millisecond you press `Enter`!
+
+<UnderTheHood title="How Crynwr Packet Drivers (INT 0x60) & mTCP Speak Ethernet Without an OS Kernel Stack" tag="FreeDOS i386 Internals">
+On Linux, BSD, and macOS, TCP/IP lives inside ring-0 kernel memory: applications call `socket()` and `send()`, and kernel interrupt handlers multiplex packets across processes.
+
+MS-DOS and **FreeDOS** have zero networking code in the OS kernel. Instead, **Lab 06** uses the classic **Crynwr Packet Driver Specification** (created at Clarkson University in 1989):
+1. Running `PCNTPK.COM INT=0x60` initializes QEMU's emulated AMD PCnet-PCI (`pcnet`) card and leaves a tiny Terminate-and-Stay-Resident (`TSR`) handler hooked to x86 software interrupt **`0x60`**.
+2. When you run `PING.EXE` or `NC.EXE` from **`mTCP`**, the entire ARP, IPv4, ICMP, and TCP state machine is compiled directly inside that single `.EXE`! It hands raw Ethernet II transmit buffers to `INT 0x60`, polls incoming frames while running, and vanishes completely from RAM the instant the command finishes—guaranteeing **zero** background packets at idle.
+</UnderTheHood>
+
+<UnderTheHood title="Linux Neighbor Reachability States (NUD): Why Entries Say REACHABLE, STALE, DELAY, or PROBE" tag="Linux Kernel Neigh Subsystem">
+Unlike 1980s ARP tables that blindly trusted an entry for a fixed 20-minute timer and then deleted it, modern Linux implements **Neighbor Unreachability Detection (`NUD`)** (inspired by IPv6 RFC 4861) even for IPv4 ARP! When you run `ip neigh show`, you will see five lifecycle states:
+
+- **`REACHABLE`**: Confirmed bidirectional reachability within the last `base_reachable_time_ms` (~`15–45` seconds); frames use the cached MAC immediately.
+- **`STALE`**: The ~30s timer expired without fresh confirmation. Linux does **not** delete the MAC—it keeps it on standby!
+- **`DELAY` → `PROBE`**: The next time you send a packet to a `STALE` neighbor, Linux sends the packet using the cached MAC right away (`DELAY`), waits `5` seconds for upper-layer TCP confirmation, and if none arrives, sends **unicast ARP Requests** (`PROBE`) directly to that cached MAC before ever falling back to a noisy broadcast!
+- **`INCOMPLETE` / `FAILED`**: An ARP broadcast is currently in flight waiting for a reply (`INCOMPLETE`), or `3` retries went unanswered (`FAILED` → triggers `ICMP Host Unreachable`).
+</UnderTheHood>
+
+---
+
+## 4. Real Multi-OS CLI Examples: Inspecting & Managing Neighbor Tables
+
+Every UNIX family exposes its ARP cache in the terminal—here is how to read and flush it across **Linux**, **OpenBSD / FreeBSD**, and **macOS**:
+
+### 4.1 Alpine / Debian Linux (`ip neigh`)
+
+```sh node=node-alpine-srv title="Inspect, flush, or pin ARP entries on Linux"
+# View IPv4 ARP (and IPv6 NDP) neighbor cache with NUD state
+ip -4 neigh show dev eth0
+
+# Flush all dynamic ARP entries to force a fresh ARP Request on the wire
+ip neigh flush dev eth0
+```
+
+```text
+10.0.60.10 lladdr 52:54:00:60:00:10 REACHABLE
+```
+
+### 4.2 OpenBSD, FreeBSD & macOS (`arp -an`)
+
+BSD systems and macOS share the classic `arp(8)` syntax (`-a` lists all entries, `-n` skips reverse DNS lookups so the output is instant):
+
+```sh os="OpenBSD / macOS" title="Inspect the ARP table on OpenBSD, FreeBSD, or macOS"
+arp -an
+```
+
+```text
+Host                 Ethernet Address    Netif Expire     Flags
+10.0.60.1            52:54:00:60:00:01    vio0 permanent  l
+10.0.60.10           52:54:00:60:00:10    vio0 19m48s
+```
+
+*(Notice how OpenBSD even includes its own interface IP marked `permanent l`—local—so duplicate-IP checks remain explicit in a single table!)*
+
+### 4.3 FreeDOS + `mTCP` (`PCNTPK` & `ARP.EXE`)
+
+Inside **Lab 06**'s `dos-client` VGA console, you configure the entire cooperative stack in seven plain-text lines:
+
+```bat os="FreeDOS 1.3" title="Bind Crynwr PCNTPK at INT 0x60 and send a pure 4-frame ping"
+C:\FDOS\BIN\PCNTPK.COM INT=0x60
+MKDIR C:\MTCP
+ECHO PACKETINT 0x60 > C:\MTCP\MTCP.CFG
+ECHO IPADDR 10.0.60.10 >> C:\MTCP\MTCP.CFG
+ECHO NETMASK 255.255.255.0 >> C:\MTCP\MTCP.CFG
+SET MTCPCFG=C:\MTCP\MTCP.CFG
+C:\FDOS\PROGS\MTCP\PING.EXE -count 1 10.0.60.1
+```
+
+---
+
+## 5. Hands-On Etherloom Wire Exercise: The Exact 4-Frame Proof
+
+Launch **Lab 06** inside Etherloom to experience absolute Ethernet silence followed by a surgical 4-frame capture:
+
+<EtherloomLabCard labId="lab-06-freedos-zero-noise" />
+
+### Verify It Yourself on the Wire
+
+1. **Silence the Linux Peer Before Link-Up**: Boot **Lab 06**, open `alpine-srv`'s serial console, and disable IPv6 (`sysctl -w net.ipv6.conf.eth0.disable_ipv6=1`) *before* bringing `eth0` (`10.0.60.1/24`) up—just as shown in Step 1 of the Lab Drawer.
+2. **Verify `0` Idle Packets**: Start **Live Wireshark** (and **Record `.pcap`**) on `link-wire-a`. Watch the wire for 10 full seconds—confirm the packet counter stays at **`0`**.
+3. **Trigger the 4 Textbook Frames**: In `dos-client`'s VNC console, load `PCNTPK.COM INT=0x60`, configure `MTCP.CFG`, and run `ping -count 1 10.0.60.1`. Verify in Wireshark:
+   - **Frame 1**: `ARP Request` (`Eth Dst = ff:ff:ff:ff:ff:ff`, `ARP THA = 00:00:00:00:00:00`).
+   - **Frame 2**: `ARP Reply` (`Eth Dst = 52:54:00:60:00:10`, `ARP SHA = 52:54:00:60:00:01`).
+   - **Frame 3 & 4**: `ICMP Echo Request` and `ICMP Echo Reply` (`EtherType = 0x0800`).
+4. **Break & Diagnose Experiment**: Run `ping -count 1 10.0.60.99` (a non-existent IP on the subnet!). Watch Wireshark capture unanswered `ARP Who-has 10.0.60.99?` retries while **zero** ICMP packets ever leave `dos-client`—proving Layer 3 is completely blocked until Layer 2 resolution succeeds!

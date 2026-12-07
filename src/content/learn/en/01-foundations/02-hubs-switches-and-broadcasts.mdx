@@ -1,0 +1,184 @@
+---
+title: "Shared Media vs. L2 Switching & MAC Learning"
+subtitle: "Why Layer 1 Hubs leak every private conversation, how an IEEE 802.1D Switch builds its MAC forwarding table from scratch, and when unicast frames still flood."
+track: "01-foundations"
+chapterOrder: 2
+difficulty: "Beginner"
+estimatedMinutes: 22
+linkedLabId: "01-ethernet-hubs-switches-arp"
+---
+
+import { PacketXRay, UnderTheHood, EtherloomLabCard } from '../../../../components/interactive';
+
+## 1. The Megaphone Room vs. The Observant Mail Clerk
+
+In Chapter 1.1, we wired two machines directly together with a single point-to-point cable. That works wonderfully for two computers—until a third, fourth, and twentieth machine joins the office. You cannot solder twenty copper wires into a raw knot without destroying the electrical impedance of the signal, so you need a central wiring box in the closet.
+
+Historically, networking engineers built two radically different boxes that look identical from the outside—both are rectangular metal chassis with a row of RJ-45 Ethernet ports—yet behave like different planets on the inside:
+
+1. **The Layer 1 Hub (Multi-Port Repeater)**: Imagine putting four people in a windowless room where the only way to speak is into a ceiling-mounted megaphone. When Alice (`h1`) whispers a password meant only for Bob (`h2`), the megaphone amplifies her voice to every corner of the room. Charlie (`h3`), sitting quietly in the corner, hears every syllable. Worse, if Charlie tries to speak at the exact instant Alice is talking, their voices smash together into unintelligible static (**a collision**), forcing everyone to stop, wait a random fraction of a second, and try again.
+2. **The Layer 2 Switch (IEEE `802.1D` Learning Bridge)**: Now replace the megaphone with a sharp, silent mailroom clerk sitting behind numbered pneumatic tubes (`p1`, `p2`, `p3`, `p4`). On Monday morning at 9:00 AM, the clerk's notepad is **completely blank**—nobody pre-configured which employee sits behind which tube! Yet the moment an envelope slides *in* through tube `p1` with `From: Alice` written on the back, the clerk jots down one line: *"`Alice` lives on `p1`."* Without a single configuration command, the switch maps the entire office in seconds and delivers private conversations exclusively to their intended tube.
+
+Understanding the exact deterministic rules on that clerk's notepad—including its aging stopwatch, **Unknown Unicast Flooding**, and why a single accidental cable loop can bring an entire building to its knees—is the foundation of Layer 2 engineering and security.
+
+---
+
+## 2. Hubs vs. Switches: Collision Domains, Broadcast Domains & MAC Learning
+
+Compare what happens inside **Etherloom's** userspace `PacketFabric` when `h1` (`52:54:00:10:01:01`) sends a unicast frame addressed to `h2` (`52:54:00:10:01:02`) while bystander `h3` (`52:54:00:10:01:03`) sits idle on Port 3:
+
+```text
+  SCENARIO A: LAYER 1 HUB (hub-1)                 SCENARIO B: LAYER 2 SWITCH (sw-1, Learned State)
+  ┌──────────────┐                                ┌──────────────┐  MAC Forwarding Table (300s TTL):
+  │ h1 (..:01:01)│──p1─┐                          │ h1 (..:01:01)│──p1─┐  52:54:00:10:01:01 ──▶ p1
+  └──────────────┘     │    ┌──────────────┐      └──────────────┘     │  52:54:00:10:01:02 ──▶ p2
+  ┌──────────────┐     ├───▶│    hub-1     │      ┌──────────────┐     ▼
+  │ h2 (..:01:02)│◀─p2─┤    │ Blindly      │      │ h2 (..:01:02)│◀─p2─[ sw-1 ] (Unicast hit -> p2 ONLY!)
+  └──────────────┘     │    │ copies bits  │      └──────────────┘     │
+  ┌──────────────┐     ▼    │ to p2 AND p3 │      ┌──────────────┐     ✗  Zero frames sent out p3!
+  │ h3 (..:01:03)│◀─p3─┘    └──────────────┘      │ h3 (..:01:03)│  p3─┘  (Wire stays silent)
+  └──────────────┘  LEAKED!                       └──────────────┘
+```
+
+### 2.1 Why Layer 1 Hubs Flood Everything (and Create Collisions)
+
+A **Layer 1 Hub** has no concept of frames, MAC addresses, or `EtherType`s. Electrically, it regenerates incoming bits from whichever port woke up and blasts them out **every other port**.
+
+This creates two severe consequences:
+- **Zero Wire Privacy**: Every host plugged into a hub receives every single unicast frame sent between any pair of neighbors. Normally, `h3`'s NIC hardware glances at `Dst MAC = 52:54:00:10:01:02`, sees that it does not match `h3`'s own MAC (`..:01:03`), and quietly drops the frame. But the instant someone runs `tcpdump` or Wireshark on `h3`, the OS flips the NIC into **Promiscuous Mode** (*"hand every frame on the wire to the kernel regardless of Destination MAC"*)—exposing every cleartext HTTP request, Telnet login, or DNS query in the room!
+- **One Shared Collision Domain**: On physical half-duplex copper, two hosts connected to a hub cannot transmit simultaneously without corrupting both electrical waveforms (**`CSMA/CD`** — *Carrier Sense Multiple Access with Collision Detection*). All ports on a hub share **one single Collision Domain** and split the total bandwidth among everyone talking.
+
+Modern switched Ethernet operates in **Full-Duplex** mode over separate TX and RX wire pairs between each host and its switch port. Every switch port is its own private, collision-free micro-segment—meaning `h1` and `h2` can both transmit at line rate simultaneously with **zero collisions**! However, unless segmented by VLANs (which you will build in Track 02), all ports on an unconfigured switch still belong to **one shared Broadcast Domain**: a broadcast frame (`ff:ff:ff:ff:ff:ff`) reaches every port on the switch.
+
+### 2.2 The IEEE `802.1D` Switch Algorithm: Two Simple Rules
+
+How does a switch know which MAC lives behind which port without any human typing configuration commands? Every IEEE `802.1D` bridge—from a $15 desk switch to a data-center chassis and Etherloom's `L2SwitchCore`—executes **exact two phases** on every arriving Ethernet II frame:
+
+#### Phase 1 — Ingress Source-MAC Learning (`Bytes 6..11`)
+
+When a frame enters port `ingress_port` (say `p1`), the switch inspects **only the Source MAC address** (`bytes[6..11]`):
+1. Check the `I/G` bit (`src_mac[0] & 0x01 == 0`) to ensure the source is a valid unicast MAC (a broadcast/multicast address is never a physical sender location).
+2. Upsert `(src_mac → ingress_port)` into the **MAC Address Table** (often called the **FDB** — *Forwarding Database* in software, or **CAM Table** — *Content-Addressable Memory* in hardware switches) and reset its **aging timer** back to **`300` seconds** (`5` minutes).
+
+Think carefully about two consequences of Phase 1:
+- **A switch NEVER learns from the Destination MAC!** Before `h2` transmits at least one frame, the switch has zero idea that `h2` sits on `p2`, even if `h1` sends ten frames addressed *to* `h2`.
+- **Instant Cable Mobility (`MAC Move`)**: If you unplug `h1`'s cable from `p1` and plug it into `p5`, the very next frame `h1` transmits enters `p5` and immediately updates `52:54:00:10:01:01 → p5` in the table! And if `h1` powers off completely, after `300` seconds of silence its stale entry is evicted automatically.
+
+Inspect the `Source MAC` and `Destination MAC` offsets again in `<PacketXRay />`—those first 12 bytes are the *entire universe* a pure Layer 2 switch ever looks at:
+
+<PacketXRay protocol="ethernet" defaultField="src_mac" />
+
+#### Phase 2 — Egress Forwarding Lookup (`Bytes 0..5`)
+
+Next, the switch inspects **only the Destination MAC address** (`bytes[0..5]`) and makes one of three deterministic choices (always obeying the **Split-Horizon Rule**: *never transmit a frame back out the exact port it just arrived on!*):
+
+| Destination MAC Condition | Switch Action | Does Bystander `h3` (`p3`) See It? |
+| :--- | :--- | :--- |
+| **1. Broadcast (`ff:ff:ff:ff:ff:ff`) or Multicast (`dst_mac[0] & 1 == 1`)** | **Flood** copy out every active port except `ingress_port`. | **Yes** — every port in the broadcast domain receives it. |
+| **2. Unknown Unicast (`dst_mac` is unicast, but NOT in MAC table)** | **Unknown Unicast Flood** copy out every active port except `ingress_port`. | **Yes!** Until the target replies once, the switch must flood so the frame isn't lost. |
+| **3. Known Unicast (`dst_mac` found in MAC table on `target_port`)** | If `target_port == ingress_port`, drop silently; otherwise **forward strictly to `target_port`**. | **No (`0` frames)** — hardware-switched unicast isolation! |
+
+Look closely at Row 2 (**Unknown Unicast Flooding**)! Many beginners assume *"unicast frames never flood on a switch."* Not true! Suppose `h1` still remembers `h2`'s MAC in its OS ARP cache (say a long-lived `15`-minute static entry), while the switch rebooted or evicted `h2` after `300` seconds of silence. The very first unicast frame `h1` sends to `52:54:00:10:01:02` is an **Unknown Unicast** to the switch—so `sw-1` floods that single frame out `p2` *and* `p3`! Two hundred microseconds later, `h2` sends its reply into `p2`, `sw-1` learns `h2 → p2`, and from frame #2 onward `p3` goes completely dark again!
+
+### 2.3 The Golden Layer 2 Invariant: Switches Do Not Rewrite MACs
+
+Here is a trap that trips up countless interview candidates: *When `h1` pings `h2` through `sw-1`, does `sw-1` stamp its own switch MAC address into the Ethernet header?*
+
+**Never!** A pure Layer 2 switchports don't even need MAC addresses for data-plane switching (managed switches only own a management MAC so you can SSH into the switch itself). On an untagged switch link, the 14-byte Ethernet II header leaving `p2` is **bit-for-bit identical** to the 14-byte header that entered `p1`. Only a **Layer 3 Router** (Chapter 1.4) rewrites Source and Destination MAC addresses!
+
+### 2.4 Why Layer 2 Loops Are Deadly (Broadcast Storms)
+
+What happens if someone accidentally plugs both ends of a patch cable into Port 4 and Port 5 of an unmanaged switch—or wires two switches together with two redundant cables without **Spanning Tree Protocol (`STP`)**?
+
+Look back at our Ethernet II header in `<PacketXRay />`: **there is NO `Time to Live (TTL)` hop counter in Ethernet!**
+1. `h1` sends **one** innocent 42-byte `ff:ff:ff:ff:ff:ff` ARP broadcast into Switch A.
+2. Switch A floods it out *both* uplinks to Switch B.
+3. Switch B receives two copies—each on a different port—and dutifully floods each copy back out the *other* uplink to Switch A (while violently thrashing `h1`'s learned MAC entry back and forth between the two ports!).
+4. Within milliseconds, thousands of immortal clones circulate at line rate (`100%` bandwidth saturation), starving CPU interrupt handlers on every host on the LAN. That is why real enterprise switches run `RSTP` (`802.1w`) to logically block loop-forming ports, and why Etherloom's `PacketFabric` enforces an internal per-frame hop-count circuit breaker (`MAX_INTERNAL_HOPS = 16`).
+
+---
+
+## 3. Under the Hood: Silicon CAM vs. Kernel Bridges & `PacketFabric`
+
+<UnderTheHood title="Inside Etherloom's L2SwitchCore (fabric.rs) vs. Hardware ASIC CAM Tables" tag="Rust PacketFabric & Hardware Silicon">
+Why do network engineers call a switch's MAC forwarding database a **"CAM table"**?
+
+In physical rack switches, looking up a 48-bit MAC address across 48× 10-Gigabit ports requires making over **70 million forwarding decisions per second**—far too fast for a CPU iterating through an array. Switch ASICs store `(VLAN_ID, MAC) → port_mask` inside dedicated **Content-Addressable Memory (`CAM`)** silicon: instead of supplying a memory address and reading back data, hardware supplies the *data* (`52:54:00:10:01:02`) and the CAM array returns the matching *port index* in a single clock cycle (`O(1)` in hardware)! Crucially, physical CAM silicon has a **fixed physical slot limit** (e.g., `8,192` or `32,768` MAC entries)—a hardware constraint we will exploit and defend in **Track 04 (`CAM Flooding`)**.
+
+Inside **Etherloom** (`src-tauri/src/fabric.rs`), `L2SwitchCore` implements the exact IEEE `802.1D` state machine in async Rust over `HashMap<[u8; 6], MacEntry>` with `DEFAULT_MAC_AGING_TTL = Duration::from_secs(300)`. Every time a frame traverses `sw-1`, `process_frame()` purges entries older than `300s`, learns `hdr.src_mac` if `hdr.is_learnable_unicast_src()` is true, and streams live `MacTableEntryDto` snapshots (`mac`, `port_id`, `age_ms`, `ttl_remaining_ms`, `frames_seen`) straight to the **MAC Table** badge on your Etherloom Studio canvas!
+</UnderTheHood>
+
+<UnderTheHood title="Promiscuous Mode (IFF_PROMISC): What tcpdump Actually Changes in Your NIC" tag="Kernel Packet Tap Mechanics">
+Normally, a NIC's hardware receive filter accepts only three categories of frames: (1) frames matching its own unicast MAC, (2) broadcast `ff:ff:ff:ff:ff:ff`, and (3) subscribed multicast groups (such as IPv6 solicited-node multicast). All other unicast frames arriving on the wire are discarded silently by the NIC chip without firing a CPU interrupt.
+
+When you run `tcpdump -i eth0` (without `-p` / `--no-promiscuous-mode`), the OS kernel issues an `ioctl` setting **`IFF_PROMISC`** (`promiscuity 1` in `ip -d link`) on the NIC driver, disabling that hardware MAC filter so *every* frame reaching the physical pin enters the kernel's packet tap (`AF_PACKET` on Linux, `/dev/bpf` on BSD/macOS). On a **Hub**, `IFF_PROMISC` sees the whole room; on a properly operating **Switch**, `IFF_PROMISC` sees only your own traffic plus broadcasts, multicasts, and rare unknown-unicast frames!
+</UnderTheHood>
+
+---
+
+## 4. Real Multi-OS CLI Examples: Inspecting Software Switch MAC Tables
+
+When Linux, OpenWrt, FreeBSD, or OpenBSD acts as a software L2 switch (for example, bridging multiple virtual NICs or Wi-Fi + LAN ports), you can inspect its live MAC learning table directly from the terminal.
+
+### 4.1 Linux & OpenWrt (`bridge fdb show`)
+
+On Alpine, Debian, or OpenWrt (`iproute2` / `bridge` utility), the Forwarding Database (`fdb`) lists every learned MAC, which port it arrived on, and how many seconds ago it was last active:
+
+```sh os="Linux / OpenWrt" title="Create a 2-port L2 software switch and inspect its learned FDB table"
+# Create software switch br0 and attach eth1 + eth2 as switch ports
+ip link add name br0 type bridge
+ip link set dev eth1 master br0 up
+ip link set dev eth2 master br0 up
+ip link set dev br0 up
+
+# Inspect learned MAC addresses and aging timers (used/updated seconds)
+bridge -s fdb show br br0
+```
+
+```text
+52:54:00:10:01:01 dev eth1 master br0 used 00:04/00:04
+52:54:00:10:01:02 dev eth2 master br0 used 00:02/00:02
+33:33:00:00:00:01 dev br0 self permanent
+```
+
+*(Entries marked `permanent` belong to the switch's own local interfaces; dynamic entries without `permanent` age out after `ageing_time`, which defaults to `30000` centiseconds = `300` seconds in `/sys/class/net/br0/bridge/ageing_time`!)*
+
+### 4.2 OpenBSD & FreeBSD (`ifconfig bridge0 addr`)
+
+On OpenBSD and FreeBSD, virtual switches are `bridge(4)` interfaces configured and inspected cleanly via `ifconfig`:
+
+```sh os="OpenBSD" title="Inspect learned MAC addresses on an OpenBSD Layer 2 bridge"
+ifconfig bridge0 create
+ifconfig bridge0 add vio1 add vio2 up
+
+# Display the live learned MAC -> port table and remaining TTL
+ifconfig bridge0 addr
+```
+
+```text
+52:54:00:10:01:01 vio1 1 flags=0<>
+52:54:00:10:01:02 vio2 1 flags=0<>
+```
+
+---
+
+## 5. Hands-On Etherloom Wire Exercise: Hub Leakage vs. Switch Isolation
+
+Now prove the difference between Layer 1 flooding and Layer 2 MAC learning with your own eyes in **Lab 01**:
+
+<EtherloomLabCard labId="lab-01-hubs-switches-arp" />
+
+### Verify It Yourself on the Wire
+
+1. **Part A — Witness L1 Hub Eavesdropping**:
+   - Launch **Lab 01** in Etherloom (`h1`, `h2`, and `h3` start pre-wired to **`hub-1`**) and configure `10.0.1.1/24`, `10.0.1.2/24`, and `10.0.1.3/24`.
+   - Attach **Live Wireshark** (or **Record `.pcap`**) to **bystander `h3`'s cable (`link-h3-hub`)**—do *not* touch `h3`'s terminal!
+   - Send a TCP message from `h1` (`10.0.1.1`) to `h2` (`10.0.1.2:9000`) using `nc` and click **Stop & Dissect with `tcpflowy`** on `h3`'s cable. You will read the entire private `h1 ↔ h2` payload on `h3`'s wire!
+2. **Part B — Re-Cable onto `sw-1` and Watch MAC Learning**:
+   - Delete the three wires on `hub-1` and drag new cables connecting `h1`, `h2`, and `h3` to **`sw-1`** (`p1`, `p2`, `p3`).
+   - Click the **MAC Table** badge on `sw-1`—confirm it starts at **`0 MACs`**.
+   - Start **Live Wireshark** on `h3`'s switch wire, run `ip neigh flush all && ping -c 3 10.0.1.2` on `h1`, and check `h3`'s capture:
+     - Frame 1 (`ARP Request`, `Dst = ff:ff:ff:ff:ff:ff`) **arrives** on `h3`'s wire because `sw-1` must flood broadcasts.
+     - The unicast `ARP Reply` and all `6` ICMP Echo Request/Reply frames are **100% invisible** to `h3`!
+   - Re-open `sw-1`'s **MAC Table** badge on the canvas and watch `52:54:00:10:01:01 → p1` and `52:54:00:10:01:02 → p2` count down their `300s` aging timers!
+3. **Bonus Unknown-Unicast Experiment**: Leave `h1`'s ARP entry intact (`ip neigh` still knows `10.0.1.2`), click **Reset / Delete & Re-add `sw-1`** (or clear its MAC table while `h1` keeps its ARP cache), and send `ping -c 2 10.0.1.2`—watch **only the very first unicast Echo Request** leak onto `h3`'s wire (Unknown Unicast Flood!) before `h2`'s reply locks the port down!

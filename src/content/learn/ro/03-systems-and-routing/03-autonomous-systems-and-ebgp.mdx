@@ -1,0 +1,213 @@
+---
+title: "Cum rutează Internetul global — eBGP multi-vendor (MikroTik CHR ↔ OpenBSD)"
+subtitle: "Rutare internă (IGP) vs. externă (EGP), Sisteme Autonome (ASN), disecția protocolului BGP-4 pe portul TCP 179 (OPEN, UPDATE, KEEPALIVE, NOTIFICATION), prevenirea buclelor prin AS_PATH, inginerie de trafic cu LOCAL_PREF și politica default-deny RFC 8212."
+track: "03-systems-and-routing"
+chapterOrder: 3
+difficulty: "Advanced"
+estimatedMinutes: 35
+linkedLabId: "08-mikrotik-openbsd-ebgp"
+---
+
+import { PacketXRay, SubnetVisualizer, UnderTheHood, EtherloomLabCard } from '../../../../components/interactive';
+
+## 1. Internetul nu are „sediu central” — federația celor `75.000` de Sisteme Autonome
+
+Când rulezi `traceroute` dintr-o cafenea din București către un server din Tokyo, pachetele tale traversează fără efort șase companii diferite: un furnizor local de fibră, un nod de interconectare european (`IXP`), un operator transoceanic Tier-1, o rețea din Japonia și un centru de date cloud. Cine a programat routerele tuturor acestor companii concurente să cadă de acord asupra traseului?
+
+Nimeni — fiindcă **Internetul nu are o autoritate centrală de dirijare**. La nivel global, Internetul este o federație de peste **`75.000` de rețele independente** — operatori telecom (`ISP`), universități, bănci, rețele CDN și furnizori cloud — fiecare identificată printr-un număr unic numit **Sistem Autonom (`Autonomous System` — `AS` / `ASN`)**.
+
+Apare imediat o întrebare firească: *„În interiorul unei companii, protocoale precum **OSPF** sau **IS-IS** calculează automat drumul fizic cel mai rapid folosind algoritmul lui Dijkstra. De ce nu rulează toată planeta o singură instanță gigantică de OSPF?”*
+
+Două legi — una matematică și una economică — fac acest lucru imposibil:
+1. **Scalabilitatea globală (`>1.000.000` prefixe IPv4 și `>200.000` IPv6)**: Într-un protocol `link-state` precum OSPF, fiecare router păstrează harta completă a tuturor legăturilor și inundă actualizări ori de câte ori un cablu oscilează. Dacă repornirea unui router dintr-un sat din Argentina ar obliga toate routerele din Frankfurt și Tokyo să recalculeze graful global peste un milion de rute, procesoarele rețelei mondiale s-ar bloca în câteva secunde!
+2. **Economia și lipsa încrederii reciproce (politica bate distanța fizică)**: În interiorul *propriei tale organizații* (**protocol intern de rutare — `IGP`**), tu deții toate echipamentele și vrei latența minimă. Între *companii distincte* (**protocol extern de rutare — `EGP`**), cel mai scurt drum fizic încalcă adesea contractele comerciale! Dacă universitatea ta (`AS 65002`) este conectată la doi operatori rivali (`ISP-A` și `ISP-B`), nu vrei sub nicio formă ca `ISP-A` să își trimită gratuit `40 Gbps` de trafic video *prin* routerele campusului tău către `ISP-B` doar fiindcă drumul e cu un `hop` mai scurt!
+
+Între Sistemele Autonome, **politica de rutare primează asupra distanței brute**, iar protocolul prin care aceste rețele semnează tratate bilaterale de rutare este **`BGP-4` (*Border Gateway Protocol*, RFC 4271)**.
+
+### Ce vei demonstra direct pe fir
+- De ce BGP rulează peste o conexiune standard **`TCP` pe portul `179`** și cum depanezi automatul cu 6 stări BGP (inclusiv de ce starea **`Active`** indică de fapt o defecțiune!).
+- Structura pe octeți a celor **4 tipuri de mesaje BGP** (`OPEN`, `UPDATE`, `NOTIFICATION` și bătăile de inimă `KEEPALIVE` de 19 octeți) în **`tcpflowy`**.
+- Cum garantează atributul `AS_PATH` absența buclelor între rețele și cum controlezi simetric fibra principală și cea de rezervă folosind **`LOCAL_PREF`** (la ieșire) și **`AS_PATH` prepending** (la intrare).
+- De ce standardul **RFC 8212** impune filtre explicite `default-deny` în **MikroTik RouterOS v7** și **OpenBSD `OpenBGPD`** înainte ca vreun prefix să fie schimbat.
+
+---
+
+## 2. Mecanica BGP-4: `TCP/179`, cele 4 mesaje și vectorul de cale (`Path Vector`)
+
+### 2.1 De ce BGP folosește un flux `TCP` pe portul `179`
+
+În capitolele anterioare am văzut protocoale de control încapsulate direct în IP (`ICMP = 1`, `OSPF = 89`, `CARP = 112`). Apasă pe **`Portul destinație`** (`tcp_dport`) în `<PacketXRay />` de mai jos:
+
+<PacketXRay protocol="tcp" defaultField="tcp_dport" />
+
+**BGP-4 (`TCP/179`)** a făcut o alegere inginerească extrem de pragmatică: când două routere de nucleu din Internet (`Default-Free Zone — DFZ`) stabilesc o vecinătate (`peering`), schimbul inițial al tabelei globale de rutare măsoară **zeci de megabytes**! În loc să reinventeze fragmentarea, fereastra glisantă, controlul congestiei și retransmiterile în interiorul BGP, RFC 4271 deleagă transportul fiabil direct stivei **TCP**. Mai mult: deoarece TCP garantează că niciun octet nu se pierde fără să știm, BGP **nu își retransmite niciodată periodic întreaga tabelă de rutare** — după sincronizarea inițială, pe fir circulă doar mesaje minuscule **`KEEPALIVE` de 19 octeți** și diferențe incrementale **`UPDATE`** atunci când apare o modificare reală!
+
+### 2.2 Automatul de stări BGP (`FSM`) și anatomia mesajelor pe fir
+
+Când conectezi doi vecini `eBGP` — precum **MikroTik CHR `chr-as65001` (`172.16.0.1`)** și **OpenBSD `obsd-as65002` (`172.16.0.2`)** în **Laboratorul 08 Etherloom** — sesiunea parcurge șase stări:
+
+```text
+  Idle ──▶ Connect ──(TCP SYN eșuat)──▶ Active (Reîncearcă TCP/179!)
+               │                          │
+        (TCP Handshake OK!)        (TCP Handshake OK!)
+               ▼                          ▼
+           OpenSent ──(OPEN valid)────▶ OpenConfirm ──(KEEPALIVE rx)──▶ ESTABLISHED!
+```
+
+Reține regula numărul unu de depanare în rețelele ISP: **dacă vezi `State: Active` în `bgpctl show summary`, sesiunea NU funcționează!** `Active` înseamnă că routerul încearcă *activ* și fără succes să deschidă conexiunea `TCP/179` — verifică imediat conectivitatea IP pe `/30`, regulile de firewall pe portul `179` sau o greșeală în adresa vecinului! **Doar starea `Established` (afișată în `bgpctl` prin numărul de prefixe primite!) confirmă o sesiune sănătoasă.**
+
+Fiecare mesaj BGP transportat prin `TCP/179` începe cu un **antet comun fix de 19 octeți** (`16` octeți de sincronizare `0xff..ff` + `2` octeți `Length` + `1` octet `Type`):
+
+| Cod | Mesaj BGP | Dimensiune | Rolul exact pe fir |
+| :--- | :--- | :--- | :--- |
+| **`1`** | **`OPEN`** | `≥ 29 B` | Trimis imediat după `TCP SYN/ACK`: negociază versiunea (`4`), numărul `ASN` propriu, cronometrul `Hold Time` (câștigă valoarea cea mai mică — ex. `15s`), `BGP Identifier` (`router-id`) și capabilitățile (`ASN` pe 4 octeți RFC 6793, IPv6). |
+| **`2`** | **`UPDATE`** | Variabilă | Motorul Internetului! Conține **(a)** `Withdrawn Routes` (prefixe retrase), **(b)** `Path Attributes` (`ORIGIN`, `AS_PATH`, `NEXT_HOP`, `LOCAL_PREF`) și **(c)** `NLRI` (*Network Layer Reachability Information* — prefixele `IP/mască` anunțate!). |
+| **`3`** | **`NOTIFICATION`** | `≥ 21 B` | Eroare fatală (`Bad Peer AS`, `Hold Timer Expired`): raportează codul exact al erorii și închide imediat conexiunea TCP! |
+| **`4`** | **`KEEPALIVE`** | **Exact `19 B`** | Doar antetul gol (`0` octeți de date!), trimis la fiecare `HoldTime / 3` (`5s` când `holdtime = 15`) pentru a confirma `OPEN` și a menține vie sesiunea. |
+
+### 2.3 Prevenirea buclelor prin `AS_PATH` și ingineria traficului (`LOCAL_PREF` + `Prepend`)
+
+Analizează legăturile `/30` redundante (`172.16.0.0/30` principală și `172.16.1.0/30` de rezervă) dintre cele două Sisteme Autonome din **Laboratorul 08** direct în `<SubnetVisualizer />` de mai jos:
+
+<SubnetVisualizer
+  initialIp="172.16.0.1"
+  initialCidr={30}
+  presets={["172.16.0.0/30", "172.16.1.0/30", "192.168.101.0/24", "192.168.202.0/24"]}
+/>
+
+```text
+        AS 65001 (MikroTik CHR v7)                Vecinătate eBGP (TCP/179)            AS 65002 (OpenBSD OpenBGPD)
+  ┌─────────────┐       ┌────────────────┐   Principal: 172.16.0.0/30 (LP = 200) ┌────────────────┐       ┌─────────────┐
+  │    lan-a    │─eth0─▶│ether2    ether1│═════════════════════════════════════▶│vio0        vio1│─eth0─▶│    lan-b    │
+  │192.168.101.0│       │  chr-as65001   │   AS_PATH: [65001] (Lungime 1)       │  obsd-as65002  │       │192.168.202.0│
+  │     /24     │       │         ether3 │ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ▶│vio2            │       │     /24     │
+  └─────────────┘       └────────────────┘   Rezervă:   172.16.1.0/30 (LP = 100) └────────────────┘       └─────────────┘
+                                             Prepend: [65001, 65001, 65001]
+```
+
+BGP este un protocol de tip **vector de cale (`Path Vector`)**. De fiecare dată când un router `eBGP` anunță un prefix către un alt Sistem Autonom, își **adaugă propriul `ASN` în fața listei `AS_PATH`** și rescrie `NEXT_HOP` cu propria adresă IP de interconectare:
+- **Imunitate garantată la bucle**: Dacă `AS 65001` primește vreodată un mesaj `UPDATE` în al cărui `AS_PATH` apare deja `65001` (de pildă `65099 65002 65001`), ignoră ruta pe loc!
+- **Alegerea celei mai bune căi și ingineria simetrică a traficului** (aplicate în această ordine strictă pentru același prefix!):
+  1. **Cel mai mare `LOCAL_PREF` câștigă (controlează traficul *la ieșire*)**: Atributul `LOCAL_PREF` (implicit `100`) rămâne strict în interiorul propriului tău AS. Setând `localpref 200` pe fibra principală (`172.16.0.0/30`) și `localpref 100` pe fibra de rezervă (`172.16.1.0/30`), îți obligi routerele să trimită traficul de ieșire pe legătura principală!
+  2. **Cel mai scurt `AS_PATH` câștigă (controlează traficul *la intrare*)**: Nu poți modifica `LOCAL_PREF`-ul din routerul unui partener extern, așa că pentru a-i dirija traficul de întoarcere spre fibra ta principală folosești **`AS_PATH` prepending** pe legătura de rezervă (`set prepend-self 2` → anunți calea artificial alungită `65002 65002 65002`, lungime `3`, față de `65002`, lungime `1` pe fibra principală)! Vecinul preferă automat calea de lungime `1`, comutând pe cea de lungime `3` doar dacă fibra principală cade!
+  3. Următoarele criterii de departajare: `ORIGIN` (`IGP` `<` `EGP` `<` `Incomplete`), cel mai mic `MED`, `eBGP` preferat față de `iBGP`, costul IGP până la `NEXT_HOP` și cel mai mic `router-id`.
+
+---
+
+## 3. Sub capotă: revoluția RFC 8212 și separarea privilegiilor în `OpenBGPD`
+
+<UnderTheHood title="De ce RFC 8212 a schimbat definitiv BGP — politica default-deny și arhitectura cu 3 procese din OpenBGPD" tag="RFC 8212 & OpenBGPD">
+Timp de un sfert de secol, routerele comerciale aveau un comportament implicit periculos: imediat ce o sesiune `eBGP` ajungea în `Established`, routerul **accepta toate prefixele primite** și **reanunța mai departe toată tabela sa BGP**! O singură omisiune la un client conectat la doi operatori provoca scurgeri globale de rute (*route leaks*), deturnând sute de mii de prefixe și paralizând bănci și servicii cloud pe continente întregi.
+
+În 2017, standardul **RFC 8212 (*Default External BGP Route Propagation Behavior without Policies*)** a schimbat regula fundamentală:
+- Fără o politică explicită de import și o politică explicită de export, un router `eBGP` **nu are voie nici să accepte, nici să anunțe vreun prefix** (`deny all` implicit)!
+- Atât **OpenBSD `OpenBGPD`** (începând cu OpenBSD 6.4), cât și **MikroTik RouterOS v7** (precum și **FRRouting** modern în Linux) aplică nativ RFC 8212! Dacă sesiunea ta este `Established`, dar schimbul de prefixe rămâne la `0`, verifică întotdeauna filtrele RFC 8212!
+
+În plus, privește cum izolează **`OpenBGPD`** suprafața de atac a portului `TCP/179` împărțind demonul în **trei procese izolate**:
+1. **`parent`**: Singurul proces capabil să scrie rutele finale în tabela `FIB` a kernelului.
+2. **`Session Engine (SE)`**: Vorbește `TCP/179` cu vecinii externi neîncrezuți, fiind închis în `chroot("/var/empty")` sub utilizatorul neprivilegiat `_bgpd` și restricționat prin apelul **`pledge("stdio inet", NULL)`** — nici măcar o vulnerabilitate ipotetică în decodificarea pachetelor nu poate deschide fișiere pe disc sau executa comenzi!
+3. **`Route Decision Engine (RDE)`**: Calculează tabela `RIB`, filtrele și validările criptografice RPKI în propriul spațiu de memorie (`pledge("stdio", NULL)`).
+</UnderTheHood>
+
+---
+
+## 4. Configurații reale multi-vendor: MikroTik CHR v7 ↔ OpenBSD `OpenBGPD`
+
+### 4.1 MikroTik RouterOS v7 (`chr-as65001`, `AS 65001`)
+
+Amintește-ți că MikroTik RouterOS numerotează interfețele începând de la **`1`** (`ether1` = legătura `/30` principală, `ether2` = LAN-ul clienților `192.168.101.1/24`, `ether3` = legătura `/30` de rezervă). În RouterOS v7 declarăm rețelele proprii în `/ip/firewall/address-list` și politicile RFC 8212 în `/routing/filter/rule`:
+
+```sh node=node-chr-as65001 title="Configurare eBGP + filtre explicite RFC 8212 pe MikroTik CHR v7 (AS 65001)"
+# 1. Declară prefixul propriu al AS 65001
+/ip/firewall/address-list add list=bgp-networks address=192.168.101.0/24
+
+# 2. Filtre RFC 8212: Principal -> LOCAL_PREF 200; Rezervă -> LOCAL_PREF 100 + 2× AS prepend!
+/routing/filter/rule add chain=ebgp-in-pri \
+    rule="if (dst == 192.168.202.0/24) { set bgp-local-pref 200; accept; }"
+/routing/filter/rule add chain=ebgp-out-pri \
+    rule="if (dst == 192.168.101.0/24) { accept; }"
+
+/routing/filter/rule add chain=ebgp-in-bak \
+    rule="if (dst == 192.168.202.0/24) { set bgp-local-pref 100; accept; }"
+/routing/filter/rule add chain=ebgp-out-bak \
+    rule="if (dst == 192.168.101.0/24) { set bgp-path-prepend 2; accept; }"
+
+# 3. Ridică sesiunile eBGP principală și de rezervă (hold-time 15s = keepalive la 5s)
+/routing/bgp/connection add name=to-openbsd-pri as=65001 router-id=172.16.0.1 \
+    local.address=172.16.0.1 local.role=ebgp \
+    remote.address=172.16.0.2 remote.as=65002 \
+    output.network=bgp-networks input.filter=ebgp-in-pri output.filter=ebgp-out-pri \
+    hold-time=15s keepalive-time=5s
+
+/routing/bgp/connection add name=to-openbsd-bak as=65001 router-id=172.16.0.1 \
+    local.address=172.16.1.1 local.role=ebgp \
+    remote.address=172.16.1.2 remote.as=65002 \
+    output.network=bgp-networks input.filter=ebgp-in-bak output.filter=ebgp-out-bak \
+    hold-time=15s keepalive-time=5s
+
+# Verifică sesiunile active și rutele BGP instalate în FIB
+/routing/bgp/session print
+/ip/route print where bgp
+```
+
+### 4.2 OpenBSD `OpenBGPD` (`obsd-as65002`, `AS 65002`)
+
+Pe OpenBSD, fișierul `/etc/bgpd.conf` **trebuie** să aibă permisiuni stricte `0600` (`chmod 0600 /etc/bgpd.conf` — altfel `bgpd` refuză pornirea din motive de securitate!). Validează configurația cu `bgpd -nv` și citește tabela `RIB` cu `bgpctl`:
+
+```sh node=node-obsd-as65002 title="Configurare /etc/bgpd.conf (0600 + RFC 8212) și inspectarea RIB în OpenBSD (AS 65002)"
+cat << 'EOF' > /etc/bgpd.conf
+AS 65002
+router-id 172.16.0.2
+holdtime 15
+
+network 192.168.202.0/24
+
+neighbor 172.16.0.1 {
+    remote-as 65001
+    descr "MikroTik-CHR-Primary"
+    set localpref 200
+}
+
+neighbor 172.16.1.1 {
+    remote-as 65001
+    descr "MikroTik-CHR-Backup"
+    set localpref 100
+    set prepend-self 2
+}
+
+# Politică explicită obligatorie conform RFC 8212
+allow from ebgp prefix 192.168.101.0/24
+allow to ebgp prefix 192.168.202.0/24
+EOF
+
+chmod 0600 /etc/bgpd.conf
+bgpd -nv -f /etc/bgpd.conf && rcctl -f start bgpd
+bgpctl show summary
+# Neighbor             AS    MsgRcvd    MsgSent  OutQ Up/Down  State/PrfRcvd
+# MikroTik-CHR-Backup  65001       8          8     0 00:00:18      1
+# MikroTik-CHR-Primary 65001       8          8     0 00:00:18      1
+
+bgpctl show rib
+# flags: * = Valid, > = Selected, I = via IBGP, A = Announced
+# flags destination          gateway          lpref   med aspath origin
+# *>    192.168.101.0/24     172.16.0.1         200     0 65001 i
+# *     192.168.101.0/24     172.16.1.1         100     0 65001 65001 65001 i
+# AI*>  192.168.202.0/24     0.0.0.0            100     0 i
+```
+
+Privește cât de clar se vede întreaga teorie în ieșirea comenzii `bgpctl show rib`:
+- Ambele rute către `192.168.101.0/24` sunt marcate cu `*` (*valide*), însă **doar** ruta prin `172.16.0.1` poartă simbolul **`>` (*selectată* și instalată în `FIB`-ul kernelului!)** — câștigând atât prin `lpref 200 > 100`, cât și prin `aspath` mai scurt (`65001` față de `65001 65001 65001`)! *(Pe sistemele Linux cu **FRRouting (`frr`)** sau **BIRD 2**, comanda `vtysh -c "show bgp ipv4 unicast"` folosește exact aceleași simboluri `*>`!)*
+
+---
+
+## 5. Exercițiu practic pe fir în Etherloom: disecă `TCP/179` și taie fibra principală!
+
+<EtherloomLabCard labId="lab-08-mikrotik-openbsd-ebgp" />
+
+### Verifică singur pe fir
+1. **Pornește Laboratorul 08 (`08-mikrotik-openbsd-ebgp`)** și configurează adresele `/30` și `/24` din Pasul 1.
+2. **Pornește captura *înainte* de BGP**: Activează **Record `.pcap`** pe **`link-ebgp-primary`** (`chr-as65001:ether1 ── obsd-as65002:vio0`) *înainte* să pornești `bgpd`, apoi aplică Pasul 3 pe ambele routere!
+3. **Disecă fluxul BGP în `tcpflowy`**: După 10 secunde, oprește captura pe **`link-ebgp-primary`** și deschide conversația **`TCP :179`** în **`tcpflowy`** (sau în Wireshark cu filtrul `bgp`):
+   - Inspectează inițierea `SYN → SYN,ACK → ACK`, schimbul bidirecțional **`OPEN` (`Type 1`)**, confirmarea de exact **19 octeți `KEEPALIVE` (`Type 4`)** și pachetele **`UPDATE` (`Type 2`)** care transportă prefixele `192.168.101.0/24` și `192.168.202.0/24`!
+4. **Taie fibra principală în direct**: Rulează `ping -c 25 192.168.202.10` de pe `lan-a` și apasă **Cut Cable** pe **`link-ebgp-primary`**. În maximum **`15` secunde** (`holdtime 15`), urmărește în `bgpctl show rib` cum simbolul `*>` trece automat pe **`172.16.1.1`** (`link-ebgp-backup`), iar ping-urile își revin singure!
+5. **Strică intenționat și diagnostichează (demonstrează RFC 8212!)**: Comentează cele două linii `allow` din finalul `/etc/bgpd.conf` pe `obsd-as65002` și rulează `bgpctl reload`. Execută `bgpctl show summary`: vei vedea că sesiunile rămân **`Established`**, dar **`State/PrfRcvd` scade la `0`**, demonstrând pe viu protecția `default-deny` din RFC 8212!

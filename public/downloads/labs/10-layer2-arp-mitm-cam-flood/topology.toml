@@ -1,0 +1,152 @@
+# Etherloom Network Topology (GPL-3.0-or-later)
+# Air-gapped Track 04 Security & Forensics Lab (10-layer2-arp-mitm-cam-flood)
+
+schema_version = 1
+name = "Lab 10 — Layer-2 MITM: ARP Cache Poisoning, Bridge FDB Flooding & L2 Defenses"
+notes = "Air-gapped Track 04 Sandbox: Victim + Attacker + OpenWrt Managed Bridge + OpenBSD Gateway"
+
+[[nodes]]
+id = "node-victim-client"
+name = "victim-client"
+kind = "vm"
+guest_family = "linux"
+os_profile_id = "alpine-linux"
+arch = "aarch64"
+nic_model = "virtio-net-pci"
+firmware = "uefi"
+disk_bus = "virtio-blk"
+disk_size_gb = 4
+vcpus = 1
+memory_mb = 256
+display_mode = "vnc"
+notes = "Workstation client (10.100.10.10/24)"
+position = { x = 70.0, y = 75.0 }
+
+[[nodes.ports]]
+id = "node-victim-client-p0"
+index = 0
+label = "eth0"
+nic_model = "virtio-net-pci"
+mac = "52:54:00:a0:10:10"
+ip_label = "10.100.10.10/24"
+
+[[nodes]]
+id = "node-attacker-l2"
+name = "attacker-l2"
+kind = "vm"
+guest_family = "linux"
+os_profile_id = "debian-linux"
+arch = "aarch64"
+nic_model = "virtio-net-pci"
+firmware = "uefi"
+disk_bus = "virtio-blk"
+disk_size_gb = 8
+vcpus = 1
+memory_mb = 512
+display_mode = "vnc"
+notes = "White-hat L2 auditor (10.100.10.66/24 — raw AF_PACKET / ARP craft)"
+position = { x = 70.0, y = 320.0 }
+
+[[nodes.ports]]
+id = "node-attacker-l2-p0"
+index = 0
+label = "eth0"
+nic_model = "virtio-net-pci"
+mac = "52:54:00:a0:10:66"
+ip_label = "10.100.10.66/24"
+
+[[nodes]]
+id = "node-sw-managed"
+name = "sw-managed"
+kind = "vm"
+guest_family = "linux"
+os_profile_id = "openwrt"
+arch = "aarch64"
+nic_model = "virtio-net-pci"
+firmware = "uefi"
+disk_bus = "virtio-blk"
+disk_size_gb = 2
+vcpus = 1
+memory_mb = 128
+display_mode = "vnc"
+notes = "Managed OpenWrt L2 Bridge (br-lan FDB + nftables bridge DAI)"
+position = { x = 430.0, y = 190.0 }
+
+[[nodes.ports]]
+id = "node-sw-managed-p0"
+index = 0
+label = "eth0"
+nic_model = "virtio-net-pci"
+mac = "52:54:00:a0:00:01"
+ip_label = "br-lan (Victim Port)"
+
+[[nodes.ports]]
+id = "node-sw-managed-p1"
+index = 1
+label = "eth1"
+nic_model = "virtio-net-pci"
+mac = "52:54:00:a0:00:02"
+ip_label = "br-lan (Untrusted Port)"
+
+[[nodes.ports]]
+id = "node-sw-managed-p2"
+index = 2
+label = "eth2"
+nic_model = "virtio-net-pci"
+mac = "52:54:00:a0:00:03"
+ip_label = "br-lan (Gateway Uplink)"
+
+[[nodes]]
+id = "node-gw-openbsd"
+name = "gw-openbsd"
+kind = "vm"
+guest_family = "openbsd"
+os_profile_id = "openbsd"
+arch = "aarch64"
+nic_model = "virtio-net-pci"
+firmware = "uefi"
+disk_bus = "virtio-blk"
+disk_size_gb = 8
+vcpus = 1
+memory_mb = 512
+display_mode = "vnc"
+notes = "Subnet gateway & internal HTTP portal (10.100.10.1/24)"
+position = { x = 785.0, y = 190.0 }
+
+[[nodes.ports]]
+id = "node-gw-openbsd-p0"
+index = 0
+label = "vio0"
+nic_model = "virtio-net-pci"
+mac = "52:54:00:a0:10:01"
+ip_label = "10.100.10.1/24"
+
+[[links]]
+id = "link-victim-sw"
+source_node = "node-victim-client"
+source_port = "node-victim-client-p0"
+target_node = "node-sw-managed"
+target_port = "node-sw-managed-p0"
+admin_up = true
+impairments = { latency_ms = 0, jitter_ms = 0, loss_percent = 0.0 }
+notes = "Victim Access Wire"
+
+[[links]]
+id = "link-attacker-sw"
+source_node = "node-attacker-l2"
+source_port = "node-attacker-l2-p0"
+target_node = "node-sw-managed"
+target_port = "node-sw-managed-p1"
+admin_up = true
+impairments = { latency_ms = 0, jitter_ms = 0, loss_percent = 0.0 }
+notes = "Auditor / Attacker Access Wire (Tap here!)"
+
+[[links]]
+id = "link-sw-gw"
+source_node = "node-sw-managed"
+source_port = "node-sw-managed-p2"
+target_node = "node-gw-openbsd"
+target_port = "node-gw-openbsd-p0"
+admin_up = true
+impairments = { latency_ms = 0, jitter_ms = 0, loss_percent = 0.0 }
+notes = "Gateway Uplink Wire"

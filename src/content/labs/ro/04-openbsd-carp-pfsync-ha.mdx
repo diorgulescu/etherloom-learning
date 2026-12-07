@@ -1,0 +1,101 @@
+---
+title: "Înaltă disponibilitate și failover cu OpenBSD CARP + pfsync"
+subtitle: "Construiește un cluster activ/rezervă OpenBSD cu adrese virtuale CARP (protocol IP 112) și replicarea stărilor TCP prin pfsync (protocol IP 240), apoi taie cablul nodului master în plin transfer!"
+labId: "04-openbsd-carp-pfsync-ha"
+number: 4
+difficulty: "Advanced"
+estimatedMinutes: 35
+---
+
+## Tabelul nodurilor și adresării interfețelor
+
+| Nod | Sistem de operare / Rol | Interfețe | Adresare fizică și virtuală |
+| :--- | :--- | :--- | :--- |
+| `lan-client` (`node-lan-client`) | Alpine Linux | `eth0` (`52:54:00:40:01:50`) | `10.20.1.50/24` (gw implicit = VIP `10.20.1.1`) |
+| `fw-master` (`node-fw-master`) | OpenBSD (`advskew 10`) | `vio0`, `vio1`, `vio2` | `.1.2/24`, `198.51.100.2/24`, `172.16.254.1/30` (`pfsync0`) |
+| `fw-backup` (`node-fw-backup`) | OpenBSD (`advskew 100`) | `vio0`, `vio1`, `vio2` | `.1.3/24`, `198.51.100.3/24`, `172.16.254.2/30` (`pfsync0`) |
+| `carp0` / `carp1` (VIP-uri) | OpenBSD `CARP` | `vhid 10` / `vhid 20` | `10.20.1.1` (`00:00:5e:00:01:0a`) / `198.51.100.1` (`..:14`) |
+| `wan-srv` (`node-wan-srv`) | Alpine Linux | `eth0` (`52:54:00:40:99:80`) | `198.51.100.80/24` (gw implicit = VIP `198.51.100.1`) |
+
+---
+
+## Ghid practic pas cu pas în consolă
+
+### Pasul 1: Configurarea capetelor și a legăturilor fizice (+ `carp.preempt=1`)
+
+```sh node=node-lan-client title="Configurare lan-client cu gateway VIP 10.20.1.1"
+ip addr flush dev eth0
+ip addr add 10.20.1.50/24 dev eth0
+ip link set eth0 up
+ip route replace default via 10.20.1.1
+```
+
+```sh node=node-wan-srv title="Configurare wan-srv cu gateway VIP 198.51.100.1"
+ip addr flush dev eth0
+ip addr add 198.51.100.80/24 dev eth0
+ip link set eth0 up
+ip route replace default via 198.51.100.1
+```
+
+```sh node=node-fw-master title="Configurare vio0..vio2 + carp.preempt=1 pe fw-master"
+ifconfig vio0 inet 10.20.1.2 netmask 255.255.255.0 up
+ifconfig vio1 inet 198.51.100.2 netmask 255.255.255.0 up
+ifconfig vio2 inet 172.16.254.1 netmask 255.255.255.252 up
+sysctl net.inet.ip.forwarding=1
+sysctl net.inet.carp.preempt=1
+```
+
+```sh node=node-fw-backup title="Configurare vio0..vio2 + carp.preempt=1 pe fw-backup"
+ifconfig vio0 inet 10.20.1.3 netmask 255.255.255.0 up
+ifconfig vio1 inet 198.51.100.3 netmask 255.255.255.0 up
+ifconfig vio2 inet 172.16.254.2 netmask 255.255.255.252 up
+sysctl net.inet.ip.forwarding=1
+sysctl net.inet.carp.preempt=1
+```
+
+### Pasul 2: Ridicarea interfețelor `carp0`, `carp1`, `pfsync0` și a regulilor `pf`
+
+```sh node=node-fw-master title="Creare CARP (advskew 10 = MASTER) + pfsync0 pe fw-master"
+ifconfig carp0 create vhid 10 pass etherloomha carpdev vio0 advskew 10 inet 10.20.1.1 netmask 255.255.255.0 up
+ifconfig carp1 create vhid 20 pass etherloomha carpdev vio1 advskew 10 inet 198.51.100.1 netmask 255.255.255.0 up
+ifconfig pfsync0 syncdev vio2 up
+cat << 'EOF' > /etc/pf.conf
+set skip on lo
+block all
+pass quick on vio2 proto pfsync keep state (no-sync)
+pass quick on { vio0, vio1 } proto carp keep state (no-sync)
+pass inet proto { tcp, udp, icmp } from 10.20.1.0/24 to 198.51.100.0/24 keep state
+EOF
+pfctl -f /etc/pf.conf && pfctl -e
+```
+
+```sh node=node-fw-backup title="Creare CARP (advskew 100 = BACKUP) + pfsync0 pe fw-backup"
+ifconfig carp0 create vhid 10 pass etherloomha carpdev vio0 advskew 100 inet 10.20.1.1 netmask 255.255.255.0 up
+ifconfig carp1 create vhid 20 pass etherloomha carpdev vio1 advskew 100 inet 198.51.100.1 netmask 255.255.255.0 up
+ifconfig pfsync0 syncdev vio2 up
+cat << 'EOF' > /etc/pf.conf
+set skip on lo
+block all
+pass quick on vio2 proto pfsync keep state (no-sync)
+pass quick on { vio0, vio1 } proto carp keep state (no-sync)
+pass inet proto { tcp, udp, icmp } from 10.20.1.0/24 to 198.51.100.0/24 keep state
+EOF
+pfctl -f /etc/pf.conf && pfctl -e
+```
+
+### Pasul 3: Taie cablul lui `fw-master` în timpul fluxului TCP!
+Pornește **Record `.pcap`** pe **`link-client-lan`**, lansează generatorul de 10 secunde pe `wan-srv:7000`, conectează-te de pe `lan-client` și apasă **Cut Cable** pe **`link-master-lan`** imediat după `TICK_3`:
+
+```sh node=node-wan-srv title="Pornire flux TCP de 10 secunde pe wan-srv:7000"
+sh -c 'i=1; while [ $i -le 10 ]; do echo "TICK_$i_VIA_HA_CLUSTER"; sleep 1; i=$((i+1)); done | nc -l -p 7000 &'
+```
+
+```sh node=node-lan-client title="Deschidere conexiune TCP și tăierea cablului după TICK_3!"
+nc 198.51.100.80 7000
+```
+
+---
+
+## Ce să urmărești în Wireshark și `tcpflowy`
+- **Filtre Wireshark recomandate**: `ip.proto == 112` (`CARP` multicast `224.0.0.18` cu `ip.ttl == 255`) și `ip.proto == 240` (`pfsync` pe `link-pfsync`).
+- **În `tcpflowy` (`link-client-lan`)**: Sesiunea `10.20.1.50 ↔ 198.51.100.80:7000` se încheie cu **`COMPLETE (FIN)`** (**zero pachete `RST`**!), reconstruind intact toate cele 10 mesaje `TICK_1..TICK_10`!

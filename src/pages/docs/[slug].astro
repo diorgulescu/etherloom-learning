@@ -1,0 +1,17 @@
+---
+import { getCollection } from 'astro:content';
+import DocsPage from '../../components/pages/DocsPage.astro';
+
+export async function getStaticPaths() {
+  const docs = await getCollection('docs');
+  return docs
+    .filter((d) => d.id.startsWith('en/'))
+    .map((d) => ({
+      params: { slug: d.id.replace(/^en\//, '').replace(/\.(md|mdx)$/, '') },
+    }));
+}
+
+const { slug } = Astro.params;
+---
+
+<DocsPage docSlug={slug} lang="en" />

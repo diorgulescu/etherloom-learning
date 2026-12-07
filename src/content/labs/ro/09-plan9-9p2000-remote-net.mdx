@@ -1,0 +1,58 @@
+---
+title: "Totul este un fișier: Plan 9 (9P2000) și importul unei stive /net la distanță"
+subtitle: "Deschide conexiuni TCP fără BSD socket() prin /net/tcp/clone și montează stiva /net a unui gateway 9front prin 9P2000 (TCP/564) fără rutare IP și fără NAT."
+labId: "09-plan9-9p2000-remote-net"
+number: 9
+difficulty: "Intermediate"
+estimatedMinutes: 30
+---
+
+## Tabelul nodurilor și adresării interfețelor
+
+| Nod | Sistem de operare & Arhitectură | Interfețe | Adresare IPv4 / Rol |
+| :--- | :--- | :--- | :--- |
+| `p9-client` (`node-p9-client`) | `9front` (Plan 9 `x86_64`) | `/net/ether0` (`52:54:00:09:00:02`) | `10.0.9.2/24` (**Fără** rută spre `10.0.99.0/24`!) |
+| `p9-gateway` (`node-p9-gateway`) | `9front` (Plan 9 `x86_64`) | `/net/ether0` + `/net/ether1` | `10.0.9.1/24` + `10.0.99.1/24` (**Zero** NAT / forwarding!) |
+| `alpine-web` (`node-alpine-web`) | Alpine Linux (`aarch64`) | `eth0` (`52:54:00:99:00:80`) | `10.0.99.80/24` (Server HTTP `:8080`) |
+
+---
+
+## Ghid practic pas cu pas în consolă
+
+### Pasul 1: Configurarea `alpine-web`, `p9-gateway` și `p9-client`
+
+```sh node=node-alpine-web title="Configurare eth0 (10.0.99.80/24) și server HTTP pe alpine-web"
+ip addr flush dev eth0
+ip addr add 10.0.99.80/24 dev eth0
+ip link set eth0 up
+sh -c 'while true; do printf "HTTP/1.0 200 OK\r\nContent-Length: 45\r\n\r\nHello from isolated subnet via Plan 9 /net!\n" | nc -l -p 8080; done' &
+```
+
+```sh node=node-p9-gateway title="Atașare #l1, test /net/tcp/clone și export /net pe TCP/564"
+ip/ipconfig ether /net/ether0 10.0.9.1 255.255.255.0
+bind -a '#l1' /net
+ip/ipconfig ether /net/ether1 10.0.99.1 255.255.255.0
+<> /net/tcp/clone {
+    n=`{read}
+    echo 'connect 10.0.99.80!8080' >[1=0]
+    cat /net/tcp/$n/data
+}
+aux/listen1 -tv 'tcp!*!564' /bin/exportfs -r /net &
+```
+
+### Pasul 2: Captură pe ambele fire și montarea `/net` de la distanță pe `p9-client`
+Pornește **Record `.pcap`** simultan pe **Firul A (`link-wire-a`)** și pe **Firul B (`link-wire-b`)**, apoi execută în fereastra `rc` de pe `p9-client`:
+
+```sh node=node-p9-client title="Izolare namespace (rfork n) și montare /net prin 9P2000"
+ip/ipconfig ether /net/ether0 10.0.9.2 255.255.255.0
+rfork n
+srv tcp!10.0.9.1!564 gw /net
+cat /net/ipifc/*/status
+hget http://10.0.99.80:8080/
+```
+
+---
+
+## Ce să urmărești în Wireshark și `tcpflowy` (Fila `9P2000 Protocol`)
+- **Pe Firul A (`link-wire-a` — fila `9P2000 Protocol`)**: Urmărește mesajele `Tversion (100)` → `Tattach (104)` → `Twalk (110) ["tcp", "clone"]` → `Twrite (118) "connect 10.0.99.80!8080"` → `Rread (117)` care aduce corpul paginii HTTP sub formă de octeți citiți din fișier!
+- **Pe Firul B (`link-wire-b` — scara `tcpflowy`)**: Zero trafic `9P2000` și zero pachete cu sursa `10.0.9.2`! Kernelul lui `p9-gateway` (`10.0.99.1`) a inițiat conexiunea `TCP/8080` direct în numele scrierilor `9P2000` venite de la `p9-client`!

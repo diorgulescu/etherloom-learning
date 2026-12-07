@@ -1,0 +1,191 @@
+---
+title: "Securing the Local Segment — ARP Cache Integrity, Bridge FDB Pressure & Layer-2 Defenses"
+subtitle: "Why RFC 826 stateless ARP updates and unbounded MAC learning tables expose switched LANs to traffic redirection, forensic detection in Wireshark and tcpflowy, and hardening switches with Dynamic ARP Inspection (DAI), port quotas, staticarp, and AEAD."
+track: "04-security-and-whitehat"
+chapterOrder: 2
+difficulty: "Intermediate"
+estimatedMinutes: 30
+linkedLabId: "10-layer2-arp-mitm-cam-flood"
+---
+
+import { PacketXRay, UnderTheHood, AttackDefenseSplit, EtherloomLabCard } from '../../../../components/interactive';
+
+## 1. The Illusion of Switch Privacy on an Unhardened LAN
+
+In Chapter 1.2, we saw why replacing a Layer-1 Hub with an IEEE `802.1D` Layer-2 Switch transformed office networking: once `sw-1` learns which port owns `victim-client`'s MAC (`52:54:00:a0:10:10`) and which port owns `gw-openbsd`'s MAC (`52:54:00:a0:10:01`), unicast TCP frames flow privately between Port `0` and Port `2`. A third machine plugged into Port `1` (`10.100.10.66`) hears **zero** unicast frames!
+
+Many junior administrators stop right there and assume a switched Ethernet segment guarantees physical wire privacy—even running unencrypted internal HTTP dashboards, cleartext database connections, or Telnet management ports inside "trusted" VLANs.
+
+That assumption collapses for **two architectural reasons** baked directly into 1980s Ethernet and ARP:
+
+1. **Stateless ARP (`RFC 826`) Has No Request-to-Reply Memory**:
+   Imagine an office mailroom where employees look up desk numbers on a corkboard covered in unsigned sticky notes. Whenever **any** person walks up and sticks a fresh note reading *"The Subnet Gateway (`10.100.10.1`) moved to Desk 66!"*, everyone blindly erases the old desk number—**even if nobody asked where the gateway was!**
+   In `RFC 826`, operating systems process incoming `ARP Reply` (`OPER = 2`) frames **statelessly** to support legitimate features like **CARP failover** (Chapter 3.2!) and IP conflict detection. Without switch-level validation, an untrusted port sending unsolicited `OPER = 2` announcements can overwrite neighbor caches on both `victim-client` and `gw-openbsd`, steering bidirectional Layer-2 traffic through a middle host!
+2. **Switch MAC Tables (`CAM` / `FDB`) Have Finite Hardware Memory**:
+   A hardware switch's Content-Addressable Memory (`CAM`) or a Linux bridge's Forwarding Database (`FDB`) can store only a finite number of `(VLAN, MAC) → Port` entries (`4,096` to `32,768` on access switches). What must an Ethernet bridge do when its table fills up and a frame arrives for an uncached destination MAC? By IEEE `802.1D` rules, it **cannot** drop unknown unicast frames—it **must fail-open and flood them out of every port**, reverting a modern switch back into a 1980s shared-medium hub!
+
+### What You Will Master in This Chapter
+- Why `RFC 826`'s stateless `Sender Hardware Address (SHA)` / `Sender Protocol Address (SPA)` update algorithm accepts unsolicited neighbor changes—and what **bidirectional cache redirection** looks like on the wire in **Wireshark** and **`tcpflowy`**.
+- Why an intermediate host without `ip_forward=1` causes an immediate **blackhole outage**, while enabling forwarding leaves two unmistakable forensic clues (`TTL = 63` and **ICMP Type 5 Redirects**).
+- How switch **CAM / FDB Exhaustion** triggers unknown-unicast flooding, and how **per-port FDB learning limits** stop it cold.
+- How to engineer four layers of **Blue Team Layer-2 Defense**: **Dynamic ARP Inspection (`DAI`)** via `nftables bridge`, OpenBSD **`ifconfig staticarp`**, Linux **`nud permanent`** neighbors, and cryptographic **`TLS 1.3` / `SSH` host-key verification**.
+
+---
+
+## 2. Protocol Mechanics & Forensic Signatures on the Local Wire
+
+### 2.1 Why `RFC 826` Updates Neighbor Tables Without a Matching Request
+
+Click **`Operation (OPER)`** (`oper`), **`Sender Hardware Address (SHA)`** (`arp_sha`), and **`Sender Protocol Address (SPA)`** (`arp_spa`) in `<PacketXRay />` below:
+
+<PacketXRay protocol="arp" defaultField="arp_sha" />
+
+Look closely at the **Packet Reception Algorithm** defined in `RFC 826`:
+1. When an Ethernet frame with `EtherType = 0x0806` arrives, the kernel checks whether **`SPA` (`Sender IPv4`) already exists** in its local ARP table (`ip neigh` on Linux, `arp -an` on BSD).
+2. **Before even checking whether `OPER` is `1` (`Request`) or `2` (`Reply`)**, if `SPA` is already present in the cache as a `REACHABLE` or `STALE` dynamic entry, **the kernel immediately overwrites the cached MAC address with `SHA`!**
+3. Worse, many stacks also create or refresh entries upon receiving **Gratuitous ARP** frames (`SPA == TPA`) so high-availability clusters like `CARP` (`Lab 04`) can move a virtual IP between routers in milliseconds.
+
+Now trace the physical frame flow across **Lab 10** (`victim-client` `.10.10`, `sw-managed` `br-lan`, `gw-openbsd` `.10.1`, and untrusted port `eth1` `.10.66`) if no Layer-2 security policies are active on `sw-managed`:
+
+```text
+   HEALTHY BASELINE (Switched Unicast — eth1 Sees 0 Data Frames)
+   victim-client (.10.10) ──[DstMAC = 52:54:00:a0:10:01 | TTL=64]──▶ sw-managed (eth0 ──▶ eth2) ──▶ gw-openbsd (.10.1)
+
+   COMPROMISED NEIGHBOR CACHE STATE (Unsolicited ARP Updates Accepted)
+   • victim-client's ARP table claims:  10.100.10.1  is at  52:54:00:a0:10:66 (Port eth1!)
+   • gw-openbsd's ARP table claims:     10.100.10.10 is at  52:54:00:a0:10:66 (Port eth1!)
+
+   FORENSIC WIRE TRACE ON sw-managed:
+   1. eth0 rx: SrcMAC = ..:10:10 -> DstMAC = ..:10:66 | SrcIP = .10.10 -> DstIP = .10.1 | TTL = 64
+   2. eth1 rx: SrcMAC = ..:10:66 -> DstMAC = ..:10:01 | SrcIP = .10.10 -> DstIP = .10.1 | TTL = 63  ◀── FORENSIC ANOMALY!
+```
+
+Look at how clean and deterministic **Blue Team forensic detection** becomes once you understand every byte of that diagram:
+- **Clue #1 — Wireshark Duplicate-IP Expert Alert**: Filtering `arp.duplicate-address-detected` or `arp.opcode == 2` immediately highlights two distinct Ethernet `SHA` MAC addresses (`52:54:00:a0:10:01` and `52:54:00:a0:10:66`) both claiming `10.100.10.1`!
+- **Clue #2 — Double Frame + `TTL = 63` Decrement**: If the rogue intermediate node forgot to enable Layer-3 forwarding, all LAN traffic blackholes instantly (an obvious outage!). If it *did* enable kernel routing to relay traffic transparently, every relayed IPv4 packet arrives at `gw-openbsd` with **`TTL = 63` instead of `64`** and a `0.15–0.50 ms` hairpin latency bump!
+- **Clue #3 — Unintended `ICMP Type 5 Redirect` Leakage**: When a normal Linux or BSD router receives a packet on `eth0` (`10.100.10.10`) and forwards the *same* packet right back out of **`eth0`** to another host on the **exact same `/24` subnet** (`10.100.10.1`), RFC 792 tells the kernel to helpfully emit an **ICMP Type 5 (`Redirect for Host`)** packet saying *"Hey `10.100.10.10`, talk directly to `10.100.10.1` instead of routing through me!"* Seeing unexpected `icmp.type == 5` bursts on a flat VLAN is a classic SOC alarm for single-NIC Layer-2 redirection!
+
+### 2.2 Bridge FDB / CAM Exhaustion vs. Port Security Quotas
+
+How does MAC table pressure differ from ARP cache redirection?
+- ARP redirection targets **Layer 2.5 (`IP ↔ MAC`) tables inside endpoints** (`victim-client` and `gw-openbsd`), leaving the switch's own MAC table completely small and normal!
+- **FDB / CAM Table Pressure** targets **the switch itself (`sw-managed`)**: if a malfunctioning VM loop or rogue port emits thousands of frames with distinct locally-administered source MACs (`02:xx:xx:xx:xx:xx`), an unquotaled switch fills its CAM memory to `100%`. Once full, legitimate workstations whose MACs age out (`300s` default) can no longer be learned—so the switch floods their incoming frames across **every** port in that VLAN!
+
+<AttackDefenseSplit
+  title="Stateless ARP Cache Redirection & FDB Exhaustion vs. Bridge DAI, Port Quotas & AEAD"
+  vectorTag="Layer 2 Security"
+  attackTitle="Unhardened Flat Broadcast Domain"
+  defenseTitle="Zero-Trust Access Switch + Cryptographic Transport"
+>
+  <div slot="attack">
+    <ul class="list-disc pl-5 space-y-1.5">
+      <li><strong>Blind ARP Acceptance:</strong> Endpoints overwrite dynamic neighbor entries whenever unsolicited <code>OPER=2</code> replies arrive on the VLAN.</li>
+      <li><strong>Unbounded MAC Learning:</strong> Access switch ports accept thousands of distinct <code>Src MAC</code> addresses on a port that physically connects to a single workstation!</li>
+      <li><strong>Cleartext Internal Protocols:</strong> Unencrypted HTTP Basic-Auth headers (<code>Authorization: Basic ...</code>), FTP, or Telnet expose credentials directly inside <code>tcpflowy</code>'s Stream Payload pane (entropy <code>~4.8 bits/byte</code>).</li>
+    </ul>
+  </div>
+  <div slot="defense">
+    <ul class="list-disc pl-5 space-y-1.5">
+      <li><strong>Dynamic ARP Inspection (DAI):</strong> Managed switches validate every ingress Ethernet + ARP header against an authoritative <code>(Port, MAC, IP)</code> binding table (built from DHCP Snooping or static port pins), dropping mismatched ARP frames at port ingress!</li>
+      <li><strong>Per-Port MAC Quotas:</strong> Setting <code>learning_limit 2</code> on access ports guarantees one port can never exhaust global bridge FDB memory.</li>
+      <li><strong>End-to-End AEAD (TLS 1.3 / SSH):</strong> Even on an untrusted coffee-shop Wi-Fi where you do not control the switch, <code>HTTPS (TLS 1.3)</code> and <code>SSH</code> (<code>StrictHostKeyChecking=yes</code>) verify server public keys cryptographically, turning any L2 wiretap into useless ciphertext!</li>
+    </ul>
+  </div>
+</AttackDefenseSplit>
+
+---
+
+## 3. Kernel Neighbor State Machines: Linux `arp_accept` vs. OpenBSD `staticarp`
+
+<UnderTheHood title="Inside Linux Neighbor Nud States (arp_ignore / arp_accept) & OpenBSD's staticarp Interface Flag" tag="Linux net/ipv4/arp.c & OpenBSD ifconfig(8)">
+How do Linux and OpenBSD kernels decide whether to trust an unsolicited ARP packet?
+
+1. **Linux Kernel Neighbor `sysctl` Knobs (`net/ipv4/arp.c`)**:
+   - **`net.ipv4.conf.all.arp_accept` (Default = `0`!)**: Modern Linux already protects against creating *brand-new* ARP entries from unsolicited gratuitous replies when `arp_accept = 0`. **However**, if `10.100.10.1` is *already* in `victim-client`'s neighbor table (which the default gateway always is!), `arp.c` **still updates** that existing dynamic entry unless the entry is marked **`nud permanent`**!
+   - **`net.ipv4.conf.all.arp_ignore = 1`** and **`arp_announce = 2`**: Essential on multi-NIC Linux servers so `eth0` never answers ARP queries for an IP configured on `eth1` or `lo`.
+   - **`net.ipv4.conf.all.accept_redirects = 0`**: Prevents rogue `ICMP Type 5 Redirect` packets from injecting host routes into the workstation's routing cache.
+2. **OpenBSD's Nuclear Layer-2 Lock: `ifconfig vio0 staticarp`**:
+   - On high-security point-to-point DMZ or core router VLANs with a known list of servers, OpenBSD offers a remarkable flag right on the network interface: **`ifconfig vio0 staticarp`**.
+   - Once `staticarp` is set on `vio0`, the OpenBSD kernel **completely disables outbound ARP requests and ignores 100% of incoming ARP replies** on that interface—talking exclusively to administrators' pre-loaded `arp -s` (`permanent`) hardware MACs! Layer-2 ARP cache manipulation becomes mathematically impossible!
+</UnderTheHood>
+
+---
+
+## 4. Multi-OS Blue Team CLI: Bridge `DAI`, Port Quotas, `arpwatch` & `staticarp`
+
+### 4.1 OpenWrt / Linux Managed Switch: Per-Port FDB Quotas + `nftables bridge` DAI
+
+On **`sw-managed`** (`OpenWrt` or `Debian` bridge `br-lan`), combine **per-port MAC learning quotas** with a **`table bridge dai`** ruleset that validates **both** the outer Ethernet `ether saddr` **and** the inner ARP payload's `arp saddr ether` / `arp saddr ip` at wire speed:
+
+```sh node=node-sw-managed title="Enforce per-port FDB MAC limits & Dynamic ARP Inspection (nftables bridge)"
+# 1. Cap dynamic MAC learning per access port (prevents CAM/FDB table exhaustion!)
+bridge link set dev eth0 learning_limit 2
+bridge link set dev eth1 learning_limit 2
+
+# 2. Enforce strict (Port, Ethernet MAC, ARP SHA, ARP SPA) bindings in nftables bridge
+cat << 'EOF' > /etc/nftables-dai.nft
+flush ruleset
+
+table bridge dai {
+    chain forward {
+        type filter hook forward priority 0; policy accept;
+
+        # Access Port eth0 -> exclusively victim-client (52:54:00:a0:10:10 / 10.100.10.10)
+        iifname "eth0" ether saddr != 52:54:00:a0:10:10 counter drop
+        iifname "eth0" ether type arp arp saddr ether != 52:54:00:a0:10:10 counter drop
+        iifname "eth0" ether type arp arp saddr ip != 10.100.10.10 counter drop
+
+        # Access Port eth1 -> exclusively auditor workstation (52:54:00:a0:10:66 / 10.100.10.66)
+        iifname "eth1" ether saddr != 52:54:00:a0:10:66 counter drop
+        iifname "eth1" ether type arp arp saddr ether != 52:54:00:a0:10:66 counter drop
+        iifname "eth1" ether type arp arp saddr ip != 10.100.10.66 counter drop
+
+        # Uplink Port eth2 -> exclusively gw-openbsd (52:54:00:a0:10:01 / 10.100.10.1)
+        iifname "eth2" ether saddr != 52:54:00:a0:10:01 counter drop
+        iifname "eth2" ether type arp arp saddr ip != 10.100.10.1 counter drop
+    }
+}
+EOF
+
+nft -f /etc/nftables-dai.nft
+nft list chain bridge dai forward
+```
+
+Look at why checking **both** `ether saddr` **and** `arp saddr ether` is crucial: a sneaky frame could put its real MAC in the outer Ethernet header (passing naive switch port-security!) while stuffing a forged MAC inside the ARP payload's `SHA` field (`arp saddr ether`)! Checking both closes that loophole completely.
+
+### 4.2 Endpoint Hardening: OpenBSD `staticarp` + Linux `nud permanent` + `arpwatch`
+
+On critical servers and gateways where switches are unmanaged—or as defense-in-depth alongside DAI—lock neighbor entries permanently and run passive MAC-flip monitoring:
+
+```sh os="OpenBSD Gateway & Linux Workstation" title="Lock permanent ARP entries on OpenBSD (staticarp) & Linux (nud permanent)"
+# --- On OpenBSD (gw-openbsd) ---
+arp -s 10.100.10.10 52:54:00:a0:10:10
+arp -s 10.100.10.66 52:54:00:a0:10:66
+# Optional strict mode for fixed-server DMZs: ignore ALL dynamic ARP on vio0!
+ifconfig vio0 staticarp
+arp -an
+
+# --- On Linux (victim-client) ---
+# Reject ICMP redirects & pin default gateway MAC as PERMANENT
+sysctl -w net.ipv4.conf.all.accept_redirects=0
+ip neigh replace 10.100.10.1 lladdr 52:54:00:a0:10:01 nud permanent dev eth0
+ip neigh show dev eth0
+# 10.100.10.1 lladdr 52:54:00:a0:10:01 PERMANENT
+
+# Passive SOC alerting on any VLAN: arpwatch logs every IP <-> MAC flip-flop!
+# syslog: flip flop 10.100.10.1 52:54:00:a0:10:66 (52:54:00:a0:10:01)
+```
+
+---
+
+## 5. Hands-On Etherloom Wire Exercise: Deploy & Verify Switch `DAI` (`Lab 10`)
+
+<EtherloomLabCard labId="10-layer2-arp-mitm-cam-flood" />
+
+### Verify It Yourself on the Wire
+1. **Launch Lab 10 (`10-layer2-arp-mitm-cam-flood`)** (or download its complete **Lab Bundle `.zip`**) and configure `sw-managed` (`br-lan`), `gw-openbsd` (`.10.1`), `victim-client` (`.10.10`), and `attacker-l2` (`.10.66`).
+2. **Inspect Dynamic vs. Permanent Neighbor States**: Run `ip neigh show` on `victim-client` after pinging `10.100.10.1`—notice the state is `REACHABLE` / `STALE` (vulnerable to dynamic `OPER=2` updates!).
+3. **Deploy `table bridge dai` & Port Quotas on `sw-managed`**: Load the `nftables bridge` ruleset from Step 4 and verify `nft list ruleset` shows `0` drops on `eth0`, `eth1`, and `eth2` during legitimate traffic.
+4. **Deliberate Violation & Forensic Proof**: Temporarily assign secondary IP `10.100.10.99/24` on `attacker-l2:eth0` (`eth1` on the switch) and run `arping -c 2 -I eth0 10.100.10.1` (or `ping -I 10.100.10.99 -c 2 10.100.10.1`) while capturing **`link-sw-gw`** in Wireshark:
+   - On `sw-managed`, run `nft list chain bridge dai forward`—watch the `arp saddr ip != 10.100.10.66 counter drop` rule increment to `2 packets`!
+   - On **`link-sw-gw`**, verify **zero** unauthorized `10.100.10.99` ARP frames ever crossed `br-lan` to reach `gw-openbsd`!

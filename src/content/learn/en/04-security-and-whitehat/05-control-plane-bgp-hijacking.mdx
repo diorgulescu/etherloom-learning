@@ -1,0 +1,221 @@
+---
+title: "Securing the Global Control Plane — Sub-Prefix BGP Precedence, MANRS & RPKI Validation"
+subtitle: "Why a single unfiltered /24 announcement overrides a legitimate /23 worldwide via Longest-Prefix Match, dissecting the 2008 YouTube/Pakistan Telecom outage, and hardening transit routers with MANRS prefix lists, max-prefix limits, and RFC 6811 RPKI ROAs."
+track: "04-security-and-whitehat"
+chapterOrder: 5
+difficulty: "Advanced"
+estimatedMinutes: 35
+linkedLabId: "13-bgp-subprefix-hijack-filtering"
+---
+
+import { SubnetVisualizer, UnderTheHood, AttackDefenseSplit, EtherloomLabCard } from '../../../../components/interactive';
+
+## 1. Sunday, February 24, 2008 — How One `/24` Route Silenced YouTube Worldwide
+
+On Sunday evening, February 24, 2008, hundreds of millions of Internet users across Europe, Asia, and North America typed `www.youtube.com` into their browsers and watched the page spin into a black hole. YouTube's California data centers (`AS 36561`) had not lost power. Their OpenBSD/Linux load balancers had not crashed. Their TLS certificates had not expired.
+
+Instead, **7,500 miles away in Karachi**, an engineer at **Pakistan Telecom (`AS 17557`)** had received a domestic regulatory order to block local subscribers inside Pakistan from accessing YouTube (`208.65.153.x`).
+
+Look at the exact prefix math that unfolded over the next **90 seconds**:
+1. YouTube (`AS 36561`) legitimately advertised the aggregate block **`208.65.152.0/22`** (`1,024` IPv4 addresses spanning `208.65.152.0` through `208.65.155.255`) to its Tier-1 Internet providers.
+2. Inside `AS 17557`, Pakistan Telecom created a null-routed (**blackhole**) sub-prefix for **`208.65.153.0/24`** (`256` addresses right inside YouTube's `/22`!)—and **accidentally exported that `/24` over an unfiltered `eBGP` session** to its upstream transit carrier (`PCCW`, `AS 3491`).
+3. Because `PCCW` had not locked `AS 17557`'s inbound eBGP session to Pakistan Telecom's own registered prefixes, `PCCW` accepted `208.65.153.0/24` and propagated it across the global Default-Free Zone (`DFZ`).
+4. Suddenly, every ISP router in London, Frankfurt, New York, and Tokyo held **two valid routes** in its Forwarding Information Base (`FIB`):
+   - `208.65.152.0/22` → via **YouTube (`AS 36561`)** (even with higher `LOCAL_PREF` or shorter `AS_PATH`!)
+   - `208.65.153.0/24` → via **Pakistan Telecom (`AS 17557`)**
+
+Which route did every router on Earth choose for packets addressed to `www.youtube.com` (`208.65.153.238`)?!
+
+Remember Chapter 2.1's unbreakable golden law of IP forwarding: **Longest-Prefix Match (`/24` > `/22`) beats every BGP attribute in existence!** Because `/22` and `/24` are *distinct prefixes*, BGP never even pitted them against each other in best-path selection—it installed **both** into the hardware `FIB`, and every silicon ASIC on the planet dutifully shipped the world's YouTube packets straight into Pakistan Telecom's blackhole!
+
+### What You Will Master in This Chapter
+- Why **Sub-Prefix Announcements (`/24` inside `/23` or `/22`)** bypass BGP `LOCAL_PREF` and `AS_PATH` tie-breakers completely by winning inside the kernel **`FIB`** via Longest-Prefix Match.
+- Why **`/24` (IPv4)** and **`/48` (IPv6)** form the sharpest globally routable prefix boundary in the Internet Default-Free Zone (`DFZ`).
+- How to engineer all four pillars of **MANRS (*Mutually Agreed Norms for Routing Security*)**: strict per-customer **`prefix-set`** filters, **`max-prefix`** circuit breakers, bogon/length hygiene, and **Cryptographic Route Origin Validation (`RPKI ROA`, RFC 6811)**.
+- How to deploy **`roa-set` + `deny quick from ebgp ovs invalid`** in **OpenBSD `OpenBGPD`** and **`rpki-verify`** in **MikroTik RouterOS v7** (`Lab 13`).
+
+---
+
+## 2. Control-Plane Mechanics: `RIB` vs. `FIB` & Cryptographic `RPKI ROAs`
+
+### 2.1 Visualizing `/23` Aggregate vs. `/24` Sub-Prefix Precedence (`Lab 13`)
+
+Inspect the exact RFC 5737 documentation block used in **Etherloom Lab 13** (`198.51.100.0/23`, `512` addresses) alongside its two `/24` halves (`198.51.100.0/24` and `198.51.101.0/24`) in `<SubnetVisualizer />` below:
+
+<SubnetVisualizer
+  initialIp="198.51.100.80"
+  initialCidr={23}
+  presets={["198.51.100.0/23", "198.51.100.0/24", "198.51.101.0/24"]}
+/>
+
+Trace the crucial distinction between **BGP `RIB` Best-Path Selection** and **Kernel `FIB` Packet Forwarding** across Lab 13's 3-AS topology (`Legit Origin AS 65002`, `Transit ISP AS 65001`, and `Untrusted Peer AS 65066`):
+
+```text
+  client-eye (10.130.0.10) ──▶ isp-as65001 (OpenBGPD Transit) ──┬──▶ legit-as65002 (CHR)  [Advertises 198.51.100.0/23, LP=200]
+   Querying 198.51.100.80       │                               └──▶ rogue-as65066 (OBSD) [Advertises 198.51.100.0/24, LP=100]
+                                ▼
+                   ┌────────────────────────────────────────────────────────────┐
+                   │ OpenBGPD RIB:                                              │
+                   │  *> 198.51.100.0/23 via 172.16.13.2 (AS 65002, lpref 200)  │ ◀── Wins /23 RIB!
+                   │  *> 198.51.100.0/24 via 172.16.66.2 (AS 65066, lpref 100)  │ ◀── Wins /24 RIB!
+                   ├────────────────────────────────────────────────────────────┤
+                   │ Kernel FIB Lookup for Dst = 198.51.100.80:                 │
+                   │  24 matching bits (/24) > 23 matching bits (/23)           │
+                   │  ══▶ SELECTED NEXT-HOP: 172.16.66.2 (AS 65066 WINS!!)      │
+                   └────────────────────────────────────────────────────────────┘
+```
+
+Compare the two control-plane scenarios side by side:
+1. **Exact-Prefix Conflict (`Both advertise 198.51.100.0/23`)**:
+   - Because the prefix strings (`198.51.100.0/23`) are identical, `OpenBGPD` compares them head-to-head inside the **`RIB`**: `AS 65002` (`localpref 200`) crushes `AS 65066` (`localpref 100`), or on the wider Internet, routers geographically closer in `AS_PATH` hops split the planet (`50/50` regional impact).
+2. **Sub-Prefix Conflict (`Legit /23` vs. `Unauthorized /24`)**:
+   - `198.51.100.0/23` and `198.51.100.0/24` are **separate dictionary keys** in the BGP `RIB`! Both win `*>`, **both** get pushed into the kernel `FIB`, and `198.51.100.0/24` captures **`100%` of traffic** worldwide!
+   - *"Wait—why couldn't `AS 65066` advertise a `/25` or `/32` to beat a `/24`?"* Because to stop global routing-table explosion, virtually every Tier-1 and Tier-2 ISP enforces a **DFZ minimum prefix granularity filter** dropping any IPv4 prefix longer than **`/24`** (`prefixlen > 24`) and any IPv6 prefix longer than **`/48`**! That is why production enterprises advertising a `/24` (or signing strict `maxlen` ROAs!) eliminate sub-prefix room underneath them.
+
+### 2.2 Cryptographic Route Origin Validation (`RPKI ROA`, `RFC 6811`)
+
+How do we teach routers around the world which ASN *legitimately owns* `198.51.100.0/23` without manually calling `75,000` ISP NOCs on the phone?
+
+The IETF engineered **RPKI (*Resource Public Key Infrastructure*, RFC 6480 & RFC 6811)**:
+1. The five Regional Internet Registries (`RIPE NCC`, `ARIN`, `APNIC`, `LACNIC`, `AFRINIC`) act as cryptographic trust anchors corresponding to the exact IP blocks they allocate.
+2. Using their RIR portal, the legitimate owner of `198.51.100.0/23` signs a cryptographic object called a **ROA (*Route Origin Authorization*)**:
+   `Prefix = 198.51.100.0/23 • MaxLength = 23 • Authorized Origin AS = 65002`
+3. Transit ISPs run a local RPKI Relying Party validator (**`rpki-client`**, developed by the OpenBSD project and shipped in base OpenBSD!) which downloads and verifies all global X.509 ROAs via `HTTPS/RRDP` and feeds the resulting verified table (**VRPs — *Validated ROA Payloads***) into `OpenBGPD` (`roa-set`) or `RouterOS v7` over RTR (`TCP/8282` / `323`).
+4. Every incoming `BGP UPDATE` now receives one of **three deterministic Origin Validation States (`ovs`)**:
+
+| RPKI State (`ovs`) | When This State Is Assigned | Standard ISP Action |
+| :--- | :--- | :--- |
+| **`valid`** | Covered by a cryptographic ROA whose **Origin `ASN` matches** *and* **`prefixlen <= maxlen`**. | **Accept** (normal policy evaluation). |
+| **`not-found`** | No ROA exists yet for any covering prefix block (legacy unsigned space). | **Accept** (if allowed by customer prefix filter). |
+| **`invalid`** | Covered by an existing ROA, **AND** either **(a)** the Origin `ASN` does **not** match (`65066 != 65002`), **OR (b)** `prefixlen > maxlen` (`/24 > 23`)! | **`deny quick` — Drop immediately before RIB best-path!** |
+
+Look at condition **(b)** in the `invalid` row: because `AS 65002`'s ROA specified **`maxlen 23`**, `AS 65066`'s unauthorized `/24` fails **twice**—wrong Origin ASN (`65066 != 65002`) *and* illegal prefix length (`24 > 23`)!
+
+<AttackDefenseSplit
+  title="Unfiltered Sub-Prefix Precedence (/24 vs. /23) vs. MANRS Prefix Lists & RPKI ROAs"
+  vectorTag="Control-Plane Security"
+  attackTitle="Permissive Customer eBGP Import"
+  defenseTitle="MANRS + RPKI Origin Validation (ROV)"
+>
+  <div slot="attack">
+    <ul class="list-disc pl-5 space-y-1.5">
+      <li><strong>Permissive Customer Filters:</strong> Transit ISP configures generic <code>allow from ebgp</code> instead of locking each customer session to that customer's owned prefixes.</li>
+      <li><strong>LPM Overrides BGP Attributes:</strong> An unauthorized <code>/24</code> beats a legitimate <code>/23</code> in the kernel <code>FIB</code> even when the legitimate path has higher <code>LOCAL_PREF</code> and shorter <code>AS_PATH</code>!</li>
+      <li><strong>Unbounded Route Leaks:</strong> Missing <code>max-prefix</code> caps allow a misconfigured multihomed customer to dump <code>900,000</code> routes onto a regional ISP session.</li>
+    </ul>
+  </div>
+  <div slot="defense">
+    <ul class="list-disc pl-5 space-y-1.5">
+      <li><strong>RPKI Origin Validation (<code>ovs invalid</code>):</strong> Drops any route contradicting a signed RIR <code>ROA</code> (wrong Origin ASN or <code>prefixlen &gt; maxlen</code>) on sight!</li>
+      <li><strong>Strict Per-Customer <code>prefix-set</code> + <code>source-as</code>:</strong> Downstream customer ports accept <em>only</em> that customer's explicitly registered CIDR blocks and ASN.</li>
+      <li><strong>DFZ Length &amp; Session Caps:</strong> Enforce <code>prefixlen 8 - 24</code> (IPv4) / <code>16 - 48</code> (IPv6), reject RFC 1918/5737 bogons on Internet peers, and set <code>max-prefix</code> circuit breakers!</li>
+    </ul>
+  </div>
+</AttackDefenseSplit>
+
+---
+
+## 3. Beyond Origin Validation: `rpki-client`, `RFC 9319` & `ASPA`
+
+<UnderTheHood title="Why RPKI Stops Origin Mistakes Cold — and Why Forged-Origin AS_PATH Manipulation Needs Prefix Lists & ASPA" tag="RFC 6811, RFC 9319 & OpenBSD rpki-client">
+Understanding what **RPKI (`RFC 6811`)** *does* and *does not* sign separates true routing security architects from checkbox compliance:
+
+1. **RPKI Validates the *Origin* ASN, Not the Full `AS_PATH`**:
+   - A `ROA` cryptographically proves *"ASN `65002` is authorized to originate `198.51.100.0/23` (`maxlen 23`)."* That stops **100% of accidental typos/fat-finger leaks** (like Pakistan Telecom `2008`!) and naive unauthorized originations (`AS_PATH: 65066`).
+   - *Wait—what if a deliberate attacker in `AS 65066` announces `198.51.100.0/23` and **forges `65002` onto the rightmost end of `AS_PATH`** (`AS_PATH: 65066 65002`)?!*
+   - Notice two huge wins even there: first, because `maxlen` is `23`, the attacker **cannot** use a `/24` sub-prefix (`24 > 23` is still `ovs: invalid`! Always follow **`RFC 9319`**: set `maxlen` equal to the exact prefix length you actually advertise!). Second, forging `65066 65002` adds an extra AS hop, losing `AS_PATH` tie-breakers across much of the Internet!
+2. **Closing the Forged-Origin Gap (`Prefix Filters` + `ASPA`)**:
+   - On **direct customer ports**, your explicit `allow from $cust prefix-set "cust-65066" source-as 65066` filter drops `AS_PATH: 65066 65002` immediately!
+   - Across remote transit hops, the IETF and OpenBSD's **`rpki-client` / `OpenBGPD`** team have pioneered **ASPA (*Autonomous System Provider Authorization*)**, where networks cryptographically sign *which upstream ASNs are authorized to transit their routes*—catching forged-origin `AS_PATH` valleys without needing heavy per-hop `BGPsec` signatures!
+</UnderTheHood>
+
+---
+
+## 4. Multi-Vendor Production CLI: OpenBSD `OpenBGPD` & MikroTik RouterOS v7
+
+### 4.1 OpenBSD `OpenBGPD` (`isp-as65001`): `roa-set`, `ovs invalid` & MANRS Customer Filters (`Lab 13`)
+
+In production OpenBSD transit routers, `rcctl enable rpki-client` runs hourly via `cron` to write `/var/db/rpki-client/openbgpd` (`include "/var/db/rpki-client/openbgpd"` inside `/etc/bgpd.conf`). In **air-gapped Lab 13**, you define the exact same `roa-set` directly inside `/etc/bgpd.conf`:
+
+```sh node=node-isp-as65001 title="Harden Transit ISP AS 65001 with RPKI roa-set + MANRS filters on OpenBSD"
+cat << 'EOF' > /etc/bgpd.conf
+AS 65001
+router-id 172.16.13.1
+holdtime 15
+
+network 10.130.0.0/24
+
+# 1. Cryptographic Route Origin Authorization (RFC 6811 + RFC 9319 strict maxlen!)
+roa-set {
+    198.51.100.0/23 maxlen 23 source-as 65002
+}
+
+# 2. Explicit per-customer MANRS prefix allowlists
+prefix-set "cust-as65002" { 198.51.100.0/23 }
+prefix-set "cust-as65066" { 192.0.2.0/24 }
+
+neighbor 172.16.13.2 {
+    remote-as 65002
+    descr "Customer-Legit-AS65002"
+    max-prefix 25 restart 10
+}
+
+neighbor 172.16.66.2 {
+    remote-as 65066
+    descr "Customer-Peer-AS65066"
+    max-prefix 25 restart 10
+}
+
+# 3. Drop RPKI-Invalid announcements IMMEDIATELY (`quick` aborts further evaluation!)
+deny quick from ebgp ovs invalid
+
+# 4. Drop bogon prefix lengths (> /24 in IPv4)
+deny quick from ebgp inet prefixlen > 24
+
+# 5. Permit ONLY each customer's registered prefix-set + authorized origin ASN!
+allow from 172.16.13.2 prefix-set "cust-as65002" source-as 65002
+allow from 172.16.66.2 prefix-set "cust-as65066" source-as 65066
+allow to ebgp prefix 10.130.0.0/24
+EOF
+
+chmod 0600 /etc/bgpd.conf
+bgpd -nv -f /etc/bgpd.conf && bgpctl reload
+
+# Verify RPKI Origin Validation State (`V` = Valid, `I` = Invalid) in the RIB!
+bgpctl show rib ovs invalid
+bgpctl show rib detail 198.51.100.80
+bgpctl show fib 198.51.100.80
+```
+
+### 4.2 Equivalent RPKI + Prefix Filtering on MikroTik RouterOS v7
+
+MikroTik **RouterOS v7** speaks the standard **RTR protocol (`RFC 8210`)** to any RPKI cache (`rpki-client`, `Routinator`, `StayRTR`) and evaluates `rpki-verify` directly inside `/routing/filter/rule`:
+
+```sh os="MikroTik RouterOS v7 (Transit Edge)" title="Configure RPKI RTR validation + MANRS inbound filter in RouterOS v7"
+# 1. Connect RouterOS v7 to local RPKI RTR validator cache (TCP port 8282 / 323)
+/routing/rpki add group=rpki-validators address=10.130.0.250 port=8282 expire-interval=3600
+
+# 2. Validate RPKI origin state first, reject invalid, and enforce customer prefix!
+/routing/filter/rule add chain=cust-as65002-in \
+    rule="rpki-verify rpki-validators; if (rpki == invalid) { reject; }"
+/routing/filter/rule add chain=cust-as65002-in \
+    rule="if (dst == 198.51.100.0/23 && bgp-as-path 65002$) { accept; } else { reject; }"
+
+# Inspect validated ROA table & BGP route validity flags:
+/routing/rpki/roa print
+/routing/route print detail where bgp
+```
+
+---
+
+## 5. Hands-On Etherloom Wire Exercise: Defeating a Sub-Prefix Conflict (`Lab 13`)
+
+<EtherloomLabCard labId="13-bgp-subprefix-hijack-filtering" />
+
+### Verify It Yourself on the Wire
+1. **Launch Lab 13 (`13-bgp-subprefix-hijack-filtering`)** (or download **`13-bgp-subprefix-hijack-filtering-bundle.zip`**) and configure `client-eye` (`10.130.0.10`), `isp-as65001` (OpenBSD), `legit-as65002` (MikroTik CHR originating `198.51.100.0/23`), and `rogue-as65066` (`172.16.66.2`).
+2. **Witness `/24` Beat `/23` on the Wire**: Start **Record `.pcap`** on **`link-isp-legit`** and **`link-isp-rogue`**. With `isp-as65001` running Step 2's permissive `allow from ebgp prefixlen 8 - 24` config, bring up `rogue-as65066` advertising `198.51.100.0/24`:
+   - Inspect **`link-isp-rogue`** in **`tcpflowy`**: spot the `TCP/179` `BGP UPDATE` (`NLRI: 198.51.100.0/24`, `AS_PATH: 65066`).
+   - Run `bgpctl show fib 198.51.100.80` on `isp-as65001` and `traceroute -n 198.51.100.80` on `client-eye`: even though `AS 65002` had `localpref 200`, packets divert to `172.16.66.2` via Longest-Prefix Match!
+3. **Deploy `roa-set` + MANRS Prefix Locks & Reload**: Apply Step 3's hardened `/etc/bgpd.conf` (`roa-set` + `deny quick from ebgp ovs invalid` + `prefix-set`) on `isp-as65001` and run `bgpctl reload`:
+   - Run `bgpctl show rib all`—confirm `198.51.100.0/24` from `172.16.66.2` is stripped of `*>` (`ovs: invalid`), `bgpctl show fib 198.51.100.80` points cleanly back to `172.16.13.2` (`AS 65002`), and **`link-isp-legit`** immediately resumes carrying 100% of `client-eye`'s traffic!

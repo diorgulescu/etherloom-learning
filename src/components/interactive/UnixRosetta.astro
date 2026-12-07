@@ -1,0 +1,493 @@
+---
+import { getLocaleFromPath, type Locale } from '../../i18n/routes';
+
+type RosettaCategory =
+  | 'all'
+  | 'paths'
+  | 'files'
+  | 'packages'
+  | 'privilege'
+  | 'services'
+  | 'network';
+
+interface Props {
+  initialCategory?: RosettaCategory;
+  lang?: Locale;
+}
+
+const { initialCategory = 'all', lang } = Astro.props;
+const locale: Locale = lang ?? getLocaleFromPath(Astro.url.pathname);
+const isRo = locale === 'ro';
+
+interface RosettaEntry {
+  id: string;
+  category: Exclude<RosettaCategory, 'all'>;
+  concept: { en: string; ro: string };
+  desktopGui: {
+    cmd: string;
+    note: { en: string; ro: string };
+  };
+  linux: {
+    cmd: string;
+    note: { en: string; ro: string };
+  };
+  bsd: {
+    cmd: string;
+    note: { en: string; ro: string };
+  };
+}
+
+const ENTRIES: RosettaEntry[] = [
+  {
+    id: 'home-paths',
+    category: 'paths',
+    concept: {
+      en: 'Filesystem Root & Personal Home Folder',
+      ro: 'Rădăcina sistemului și directorul personal (Home)',
+    },
+    desktopGui: {
+      cmd: 'C:\\Users\\alex   •   macOS: /Users/alex',
+      note: {
+        en: 'Windows separates drives (C:\\, D:\\) with backslashes; macOS Finder hides a real BSD UNIX /Users tree underneath.',
+        ro: 'Windows separă partițiile pe litere (C:\\, D:\\) cu backslash; macOS Finder ascunde dedesubt un arbore UNIX real (/Users).',
+      },
+    },
+    linux: {
+      cmd: '/home/alex   (root: /root)',
+      note: {
+        en: 'Single unified / tree using forward slashes /. USB SSDs mount onto directories (/mnt, /media), never drive letters.',
+        ro: 'Un singur arbore unificat pornit din / cu slash normal /. Discurile externe se montează în directoare (/mnt, /media).',
+      },
+    },
+    bsd: {
+      cmd: '/home/alex   (or /usr/home/alex • root: /root)',
+      note: {
+        en: 'Clean hier(7) layout across FreeBSD, OpenBSD & NetBSD; ~ always expands to your home directory.',
+        ro: 'Ierarhie clasică documentată în man 7 hier pe FreeBSD, OpenBSD și NetBSD; ~ indică mereu directorul tău personal.',
+      },
+    },
+  },
+  {
+    id: 'system-config',
+    category: 'paths',
+    concept: {
+      en: 'System & Third-Party Configuration',
+      ro: 'Configurarea sistemului și a aplicațiilor instalate',
+    },
+    desktopGui: {
+      cmd: 'regedit.exe / AppData   •   /Library/Preferences/*.plist',
+      note: {
+        en: 'Windows stores settings in a binary Registry hive; macOS mixes XML/binary .plist files with UNIX /etc.',
+        ro: 'Windows folosește baza de date binară Registry; macOS combină fișiere .plist cu directorul UNIX /etc.',
+      },
+    },
+    linux: {
+      cmd: '/etc/   (e.g. /etc/network/interfaces, /etc/nftables.conf)',
+      note: {
+        en: 'Human-readable plain-text files! Both base OS and installed packages place configs directly inside /etc/.',
+        ro: 'Fișiere text lizibile! Atât sistemul de bază, cât și pachetele instalate își scriu configurațiile în /etc/.',
+      },
+    },
+    bsd: {
+      cmd: 'Base OS: /etc/   •   FreeBSD packages: /usr/local/etc/',
+      note: {
+        en: 'FreeBSD strictly separates the cohesive base OS (/etc/rc.conf) from third-party packages (/usr/local/etc/)!',
+        ro: 'FreeBSD separă strict sistemul de bază (/etc/rc.conf) de pachetele terțe (/usr/local/etc/) — niciodată nu se amestecă!',
+      },
+    },
+  },
+  {
+    id: 'kernel-tunables',
+    category: 'paths',
+    concept: {
+      en: 'Live Kernel State & Black-Hole Device',
+      ro: 'Starea live a kernelului și „gaura neagră” /dev/null',
+    },
+    desktopGui: {
+      cmd: 'Windows: NUL & Task Manager   •   macOS: /dev/null & sysctl -a',
+      note: {
+        en: 'macOS shares BSD sysctl directly (try sysctl machdep.cpu.brand_string on your Mac!).',
+        ro: 'macOS folosește direct mecanismul BSD sysctl (poți rula chiar acum sysctl machdep.cpu.brand_string pe Mac!).',
+      },
+    },
+    linux: {
+      cmd: '/proc/cpuinfo, /sys/class/net/, sysctl, /dev/null',
+      note: {
+        en: 'Linux exposes live kernel structures as virtual files under /proc and /sys alongside sysctl.',
+        ro: 'Linux expune structurile interne ale kernelului ca fișiere sintetice în /proc și /sys, alături de sysctl.',
+      },
+    },
+    bsd: {
+      cmd: 'sysctl -a   (e.g. sysctl net.inet.ip.forwarding=1), /dev/null',
+      note: {
+        en: 'OpenBSD, FreeBSD & NetBSD favor clean, structured sysctl MIB trees without requiring /proc.',
+        ro: 'OpenBSD, FreeBSD și NetBSD preferă interfața structurată sysctl fără a depinde de un sistem /proc.',
+      },
+    },
+  },
+  {
+    id: 'list-permissions',
+    category: 'files',
+    concept: {
+      en: 'Inspect Hidden Files, Permissions & Executables',
+      ro: 'Fișiere ascunse, permisiuni și programe executabile',
+    },
+    desktopGui: {
+      cmd: 'dir /a (cmd) • Right-click → Properties / Get Info (⌘I)',
+      note: {
+        en: 'Windows decides executability by filename suffix (.exe, .bat); Finder hides dotfiles (.ssh) unless you press ⌘⇧.',
+        ro: 'Windows decide dacă un fișier e executabil după extensie (.exe, .bat); Finder ascunde fișierele cu punct (.ssh) până apeși ⌘⇧.',
+      },
+    },
+    linux: {
+      cmd: 'ls -la  •  chmod 755 script.sh  •  chmod 600 ~/.ssh/id_ed25519',
+      note: {
+        en: 'Extensions mean nothing to the kernel: the x (execute) permission bit + #! shebang or ELF header makes a file runnable.',
+        ro: 'Extensia nu contează pentru kernel: bitul de execuție x (chmod +x) și antetul ELF sau #! fac un fișier executabil.',
+      },
+    },
+    bsd: {
+      cmd: 'ls -la  •  chmod 755 script.sh  •  file /bin/sh',
+      note: {
+        en: 'Identical POSIX rwx octal math (4=read, 2=write, 1=exec) and ln -s symbolic links across all BSDs.',
+        ro: 'Aceeași aritmetică octală POSIX rwx (4=citire, 2=scriere, 1=execuție) și legături simbolice ln -s pe toate sistemele BSD.',
+      },
+    },
+  },
+  {
+    id: 'packages',
+    category: 'packages',
+    concept: {
+      en: 'Install & Search Software Packages',
+      ro: 'Instalarea și căutarea pachetelor software',
+    },
+    desktopGui: {
+      cmd: 'winget install ... / .msi   •   macOS: brew install ... / .dmg',
+      note: {
+        en: 'If you have used Homebrew (brew) on macOS, you have already used a UNIX package manager!',
+        ro: 'Dacă ai folosit vreodată Homebrew (brew) pe macOS, ai folosit deja un gestionar de pachete în stil UNIX!',
+      },
+    },
+    linux: {
+      cmd: 'Alpine: apk add tcpdump   •   Debian/Ubuntu: apt install tcpdump',
+      note: {
+        en: 'Alpine apk is blazingly fast (ideal for 256 MB lab VMs); Debian/Ubuntu use apt + .deb repositories.',
+        ro: 'apk pe Alpine este extrem de rapid (ideal pentru VM-uri de 256 MB); Debian și Ubuntu folosesc apt și pachete .deb.',
+      },
+    },
+    bsd: {
+      cmd: 'FreeBSD: pkg install tcpdump   •   OpenBSD/NetBSD: pkg_add htop',
+      note: {
+        en: 'Many network tools (tcpdump, pfctl, bgpd, nc) ship pre-installed in the BSD base system—zero download needed!',
+        ro: 'Multe unelte de rețea (tcpdump, pfctl, bgpd, nc) sunt deja incluse în sistemul de bază BSD — gata de folosit fără instalare!',
+      },
+    },
+  },
+  {
+    id: 'privilege',
+    category: 'privilege',
+    concept: {
+      en: 'Run One Administrative Command Safely (UID 0)',
+      ro: 'Rularea temporară cu privilegii de administrator (UID 0)',
+    },
+    desktopGui: {
+      cmd: 'Windows UAC ("Run as Administrator")   •   macOS: sudo / Touch ID',
+      note: {
+        en: 'Graphical popups temporarily elevate a single installer or Settings pane without logging your desktop in as root.',
+        ro: 'Ferestrele grafice UAC sau Touch ID ridică temporar privilegiile unei singure acțiuni fără a rula tot desktopul ca root.',
+      },
+    },
+    linux: {
+      cmd: 'sudo nft list ruleset   (configured via /etc/sudoers)',
+      note: {
+        en: 'Debian/Ubuntu use sudo extensively; minimal Alpine rescue VMs often log straight into root (#) or use doas.',
+        ro: 'Debian/Ubuntu folosesc sudo; imaginile minimaliste Alpine pornesc adesea direct ca root (#) sau folosesc doas.',
+      },
+    },
+    bsd: {
+      cmd: 'OpenBSD: doas pfctl -sr   •   FreeBSD: sudo / doas / su -',
+      note: {
+        en: 'OpenBSD created doas (/etc/doas.conf: "permit persist :wheel") as a tiny, auditable 95%-smaller replacement for sudo.',
+        ro: 'OpenBSD a creat doas (/etc/doas.conf: "permit persist :wheel") ca alternativă minimalistă și ușor de auditat la sudo.',
+      },
+    },
+  },
+  {
+    id: 'services',
+    category: 'services',
+    concept: {
+      en: 'Start, Restart & Enable Background Daemons',
+      ro: 'Pornirea și activarea serviciilor de fundal (daemons)',
+    },
+    desktopGui: {
+      cmd: 'services.msc / Restart-Service   •   macOS: launchctl',
+      note: {
+        en: 'Background services run without a window (called "Services" on Windows and "daemons" ending in d like sshd on UNIX).',
+        ro: 'Procesele fără interfață grafică se numesc „Services” în Windows și „daemons” (terminate în d, ex. sshd, bgpd) în UNIX.',
+      },
+    },
+    linux: {
+      cmd: 'Debian: systemctl restart ssh   •   Alpine: rc-service sshd restart',
+      note: {
+        en: 'Debian/Ubuntu use systemd (systemctl + journalctl); lightweight Alpine uses OpenRC (rc-service & rc-update).',
+        ro: 'Debian/Ubuntu folosesc systemd (systemctl + journalctl); Alpine folosește OpenRC (rc-service și rc-update).',
+      },
+    },
+    bsd: {
+      cmd: 'FreeBSD: service sshd restart   •   OpenBSD: rcctl restart sshd',
+      note: {
+        en: 'Deterministic shell-based rc scripts configured cleanly in /etc/rc.conf (FreeBSD) or /etc/rc.conf.local (OpenBSD).',
+        ro: 'Scripturi rc clare și deterministe, configurate într-un singur loc: /etc/rc.conf (FreeBSD) sau rcctl (OpenBSD).',
+      },
+    },
+  },
+  {
+    id: 'network-sockets',
+    category: 'network',
+    concept: {
+      en: 'Interfaces, Routing Table & Open Listening Ports',
+      ro: 'Interfețe de rețea, rutare și porturi deschise (Sockets)',
+    },
+    desktopGui: {
+      cmd: 'ipconfig /all • route print • netstat -ano (Windows)',
+      note: {
+        en: 'macOS Terminal uses BSD commands natively: ifconfig en0, netstat -rn, and lsof -iTCP -sTCP:LISTEN!',
+        ro: 'Terminalul din macOS folosește nativ comenzile BSD: ifconfig en0, netstat -rn și lsof -iTCP -sTCP:LISTEN!',
+      },
+    },
+    linux: {
+      cmd: 'ip -br addr  •  ip route  •  ss -tulnp',
+      note: {
+        en: 'Modern Linux uses iproute2: ip addr/link/route/neigh and ss -tulnp (showing protocol, port, state, and PID).',
+        ro: 'Linux-ul modern folosește suita iproute2: ip addr/link/route/neigh și ss -tulnp (afișând portul, starea și PID-ul).',
+      },
+    },
+    bsd: {
+      cmd: 'ifconfig  •  netstat -rn  •  sockstat -4l (FBSD) / netstat -na & fstat (OBSD)',
+      note: {
+        en: 'Interfaces are named by driver (vtnet0 on FreeBSD, vio0 on OpenBSD); FreeBSD sockstat -4l is famously crisp!',
+        ro: 'Interfețele poartă numele driverului (vtnet0 pe FreeBSD, vio0 pe OpenBSD); sockstat -4l pe FreeBSD este extrem de clar!',
+      },
+    },
+  },
+];
+
+const CATEGORIES: Array<{ id: RosettaCategory; label: { en: string; ro: string } }> = [
+  { id: 'all', label: { en: 'All (8)', ro: 'Toate (8)' } },
+  { id: 'paths', label: { en: 'Paths & /etc', ro: 'Căi & /etc' } },
+  { id: 'files', label: { en: 'Files & rwx', ro: 'Fișiere & rwx' } },
+  { id: 'packages', label: { en: 'Packages', ro: 'Pachete' } },
+  { id: 'privilege', label: { en: 'sudo vs doas', ro: 'sudo vs doas' } },
+  { id: 'services', label: { en: 'Daemons', ro: 'Servicii (Daemons)' } },
+  { id: 'network', label: { en: 'Network & Sockets', ro: 'Rețea & Socket-uri' } },
+];
+
+const labels = isRo
+  ? {
+      badge: 'PIATRA DIN ROSETTA MULTI-OS (GUI ↔ LINUX ↔ BSD)',
+      title: 'Traducător interactiv: Windows / Finder ↔ Linux (Alpine/Debian) ↔ BSD',
+      searchPlaceholder: 'Filtrează după comandă sau concept (ex. doas, /usr/local/etc, sockstat, apk)…',
+      colDesktop: 'Windows & macOS Finder',
+      colLinux: 'Linux (Alpine / Debian)',
+      colBsd: 'Familia BSD (FreeBSD / OpenBSD / NetBSD)',
+      empty: 'Niciun rând nu corespunde căutării curente.',
+    }
+  : {
+      badge: 'CROSS-OS ROSETTA TRANSLATOR (GUI ↔ LINUX ↔ BSD)',
+      title: 'Side-by-Side Translator: Windows / Finder ↔ Linux (Alpine/Debian) ↔ BSD',
+      searchPlaceholder: 'Filter by command or concept (e.g. doas, /usr/local/etc, sockstat, apk)…',
+      colDesktop: 'Windows & macOS Finder',
+      colLinux: 'Linux (Alpine / Debian)',
+      colBsd: 'BSD Family (FreeBSD / OpenBSD / NetBSD)',
+      empty: 'No translation rows match your current filter.',
+    };
+---
+
+<etherloom-unix-rosetta
+  class="not-prose my-7 block overflow-hidden rounded-2xl border border-loom-border bg-loom-card shadow-loom-card"
+  data-locale={locale}
+  data-initial-cat={initialCategory}
+>
+  <!-- Header & Filter Controls -->
+  <div class="border-b border-loom-border bg-loom-panel px-4 py-3.5 sm:px-5">
+    <div class="font-mono text-[11px] font-semibold tracking-wider text-loom-amber">
+      {labels.badge}
+    </div>
+    <h4 class="mt-1 font-display text-base font-bold text-loom-ink sm:text-lg">
+      {labels.title}
+    </h4>
+
+    <div class="mt-3 flex flex-col gap-2.5 sm:flex-row sm:items-center sm:justify-between">
+      <div class="flex flex-wrap gap-1.5" role="group">
+        {
+          CATEGORIES.map((cat) => {
+            const active = cat.id === initialCategory;
+            return (
+              <button
+                type="button"
+                data-rosetta-cat={cat.id}
+                aria-pressed={active ? 'true' : 'false'}
+                class:list={[
+                  'rounded-lg border px-2.5 py-1 font-mono text-xs font-semibold transition-colors',
+                  active
+                    ? 'border-cyan-400/60 bg-cyan-500/15 text-loom-cyan'
+                    : 'border-loom-border bg-loom-card text-loom-muted hover:border-cyan-400/40 hover:text-loom-ink',
+                ]}
+              >
+                {cat.label[locale]}
+              </button>
+            );
+          })
+        }
+      </div>
+
+      <input
+        type="search"
+        data-rosetta-search
+        placeholder={labels.searchPlaceholder}
+        aria-label={labels.searchPlaceholder}
+        class="w-full rounded-lg border border-loom-border bg-loom-canvas px-3 py-1.5 font-mono text-xs text-loom-ink placeholder:text-loom-muted focus:border-cyan-400 focus:outline-none sm:max-w-xs"
+      />
+    </div>
+  </div>
+
+  <!-- Column Headers (Desktop+) -->
+  <div class="hidden border-b border-loom-border bg-loom-canvas/70 px-5 py-2.5 font-mono text-[11px] font-bold uppercase tracking-wider lg:grid lg:grid-cols-3 lg:gap-4">
+    <div class="text-loom-amber">{labels.colDesktop}</div>
+    <div class="text-loom-cyan">{labels.colLinux}</div>
+    <div class="text-loom-emerald">{labels.colBsd}</div>
+  </div>
+
+  <!-- Comparison Rows -->
+  <div data-rosetta-rows class="divide-y divide-loom-border">
+    {
+      ENTRIES.map((row) => {
+        const show = initialCategory === 'all' || row.category === initialCategory;
+        const searchBlob = [
+          row.concept.en,
+          row.concept.ro,
+          row.desktopGui.cmd,
+          row.desktopGui.note[locale],
+          row.linux.cmd,
+          row.linux.note[locale],
+          row.bsd.cmd,
+          row.bsd.note[locale],
+        ]
+          .join(' ')
+          .toLowerCase();
+
+        return (
+          <div
+            data-rosetta-row
+            data-cat={row.category}
+            data-blob={searchBlob}
+            class:list={['p-4 sm:px-5', !show && 'hidden']}
+          >
+            <div class="mb-2.5 font-display text-sm font-bold text-loom-ink">
+              {row.concept[locale]}
+            </div>
+
+            <div class="grid grid-cols-1 gap-3 lg:grid-cols-3 lg:gap-4">
+              <!-- Windows & macOS Finder -->
+              <div class="rounded-xl border border-amber-400/25 bg-amber-500/5 p-3">
+                <div class="mb-1 font-mono text-[10px] font-bold uppercase tracking-wider text-loom-amber lg:hidden">
+                  {labels.colDesktop}
+                </div>
+                <code class="block font-mono text-xs font-bold text-loom-ink break-words">
+                  {row.desktopGui.cmd}
+                </code>
+                <p class="mt-1.5 text-xs leading-relaxed text-loom-muted">
+                  {row.desktopGui.note[locale]}
+                </p>
+              </div>
+
+              <!-- Linux (Alpine / Debian) -->
+              <div class="rounded-xl border border-cyan-400/30 bg-cyan-500/5 p-3">
+                <div class="mb-1 font-mono text-[10px] font-bold uppercase tracking-wider text-loom-cyan lg:hidden">
+                  {labels.colLinux}
+                </div>
+                <code class="block font-mono text-xs font-bold text-loom-ink break-words">
+                  {row.linux.cmd}
+                </code>
+                <p class="mt-1.5 text-xs leading-relaxed text-loom-muted">
+                  {row.linux.note[locale]}
+                </p>
+              </div>
+
+              <!-- BSD Family -->
+              <div class="rounded-xl border border-emerald-400/30 bg-emerald-500/5 p-3">
+                <div class="mb-1 font-mono text-[10px] font-bold uppercase tracking-wider text-loom-emerald lg:hidden">
+                  {labels.colBsd}
+                </div>
+                <code class="block font-mono text-xs font-bold text-loom-ink break-words">
+                  {row.bsd.cmd}
+                </code>
+                <p class="mt-1.5 text-xs leading-relaxed text-loom-muted">
+                  {row.bsd.note[locale]}
+                </p>
+              </div>
+            </div>
+          </div>
+        );
+      })
+    }
+  </div>
+
+  <div data-rosetta-empty class="hidden p-6 text-center font-mono text-xs text-loom-muted">
+    {labels.empty}
+  </div>
+</etherloom-unix-rosetta>
+
+<script>
+  class EtherloomUnixRosetta extends HTMLElement {
+    connectedCallback() {
+      let activeCat = this.dataset.initialCat || 'all';
+      let query = '';
+
+      const catBtns = Array.from(
+        this.querySelectorAll<HTMLButtonElement>('[data-rosetta-cat]')
+      );
+      const searchInput = this.querySelector<HTMLInputElement>('[data-rosetta-search]');
+      const rows = Array.from(this.querySelectorAll<HTMLElement>('[data-rosetta-row]'));
+      const emptyEl = this.querySelector<HTMLElement>('[data-rosetta-empty]');
+
+      const applyFilters = () => {
+        catBtns.forEach((btn) => {
+          const isActive = btn.dataset.rosettaCat === activeCat;
+          btn.setAttribute('aria-pressed', isActive ? 'true' : 'false');
+          btn.className = isActive
+            ? 'rounded-lg border border-cyan-400/60 bg-cyan-500/15 px-2.5 py-1 font-mono text-xs font-semibold text-loom-cyan transition-colors'
+            : 'rounded-lg border border-loom-border bg-loom-card px-2.5 py-1 font-mono text-xs font-semibold text-loom-muted hover:border-cyan-400/40 hover:text-loom-ink transition-colors';
+        });
+
+        let visible = 0;
+        const q = query.trim().toLowerCase();
+        rows.forEach((row) => {
+          const catOk = activeCat === 'all' || row.dataset.cat === activeCat;
+          const qOk = !q || (row.dataset.blob || '').includes(q);
+          const show = catOk && qOk;
+          row.classList.toggle('hidden', !show);
+          if (show) visible++;
+        });
+
+        emptyEl?.classList.toggle('hidden', visible > 0);
+      };
+
+      catBtns.forEach((btn) => {
+        btn.addEventListener('click', () => {
+          activeCat = btn.dataset.rosettaCat || 'all';
+          applyFilters();
+        });
+      });
+
+      searchInput?.addEventListener('input', () => {
+        query = searchInput.value || '';
+        applyFilters();
+      });
+    }
+  }
+
+  if (!customElements.get('etherloom-unix-rosetta')) {
+    customElements.define('etherloom-unix-rosetta', EtherloomUnixRosetta);
+  }
+</script>

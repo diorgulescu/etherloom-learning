@@ -1,0 +1,213 @@
+---
+title: "How the Global Internet Routes — Multi-Vendor eBGP (MikroTik CHR ↔ OpenBSD)"
+subtitle: "Interior vs. Exterior routing philosophies, Autonomous Systems (ASNs), dissecting BGP-4 over TCP port 179 (OPEN, UPDATE, KEEPALIVE, NOTIFICATION), AS_PATH loop prevention, LOCAL_PREF traffic engineering, and RFC 8212 default-deny policies across RouterOS v7 and OpenBGPD."
+track: "03-systems-and-routing"
+chapterOrder: 3
+difficulty: "Advanced"
+estimatedMinutes: 35
+linkedLabId: "08-mikrotik-openbsd-ebgp"
+---
+
+import { PacketXRay, SubnetVisualizer, UnderTheHood, EtherloomLabCard } from '../../../../components/interactive';
+
+## 1. There Is No "Central Headquarters" of the Internet
+
+When you run `traceroute` from a coffee shop in Bucharest to a server in Tokyo, your packet hops seamlessly across six different companies—a local fiber ISP, a European Internet Exchange, a transatlantic Tier-1 carrier, a Japanese transit provider, and a cloud data center. Who programmed all those competing companies' routers to agree on the path?
+
+Nobody did—because **the Internet has no central controller**. Instead, the global Internet is a federation of roughly **`75,000+` independent networks**—ISPs, universities, banks, CDNs, and cloud providers—each assigned a globally unique number called an **Autonomous System Number (`ASN`)**.
+
+Beginners often ask: *"Inside a company, protocols like **OSPF** or **IS-IS** automatically compute the fastest physical path using Dijkstra's shortest-path algorithm. Why doesn't the whole planet just run one giant OSPF network?"*
+
+Two laws—one mathematical, one economic—make a single global link-state protocol impossible:
+1. **Global Scale (`>1,000,000` IPv4 + `>200,000` IPv6 Prefixes)**: In OSPF, every router inside an area must hold an identical map of every router and link, re-flooding link-state updates whenever a cable flaps. If a DSL router rebooting in rural Argentina forced every core router in Frankfurt and Tokyo to recompute Dijkstra's graph across a million prefixes, the global Internet would melt in seconds!
+2. **Economics & Distrust (Policy Beats Physics)**: Inside *your own* network (**Interior Gateway Protocol — `IGP`**), you own all the cables and trust all your routers, so shortest latency wins. Between *separate organizations* (**Exterior Gateway Protocol — `EGP`**), shortest physical distance is often **illegal under your contracts**! Suppose your university (`AS 65002`) buys Internet connectivity from two rival ISPs (`ISP-A` and `ISP-B`). Even if `ISP-A` sees that cutting *through* your university's campus routers is one hop shorter to reach `ISP-B`, your university certainly does not want `40 Gbps` of strangers' video streams transiting its campus firewall for free!
+
+Between Autonomous Systems, **business policy rules over raw hop count**—and the bilateral treaty protocol spoken by every ISP and cloud edge on Earth is **`BGP-4` (*Border Gateway Protocol*, RFC 4271)**.
+
+### What You Will Prove on the Wire
+- Why BGP runs over a standard **`TCP Port 179`** byte stream instead of raw IP, and how to diagnose the **6-state BGP Finite State Machine** (including why **`Active`** is actually a failure state!).
+- The exact wire anatomy of all **4 BGP message types** (`OPEN`, `UPDATE`, `NOTIFICATION`, and the 19-byte `KEEPALIVE`) inside **`tcpflowy`**.
+- How `AS_PATH` mathematically guarantees loop-free inter-domain routing, and how **`LOCAL_PREF`** (outbound) + **`AS_PATH` Prepending** (inbound) engineer symmetric primary/backup fibers.
+- Why **RFC 8212** requires explicit import/export policies in **MikroTik RouterOS v7** and **OpenBSD `OpenBGPD`** before a single prefix will cross an `Established` eBGP session.
+
+---
+
+## 2. BGP-4 Mechanics: `TCP/179`, the 4 Message Types & Path Vector Policy
+
+### 2.1 Why BGP Rides Over `TCP Port 179`
+
+In Chapters 2.2 and 3.2, we saw routing/HA protocols encapsulate directly inside IP (`ICMP = 1`, `OSPF = 89`, `CARP = 112`). Click **`Destination Port`** (`tcp_dport`) in `<PacketXRay />` below:
+
+<PacketXRay protocol="tcp" defaultField="tcp_dport" />
+
+**BGP-4 (`TCP/179`)** made a radically pragmatic choice: when two core ISP routers peer in the Default-Free Zone (`DFZ`), their initial routing table exchange (`RIB`) spans **tens of megabytes**! Rather than reinventing segmentation, sliding windows, congestion control, and packet-loss retransmission inside BGP, RFC 4271 delegates reliable byte delivery completely to **TCP**. Even better: because TCP guarantees lossless ordered delivery, BGP **never periodically re-advertises its entire routing table**—once the initial table syncs, a quiet BGP session sends only a tiny **19-byte `KEEPALIVE`** every few seconds and transmits **`UPDATE`** diffs only when a network actually changes!
+
+### 2.2 The BGP Finite State Machine & Wire Message Anatomy
+
+When you configure two eBGP neighbors—like **MikroTik CHR `chr-as65001` (`172.16.0.1`)** and **OpenBSD `obsd-as65002` (`172.16.0.2`)** in **Etherloom Lab 08**—every session walks through six states:
+
+```text
+  Idle ──▶ Connect ──(TCP SYN fails)──▶ Active (Retrying TCP/179!)
+               │                          │
+        (TCP Handshake OK!)        (TCP Handshake OK!)
+               ▼                          ▼
+           OpenSent ──(Valid OPEN rx)──▶ OpenConfirm ──(KEEPALIVE rx)──▶ ESTABLISHED!
+```
+
+Memorize the #1 operational BGP gotcha right now: **seeing `State: Active` in `bgpctl show summary` does NOT mean BGP is working!** It means the router is *actively trying* (and failing!) to complete a `TCP/179` 3-way handshake—check IP reachability, `/30` masks, firewall rules blocking port `179`, or a typo in `remote-as` / neighbor IP! **Only `Established` (often shown as an integer prefix count in `bgpctl`!) means the session is healthy.**
+
+Every BGP message riding inside that `TCP/179` stream starts with a fixed **19-byte Common Header** (`16` bytes of `0xff` synchronization marker + `2`-byte big-endian `Length` + `1`-byte `Type`):
+
+| Type | Name | Size & Wire Payload | Exact Role on the Wire |
+| :--- | :--- | :--- | :--- |
+| **`1`** | **`OPEN`** | `≥ 29 B` | Sent right after `TCP SYN/ACK`: negotiates Version (`4`), Sender `ASN`, `Hold Time` (lowest wins—e.g. `15s`), `BGP Identifier` (`router-id`), and Capabilities (`4-byte ASN` RFC 6793, IPv6 Multiprotocol). |
+| **`2`** | **`UPDATE`** | Variable | The workhorse of the Internet! Carries **(a)** `Withdrawn Routes` (dead prefixes), **(b)** `Path Attributes` (`ORIGIN`, `AS_PATH`, `NEXT_HOP`, `LOCAL_PREF`), and **(c)** `NLRI` (*Network Layer Reachability Information*—the `prefix/len` routes being advertised!). |
+| **`3`** | **`NOTIFICATION`** | `≥ 21 B` | Fatal error alarm (`Bad Peer AS`, `Hold Timer Expired`, `Cease`): prints exact Error Code/Subcode and immediately closes the TCP connection! |
+| **`4`** | **`KEEPALIVE`** | **Exact `19 B`** | Header only (`0` payload bytes!), sent every `HoldTime / 3` (`5s` when `holdtime = 15`). Confirms `OPEN` (`OpenConfirm → Established`) and resets the peer's hold timer. |
+
+### 2.3 `AS_PATH` Loop Prevention & Symmetric Traffic Engineering (`LOCAL_PREF` + Prepending)
+
+Look at how **Lab 08** connects two Autonomous Systems across redundant `/30` point-to-point fibers (`172.16.0.0/30` Primary and `172.16.1.0/30` Backup). Explore those exact `/30` transit links and `/24` customer blocks in `<SubnetVisualizer />` below:
+
+<SubnetVisualizer
+  initialIp="172.16.0.1"
+  initialCidr={30}
+  presets={["172.16.0.0/30", "172.16.1.0/30", "192.168.101.0/24", "192.168.202.0/24"]}
+/>
+
+```text
+        AS 65001 (MikroTik CHR v7)                eBGP Peering (TCP/179)               AS 65002 (OpenBSD OpenBGPD)
+  ┌─────────────┐       ┌────────────────┐   Primary: 172.16.0.0/30 (LP = 200)  ┌────────────────┐       ┌─────────────┐
+  │    lan-a    │─eth0─▶│ether2    ether1│═════════════════════════════════════▶│vio0        vio1│─eth0─▶│    lan-b    │
+  │192.168.101.0│       │  chr-as65001   │   AS_PATH: [65001] (Length 1)        │  obsd-as65002  │       │192.168.202.0│
+  │     /24     │       │         ether3 │ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ▶│vio2            │       │     /24     │
+  └─────────────┘       └────────────────┘   Backup:  172.16.1.0/30 (LP = 100)  └────────────────┘       └─────────────┘
+                                             Prepend: [65001, 65001, 65001]
+```
+
+BGP is a **Path Vector** protocol. Whenever an eBGP router advertises a prefix to an external AS, it **prepends its own ASN** to `AS_PATH` and rewrites `NEXT_HOP` to its own transit IP:
+- **Loop Prevention**: If `AS 65001` ever receives an `UPDATE` whose `AS_PATH` already contains `65001` (for example `65099 65002 65001`), it discards the route immediately! Routing loops between Autonomous Systems are mathematically impossible.
+- **Best-Path Tie-Breaking & Traffic Engineering** (evaluated in strict order *after* Longest-Prefix Match in the FIB!):
+  1. **Highest `LOCAL_PREF` Wins (Controls *Outbound* Traffic)**: `LOCAL_PREF` (default `100`) is local to your AS and never sent across eBGP. Setting `localpref 200` on routes learned over `172.16.0.0/30` and `localpref 100` on `172.16.1.0/30` guarantees your routers send outbound packets over the primary fiber!
+  2. **Shortest `AS_PATH` Wins (Controls *Inbound* Traffic)**: You cannot force a foreign ISP to set their `LOCAL_PREF`, so how do you steer *their* return traffic onto your primary fiber? On your backup fiber (`172.16.1.0/30`), you **prepend your own ASN twice** (`set prepend-self 2` → `AS_PATH: 65002 65002 65002`, length `3`, vs. `65002`, length `1` on primary)! The neighbor sees a 1-hop path on Primary vs. a 3-hop path on Backup and naturally prefers Primary—until Primary is cut!
+  3. Next tie-breakers: Lowest **`ORIGIN`** (`IGP` `<` `EGP` `<` `Incomplete`), Lowest **`MED`** (*Multi-Exit Discriminator*), **`eBGP` over `iBGP`**, lowest IGP cost to `NEXT_HOP`, and lowest `BGP Router-ID`.
+
+---
+
+## 3. RFC 8212 Default-Deny & Privilege-Separated Routing Daemons
+
+<UnderTheHood title="Why RFC 8212 Changed BGP Forever — Default-Deny eBGP & OpenBGPD Privilege Separation" tag="RFC 8212 & OpenBGPD Internals">
+For twenty-five years, classic router vendors shipped a terrifying default: the moment an eBGP session reached `Established`, the router **accepted every prefix the neighbor sent** and **re-advertised every BGP route in its table**! Repeatedly, a single typo at a multihomed enterprise leaked `800,000+` global routes between Tier-1 carriers ("route leaks"), blackholing banks and cloud regions worldwide.
+
+In 2017, the IETF published **RFC 8212 (*Default External BGP Route Propagation Behavior without Policies*)**:
+- An RFC 8212-compliant eBGP speaker **must neither import nor export any prefixes** unless an operator configures explicit import and export routing filters!
+- Both **OpenBSD `OpenBGPD`** (since OpenBSD 6.4) and **MikroTik RouterOS v7** (as well as modern **FRRouting** via `bgp ebgp-requires-policy`) enforce RFC 8212 out of the box! If your session says `Established` with `0` prefixes, check your RFC 8212 filter rules first!
+
+Equally important is how **`OpenBGPD`** protects the host OS from hostile `TCP/179` packets: instead of running one monolithic `root` daemon, `bgpd` splits into **three isolated processes**:
+1. **`parent`**: Runs with privileges solely to update the OpenBSD kernel routing table (`FIB`).
+2. **`Session Engine (SE)`**: Speaks `TCP/179` to untrusted external peers, locked inside an empty `chroot("/var/empty")` jail as user `_bgpd` under strict **`pledge("stdio inet", NULL)`**—even a hypothetical zero-day parser bug in `OPEN`/`UPDATE` cannot touch the filesystem or execute `/bin/sh`!
+3. **`Route Decision Engine (RDE)`**: Evaluates `AS_PATH`, filters, and RPKI ROAs inside its own memory space (`pledge("stdio", NULL)`).
+</UnderTheHood>
+
+---
+
+## 4. Multi-Vendor Production CLI: MikroTik CHR v7 ↔ OpenBSD `OpenBGPD`
+
+### 4.1 MikroTik RouterOS v7 (`chr-as65001`, `AS 65001`)
+
+Remember from `EDITORIAL_STYLE_GUIDE.md` that MikroTik RouterOS numbers interfaces starting at **`1`** (`ether1` = primary `/30`, `ether2` = customer LAN `192.168.101.1/24`, `ether3` = backup `/30`). In RouterOS v7, originated networks reference `/ip/firewall/address-list` and RFC 8212 policies live in `/routing/filter/rule`:
+
+```sh node=node-chr-as65001 title="Configure RouterOS v7 eBGP + RFC 8212 policy on chr-as65001 (AS 65001)"
+# 1. Declare originated customer prefix in address-list
+/ip/firewall/address-list add list=bgp-networks address=192.168.101.0/24
+
+# 2. RFC 8212 Filters: Primary sets LOCAL_PREF 200; Backup sets LOCAL_PREF 100 + 2× AS prepend!
+/routing/filter/rule add chain=ebgp-in-pri \
+    rule="if (dst == 192.168.202.0/24) { set bgp-local-pref 200; accept; }"
+/routing/filter/rule add chain=ebgp-out-pri \
+    rule="if (dst == 192.168.101.0/24) { accept; }"
+
+/routing/filter/rule add chain=ebgp-in-bak \
+    rule="if (dst == 192.168.202.0/24) { set bgp-local-pref 100; accept; }"
+/routing/filter/rule add chain=ebgp-out-bak \
+    rule="if (dst == 192.168.101.0/24) { set bgp-path-prepend 2; accept; }"
+
+# 3. Bring up Primary & Backup eBGP sessions (15s hold timer = 5s keepalives)
+/routing/bgp/connection add name=to-openbsd-pri as=65001 router-id=172.16.0.1 \
+    local.address=172.16.0.1 local.role=ebgp \
+    remote.address=172.16.0.2 remote.as=65002 \
+    output.network=bgp-networks input.filter=ebgp-in-pri output.filter=ebgp-out-pri \
+    hold-time=15s keepalive-time=5s
+
+/routing/bgp/connection add name=to-openbsd-bak as=65001 router-id=172.16.0.1 \
+    local.address=172.16.1.1 local.role=ebgp \
+    remote.address=172.16.1.2 remote.as=65002 \
+    output.network=bgp-networks input.filter=ebgp-in-bak output.filter=ebgp-out-bak \
+    hold-time=15s keepalive-time=5s
+
+# Inspect live sessions & installed BGP FIB routes
+/routing/bgp/session print
+/ip/route print where bgp
+```
+
+### 4.2 OpenBSD `OpenBGPD` (`obsd-as65002`, `AS 65002`)
+
+On OpenBSD, `/etc/bgpd.conf` **must** have `0600` permissions (`chmod 0600 /etc/bgpd.conf`—`bgpd` refuses to start if unprivileged users could read TCP MD5 keys!). Validate with `bgpd -nv` and inspect the learned RIB with `bgpctl`:
+
+```sh node=node-obsd-as65002 title="Configure /etc/bgpd.conf (0600 + RFC 8212) & inspect RIB on OpenBSD (AS 65002)"
+cat << 'EOF' > /etc/bgpd.conf
+AS 65002
+router-id 172.16.0.2
+holdtime 15
+
+network 192.168.202.0/24
+
+neighbor 172.16.0.1 {
+    remote-as 65001
+    descr "MikroTik-CHR-Primary"
+    set localpref 200
+}
+
+neighbor 172.16.1.1 {
+    remote-as 65001
+    descr "MikroTik-CHR-Backup"
+    set localpref 100
+    set prepend-self 2
+}
+
+# Mandatory RFC 8212 explicit import & export policy
+allow from ebgp prefix 192.168.101.0/24
+allow to ebgp prefix 192.168.202.0/24
+EOF
+
+chmod 0600 /etc/bgpd.conf
+bgpd -nv -f /etc/bgpd.conf && rcctl -f start bgpd
+bgpctl show summary
+# Neighbor             AS    MsgRcvd    MsgSent  OutQ Up/Down  State/PrfRcvd
+# MikroTik-CHR-Backup  65001       8          8     0 00:00:18      1
+# MikroTik-CHR-Primary 65001       8          8     0 00:00:18      1
+
+bgpctl show rib
+# flags: * = Valid, > = Selected, I = via IBGP, A = Announced
+# flags destination          gateway          lpref   med aspath origin
+# *>    192.168.101.0/24     172.16.0.1         200     0 65001 i
+# *     192.168.101.0/24     172.16.1.1         100     0 65001 65001 65001 i
+# AI*>  192.168.202.0/24     0.0.0.0            100     0 i
+```
+
+Look at how much engineering truth sits inside those three lines of `bgpctl show rib`:
+- Both paths to `192.168.101.0/24` carry `*` (*Valid*), but **only** `172.16.0.1` carries **`>` (*Selected* for installation into the kernel FIB!)**—winning on **both** `lpref 200 > 100` *and* shorter `aspath` (`65001` vs. `65001 65001 65001`)! *(On Linux routers running **FRRouting (`frr`)** or **BIRD 2**, `vtysh -c "show bgp ipv4 unicast"` displays the exact same `*>` valid+best markers!)*
+
+---
+
+## 5. Hands-On Etherloom Wire Exercise: Dissect `TCP/179` & Cut the Primary Fiber
+
+<EtherloomLabCard labId="lab-08-mikrotik-openbsd-ebgp" />
+
+### Verify It Yourself on the Wire
+1. **Launch Lab 08 (`08-mikrotik-openbsd-ebgp`)** and configure all transit (`/30`) and LAN (`/24`) IPs in Step 1.
+2. **Tap *Before* Peering**: Click **Record `.pcap`** on **`link-ebgp-primary`** (`chr-as65001:ether1 ── obsd-as65002:vio0`) *before* starting `bgpd`, then apply Step 3 on both routers!
+3. **Inspect BGP Inside `tcpflowy`**: After 10 seconds, stop the capture on **`link-ebgp-primary`** and open the **`TCP :179`** conversation in **`tcpflowy`** (or Wireshark with `bgp`):
+   - Step through the `SYN → SYN,ACK → ACK` handshake, followed immediately by bidirectional **`OPEN` (`Type 1`)**, the **19-byte `KEEPALIVE` (`Type 4`)** confirming `Established`, and **`UPDATE` (`Type 2`)** exchanging `192.168.101.0/24` and `192.168.202.0/24`!
+4. **Cut the Primary Fiber Live**: Run `ping -c 25 192.168.202.10` from `lan-a` and click **Cut Cable** on **`link-ebgp-primary`**. Within **`15` seconds** (`holdtime 15`), watch `bgpctl show rib` promote `*>` onto **`172.16.1.1`** (`link-ebgp-backup`) and watch pings resume automatically!
+5. **Break & Diagnose (Prove RFC 8212!)**: Comment out the two `allow` lines at the bottom of `/etc/bgpd.conf` on `obsd-as65002` and run `bgpctl reload`. Run `bgpctl show summary`: notice both sessions remain **`Established`**, yet **`State/PrfRcvd` drops to `0`** and `lan-a` loses reachability (`Destination Host Unreachable`)—proving RFC 8212 default-deny on the wire!

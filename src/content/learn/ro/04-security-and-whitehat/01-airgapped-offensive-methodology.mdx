@@ -1,0 +1,175 @@
+---
+title: "Să gândești ca un inginer de securitate în arhitectura izolată din Etherloom"
+subtitle: "De ce protocoalele anilor 1970–80 aveau încredere oarbă în orice nod de pe fir, cum garantează PacketFabric izolarea pe 127.0.0.1, modelarea amenințărilor pe Nivelurile 2–4 și BGP și citirea anomaliilor criminalistice în Wireshark și tcpflowy."
+track: "04-security-and-whitehat"
+chapterOrder: 1
+difficulty: "Intermediate"
+estimatedMinutes: 25
+linkedLabId: "10-layer2-arp-mitm-cam-flood"
+---
+
+import { UnderTheHood, AttackDefenseSplit, EtherloomLabCard } from '../../../../components/interactive';
+
+## 1. Poligonul de încercări auto: de ce testăm protocoalele într-un mediu izolat
+
+Inginerii de siguranță auto nu învață cum se comportă zonele de deformare, sistemul ABS și airbagurile citind broșuri comerciale — dar nici nu testează cedarea frânelor pe o autostradă aglomerată. Ei duc mașini reale într-un **poligon de încercări complet închis**, montează camere de mare viteză pe fiecare punte, împing limitele mecanice până la punctul critic, studiază telemetria cadru cu cadru și proiectează șasiuri mai rezistente.
+
+Ingineria securității rețelelor funcționează exact după același principiu.
+
+Dacă ai parcurs cu atenție Modulele 01–03, ai remarcat deja un adevăr istoric incomod ascuns în antetele protocoalelor fundamentale **Ethernet (`1980`)**, **ARP (`RFC 826, 1982`)**, **IPv4 (`RFC 791, 1981`)**, **TCP (`RFC 793, 1981`)** și **BGP-4 (`RFC 1771, 1995`)**:
+
+**Niciunul dintre aceste protocoale clasice nu include autentificare criptografică nativă a expeditorului.**
+
+Când pionierii ARPANET au proiectat primele rețele universitare, conectarea unui calculator la cablul coaxial galben presupunea acces fizic într-o sală a serverelor încuiată cu cheia. De aceea, protocoalele au fost construite pe **încredere implicită cooperantă**:
+- Dacă un cadru Ethernet declară `MAC Sursă = 52:54:00:a0:10:01`, un switch neîntărit își actualizează tabela CAM fără să ceară vreo semnătură digitală.
+- Dacă un mesaj nesolicitat `ARP Reply` anunță *„adresa 10.100.10.1 se află la MAC-ul meu”*, o stație neprotejată își suprascrie cache-ul ARP chiar dacă nu a trimis niciodată o întrebare `ARP Request`!
+- Dacă un pachet IPv4 declară `IP Sursă = 198.51.100.10`, un router obișnuit îl înaintează uitându-se exclusiv la `IP Destinație`.
+- Dacă un mesaj `eBGP UPDATE` anunță un sub-prefix `/24` nefiltrat, regula `Longest-Prefix Match` îl instalează în `FIB` înaintea agregatului `/23` al proprietarului legitim!
+
+Pentru a apăra rețele de producție și a investiga incidente reale într-o echipă **Blue Team / SOC**, trebuie să înțelegi exact **cum** cedează aceste ipoteze pe cablu, ce **amprente criminalistice (`forensics`)** lasă în fișierele `.pcap` și cum se configurează apărările deterministe în switch, kernel, firewall și router.
+
+### De ce arhitectura Etherloom este izolată fizic și logic (`Air-Gapped`)
+Testarea mecanismelor de securitate pe mașini virtuale conectate în punte (`bridged`) la Wi-Fi-ul de acasă sau de la birou este periculoasă — un singur pachet ARP sau DHCP rătăcit poate perturba colegii reali din rețea.
+
+În **Etherloom**, toate topologiile din Modulul 04 (`Laboratoarele 10–13`) sunt **izolate prin arhitectură de placa de rețea reală a MacBook-ului tău**:
+1. **Zero punți în kernel, zero `sudo`**: Mașinile virtuale QEMU nu se leagă la `en0`, `bridge0` sau interfețe `tap`. Fiecare placă virtuală trimite cadrele Ethernet încapsulate în datagrame UDP neprivilegiate legate strict la adresa **`127.0.0.1` (`loopback`)** în interiorul motorului Rust `PacketFabric`.
+2. **Zero noduri `nat_gateway` în Modulul 04**: Niciunul dintre laboratoarele `10`–`13` nu conține un nod `Host NAT Gateway`, deci nu există nicio cale software prin care un pachet din laborator să iasă în Internet sau în LAN-ul tău fizic.
+3. **Restaurare în `< 1` secundă prin discuri `Copy-on-Write` (`.qcow2`)**: Fiecare VM pornește pe un strat diferențial `.qcow2` peste șablonul de bază nemodificabil (`Golden Template`). Un clic pe **Reset Lab** aduce instantaneu tot laboratorul la starea curată!
+
+### Ce vei stăpâni în acest capitol
+- Cum construiești un **model de amenințări structurat pe niveluri** (Nivelul 2 `Ethernet`/`ARP`, Nivelul 3 `IP`/`ICMP`, Nivelul 4 starea `TCP` și planul de control `eBGP`).
+- Cum izolează `PacketFabric` laboratoarele multi-OS (`Alpine`, `Debian`, `OpenWrt`, `OpenBSD`, `MikroTik CHR`) pe `127.0.0.1` fără drepturi de administrator.
+- Cele **patru anomalii criminalistice fundamentale pe fir** urmărite în **Wireshark** și **`tcpflowy`**: schimbările neașteptate MAC-IP, salturile de `TTL`, furtunile de desincronizare `SEQ`/`ACK` și **entropia Shannon / profilul `SPLT`**.
+- Cum pregătești un nod curat de captură și analiză criminalistică pe Linux și OpenBSD.
+
+---
+
+## 2. Modelarea amenințărilor pe stiva TCP/IP și citirea anomaliilor pe fir
+
+### 2.1 Matricea vulnerabilităților de încredere (de la Nivelul 2 la planul de control BGP)
+
+Un inginer de securitate nu privește niciodată rețeaua ca pe o cutie neagră, ci analizează pe fiecare nivel **ce tranziție de stare este acceptată fără autentificare** și ce mecanism defensiv o blochează:
+
+| Nivel & Protocol | Ipoteza de încredere din anii '80 | Modul de cedare pe fir | Contramăsura deterministă (Blue Team) |
+| :--- | :--- | :--- | :--- |
+| **L2 • Ethernet II** | Orice adresă `MAC Sursă` de pe un port este autentică și limitată numeric. | **Epuizarea tabelei MAC / FDB**: mii de MAC-uri sursă distincte umplu tabela punții, forțând inundarea cadrelor unicast (`fail-open`). | **Cote de învățare MAC per port** (`bridge link set learning_limit`), autentificare `802.1X` și izolare VLAN (`Lab 07`, `Lab 10`). |
+| **L2/L3 • ARP (`RFC 826`)** | Orice răspuns `ARP Reply` (`OPER=2`) din LAN spune adevărul. | **Otrăvirea cache-ului ARP (`MITM`)**: răspunsuri nesolicitate redirijează traficul victimă ↔ gateway printr-un nod intermediar. | **Dynamic ARP Inspection (`DAI`)** / fixare MAC-IP în `nftables bridge`, vecini statici `arp -s` / `nud permanent` + **criptare AEAD (`TLS`/`SSH`)** (`Lab 10`). |
+| **L3 • IPv4 / ICMP** | `IP Sursă` aparține expeditorului; mesajele ICMP sunt legitime. | **Falsificarea sursei IP (`Spoofing`)**: ascunde originea sondelor și alimentează epuizarea stărilor. | **uRPF / `rp_filter=1`**, directiva **`antispoof quick`** în OpenBSD `pf`, `accept_redirects=0` și filtrare **BCP 38** (`Lab 11`). |
+| **L4 • TCP (`RFC 9293`)** | Fiecare `SYN` vine de la un client real; pachetele din fereastră sunt autentice. | **Saturarea cozii `SYN_RCVD`**, sonde cu fanioane atipice (`FIN`/`Xmas`) și desincronizarea sesiunilor în clar. | **`SYN Cookies`**, **`pf synproxy state`**, masca `flags S/SA`, `scrub`, **RFC 5961 Challenge ACK** și tabele dinamice `overload` (`Lab 11–12`). |
+| **Control • eBGP (`TCP/179`)** | Vecinii anunță exclusiv prefixele pe care le dețin legal. | **Deturnarea prin sub-prefix**: un `/24` neautorizat învinge în `FIB` agregatul `/23` legitim prin `Longest-Prefix Match`. | Filtre stricte **MANRS** `prefix-set` per client, limite `max-prefix`, **`RFC 8212`** și validare criptografică **`RPKI ROA` (`ovs invalid`)** (`Lab 13`). |
+
+<AttackDefenseSplit
+  title="Încrederea implicită din anii 1980 vs. Verificarea criptografică și cu stare (Zero-Trust)"
+  vectorTag="Modelarea Amenințărilor"
+  attackTitle="Tranziții de stare neautentificate pe fir"
+  defenseTitle="Arhitectură de apărare în profunzime (Defense-in-Depth)"
+>
+  <div slot="attack">
+    <p class="mb-2">De ce eșuează apărarea bazată pe un singur echipament perimetral:</p>
+    <ul class="list-disc pl-5 space-y-1.5">
+      <li><strong>Ocolirea L3 prin Nivelul 2:</strong> Un firewall perimetral nu vede niciodată traficul redirecționat local între două stații aflate în același VLAN dacă switch-ul de acces acceptă orb orice pachet ARP!</li>
+      <li><strong>Ocolirea firewall-ului prin planul de control:</strong> Nici cel mai puternic certificat TLS nu îți păstrează serviciul online dacă un vecin eBGP nefiltrat deturnează sub-prefixul tău <code>/24</code> spre o gaură neagră!</li>
+      <li><strong>Asimetria memoriei:</strong> Alocarea unei structuri în kernel la simpla primire a unui pachet de 60 de octeți neconfirmat (cozi <code>SYN_RCVD</code> fără cookies sau tabele FDB nelimitate) creează vulnerabilități de epuizare.</li>
+    </ul>
+  </div>
+  <div slot="defense">
+    <p class="mb-2">Cum închid inginerii de sistem fiecare nivel în mod determinist:</p>
+    <ul class="list-disc pl-5 space-y-1.5">
+      <li><strong>Verificare fără stare înainte de alocarea memoriei:</strong> Validează adresa expeditorului <em>înainte</em> de a consuma RAM — prin <strong>SYN Cookies</strong>, <code>pf synproxy state</code> sau jetoanele <code>mac2</code> din WireGuard!</li>
+      <li><strong>Fixarea identității la intrare:</strong> Leagă tuplul <code>(Port Switch, MAC, IP)</code> în puntea L2 (DAI), activează <code>antispoof</code> la Nivelul 3 și validează <code>(Prefix, MaxLen, Origin ASN)</code> prin <strong>RPKI ROA</strong> în BGP!</li>
+      <li><strong>Criptare autentificată cap-la-cap (AEAD):</strong> Impune <code>TLS 1.3</code>, <code>SSH</code> sau <code>WireGuard</code> chiar și în interiorul LAN-ului, transformând orice captură pasivă într-un flux indescifrabil.</li>
+    </ul>
+  </div>
+</AttackDefenseSplit>
+
+### 2.2 Cele patru amprente criminalistice majore în fișierele `.pcap`
+
+Când investighezi un incident de rețea, regula de aur este **captura simultană în mai multe puncte ale topologiei** și verificarea a patru indicatori fizici:
+
+```text
+  INDICATORUL 1: Dublarea cadrului în LAN + scăderea neașteptată a câmpului TTL cu 1
+  ──────────────────────────────────────────────────────────────────────────────────
+  Cadru normal în LAN (victimă -> gw): MAC Sursă = 52:54:00:a0:10:10 ──▶ MAC Dest = 52:54:00:a0:10:01 | IPv4 TTL = 64
+  Cadru deviat        (firul 1):       MAC Sursă = 52:54:00:a0:10:10 ──▶ MAC Dest = 52:54:00:a0:10:66 | IPv4 TTL = 64
+  Cadru retransmis    (firul 2, +0.2ms):MAC Sursă= 52:54:00:a0:10:66 ──▶ MAC Dest = 52:54:00:a0:10:01 | IPv4 TTL = 63 (!!)
+```
+
+1. **Semnătura `TTL = 63` în interiorul aceleiași subrețele `/24`**:
+   - Într-un LAN sănătos, două gazde din același `/24` comunică direct prin switch la Nivelul 2 — niciun router nu atinge pachetul, deci `IPv4 TTL` sosește intact cu valoarea **`64`** (Linux/BSD) sau **`128`** (Windows).
+   - Dacă un nod intermediar retransmite pachetul prin `ip_forward=1`, kernelul său **scade `TTL` de la `64` la `63`**! Apariția unui pachet cu `TTL = 63` de la un vecin local, însoțită de alerta Wireshark `arp.duplicate-address-detected`, dovedește matematic prezența unui `hop` suplimentar interpus pe fir!
+2. **Salturile bruște de `IPv4 TTL` și `Window Size` în timpul unei conexiuni TCP**:
+   - Dacă primele 15 segmente ale unei conexiuni sosesc constant cu **`TTL = 58`** (`6` routere distanță), iar segmentul 16 cu aceeași adresă `IP Sursă` apare brusc cu **`TTL = 63`** și o altă dimensiune a ferestrei TCP, acel pachet provine garantat de la o altă mașină!
+3. **Furtunile de confirmări duplicate (`ACK Storm`) în `tcpflowy`**:
+   - Ori de câte ori contoarele `SND.NXT` și `RCV.NXT` dintre clientul real și server se decalează pe o conexiune necriptată, în diagrama **Packet Ladder** din `tcpflowy` apare instantaneu o avalanșă simetrică de pachete `Duplicate ACK` și `[TCP Spurious Retransmission]`.
+4. **Entropia Shannon (`0..8 biți/octet`) și secvența `SPLT`**:
+   - Textul clar (HTTP necriptat, parole Basic-Auth, SQL sau comenzi `9P2000`) are o entropie Shannon de **`~4,4 – 5,3 biți/octet`**, în timp ce fluxurile protejate prin `TLS 1.3`, `SSH` sau `WireGuard` ating **`~7,98 – 8,00 biți/octet`** (nedistingându-se statistic de zgomotul alb criptografic!).
+
+---
+
+## 3. Sub capotă: cum garantează `PacketFabric` izolarea pe `127.0.0.1`
+
+<UnderTheHood title="De ce socket-urile UDP pe loopback (127.0.0.1) sunt net mai sigure decât punțile în mod promiscuu pentru laboratoarele de securitate" tag="src-tauri/src/fabric.rs & QEMU CoW">
+Platformele clasice de virtualizare conectează mașinile virtuale prin **punți în kernelul gazdei** (`bridge0` / `tap0`), care necesită privilegii `root` și stau la o singură greșeală de configurare distanță de placa fizică Wi-Fi/Ethernet a laptopului.
+
+Privește cum elimină **Etherloom (`src-tauri/src/fabric.rs`)** complet acest risc:
+1. **Încapsulare pură Ethernet-peste-UDP pe `127.0.0.1`**:
+   - Fiecare placă virtuală QEMU este lansată cu `-netdev socket,id=net0,udp=127.0.0.1:<fabric_port>,localaddr=127.0.0.1:<vm_port>`.
+   - Deoarece socket-urile legate la `127.0.0.1` nu pot părăsi interfața `lo0` a nucleului macOS, **niciun cadru Ethernet generat în mașinile virtuale** — fie el broadcast `ff:ff:ff:ff:ff:ff`, etichetă `802.1Q` sau anunț `eBGP` — nu poate ajunge vreodată pe placa fizică `en0`!
+2. **Sonde de captură fără mod promiscuu pe gazdă**:
+   - Fiindcă fiecare cadru trece prin bucla Rust `PacketFabric` din spațiul utilizator, Etherloom nu are nevoie niciodată de permisiuni `/dev/bpf*` pe macOS! Când apeși **Record `.pcap`** sau **Live Wireshark**, `PacketFabric` scrie o copie fidelă la nivel de nanosecundă a cadrului Ethernet direct în fișierul `.pcap` sau în conducta către `Wireshark.app`!
+</UnderTheHood>
+
+---
+
+## 4. Instrumentarul criminalistic multi-OS: Linux și OpenBSD
+
+Înainte de a parcurge Laboratoarele `10`–`13`, exersează comenzile esențiale de **inspecție pasivă și telemetrie** pe Linux și OpenBSD — inclusiv opțiunea `-e` din `tcpdump` (care afișează adresele MAC de Nivel 2, ascunse în mod implicit!):
+
+### 4.1 Verificarea izolării pe macOS și captura detaliată L2/L3 în Linux
+
+```sh os="Gazdă macOS & Senzor Linux" title="Verificarea socket-urilor 127.0.0.1 pe macOS și tcpdump cu antet L2 în Linux"
+# În terminalul macOS: verifică faptul că procesele QEMU ascultă EXCLUSIV pe 127.0.0.1!
+lsof -nP -iUDP | grep -E "qemu|etherloom" | head -n 6
+# qemu-syst 48210 user 24u IPv4 ... UDP 127.0.0.1:21401->127.0.0.1:21400
+
+# În interiorul unui nod de audit Alpine / Debian:
+# -n (fără trafic DNS!), -e (afișează MAC Sursă/Dest!), -vv (afișează TTL + IP ID + sume!)
+tcpdump -n -e -vv -i eth0 'arp or icmp or tcp'
+
+# Inspectează starea cache-ului de vecini (REACHABLE, STALE, PERMANENT) și contoarele L2:
+ip -s -s neigh show dev eth0
+ip -s link show dev eth0
+ss -tanpi
+```
+
+### 4.2 Inspecția stărilor și a cache-ului ARP pe gateway-urile OpenBSD
+
+Pe nodurile OpenBSD (`gw-openbsd`, `pf-fw`, `pf-sensor`, `isp-as65001`), combină `tcpdump -nettti` cu verificarea flag-urilor din tabela ARP (`s` = static/permanent) și afișarea ferestrelor exacte `SEQ`/`ACK` din `pf`:
+
+```sh os="Gateway de securitate OpenBSD" title="Inspecția MAC-urilor, a câmpului TTL, a intrărilor ARP permanente și a ferestrelor pf"
+# Captură pe vio0 cu diferențe de timp (-ttt), adrese MAC (-e) și detalii TTL (-v)
+tcpdump -n -e -ttt -v -i vio0
+
+# Verifică flag-urile din cache-ul ARP: 'l' = local, 's' = static/permanent!
+arp -an
+# Host          Ethernet Address   Netif Expire    Flags
+# 10.100.10.1   52:54:00:a0:10:01  vio0  permanent l
+# 10.100.10.10  52:54:00:a0:10:10  vio0  permanent s
+
+# Afișează limitele exacte ale ferestrelor de secvență TCP validate de firewall!
+pfctl -ss -vv
+```
+
+---
+
+## 5. Exercițiu practic pe fir în Etherloom: linia de bază criminalistică pe trei fire
+
+<EtherloomLabCard labId="10-layer2-arp-mitm-cam-flood" />
+
+### Verifică singur pe fir
+1. **Deschide sau descarcă Laboratorul 10 (`10-layer2-arp-mitm-cam-flood`)** — poți descărca direct fie fișierul `.toml`, fie **Pachetul complet Lab (`.zip`)** care conține `lab.toml`, `topology.toml`, `guide.md` și `guide.ro.md`!
+2. **Confirmă izolarea completă**: Pornește cele patru mașini virtuale, configurează puntea `br-lan` pe `sw-managed` și adresele `10.100.10.0/24` din Pasul 1 și verifică prin `ip route show` absența oricărei legături cu exteriorul.
+3. **Captură simultană în trei puncte de observație**: Pornește **Record `.pcap`** simultan pe **`link-victim-sw`**, **`link-attacker-sw`** și **`link-sw-gw`**, apoi trimite un `ping -c 1 10.100.10.1` și o cerere HTTP `GET` de la `victim-client` către `gw-openbsd:80`.
+4. **Compară cele trei perspective în `tcpflowy` și Wireshark**:
+   - Verifică faptul că **`link-victim-sw`** și **`link-sw-gw`** conțin exact aceleași cadre unicast (`MAC Sursă 52:54:00:a0:10:10 → MAC Dest 52:54:00:a0:10:01`, `IPv4 TTL = 64`, entropie Shannon HTTP `~4,8 biți/octet`).
+   - Confirmă că pe **`link-attacker-sw`** a apărut **un singur cadru** (întrebarea broadcast `ff:ff:ff:ff:ff:ff` `ARP Request`) și **zero** segmente TCP unicast — stabilind etalonul curat înainte de analiza vulnerabilităților și apărărilor de Nivel 2 din Capitolul 4.2!

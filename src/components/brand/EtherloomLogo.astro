@@ -1,0 +1,102 @@
+---
+import { withBase } from '../../i18n/routes';
+
+interface Props {
+  size?: number;
+  showWordmark?: boolean;
+  subtitle?: string;
+  preferRaster?: boolean;
+  class?: string;
+}
+
+const {
+  size = 30,
+  showWordmark = true,
+  subtitle,
+  preferRaster = true,
+  class: className = '',
+} = Astro.props;
+
+const logoPngUrl = withBase('/brand/logo.png');
+---
+
+<span class:list={['inline-flex items-center gap-2.5 select-none', className]}>
+  {
+    preferRaster ? (
+      <span class="relative inline-flex shrink-0 items-center justify-center" style={`width:${size}px;height:${size}px;`}>
+        <img
+          src={logoPngUrl}
+          alt="Etherloom"
+          width={size}
+          height={size}
+          decoding="async"
+          class="rounded-lg object-cover ring-1 ring-cyan-400/25 shadow-sm"
+          style={`width:${size}px;height:${size}px;`}
+          onerror="this.style.display='none';this.nextElementSibling.classList.remove('hidden');"
+        />
+        <svg
+          width={size}
+          height={size}
+          viewBox="0 0 100 100"
+          fill="none"
+          xmlns="http://www.w3.org/2000/svg"
+          aria-hidden="true"
+          class="hidden shrink-0"
+        >
+          <circle cx="50" cy="50" r="31" stroke="#6366F1" stroke-width="4.4" opacity="0.92" />
+          <path d="M 50 14 L 86 50 L 50 86 L 14 50 Z" stroke="#6366F1" stroke-width="3.8" stroke-linejoin="round" opacity="0.88" />
+          <path d="M 24 38 C 12 26, 26 12, 38 24 L 76 62 C 88 74, 74 88, 62 76 Z" stroke="#090E18" stroke-width="8.2" stroke-linejoin="round" />
+          <path d="M 24 38 C 12 26, 26 12, 38 24 L 76 62 C 88 74, 74 88, 62 76 Z" stroke="#10B981" stroke-width="4.8" stroke-linecap="round" stroke-linejoin="round" />
+          <path d="M 38 76 C 26 88, 12 74, 24 62 L 62 24 C 74 12, 88 26, 76 38 Z" stroke="#090E18" stroke-width="8.2" stroke-linejoin="round" />
+          <path d="M 38 76 C 26 88, 12 74, 24 62 L 62 24 C 74 12, 88 26, 76 38 Z" stroke="#22D3EE" stroke-width="4.8" stroke-linecap="round" stroke-linejoin="round" />
+          <circle cx="50" cy="7.5" r="4.6" fill="#090E18" stroke="#22D3EE" stroke-width="3" />
+          <circle cx="92.5" cy="50" r="4.6" fill="#090E18" stroke="#22D3EE" stroke-width="3" />
+          <circle cx="50" cy="92.5" r="4.6" fill="#090E18" stroke="#22D3EE" stroke-width="3" />
+          <circle cx="7.5" cy="50" r="4.6" fill="#090E18" stroke="#22D3EE" stroke-width="3" />
+        </svg>
+      </span>
+    ) : (
+      <svg
+        width={size}
+        height={size}
+        viewBox="0 0 100 100"
+        fill="none"
+        xmlns="http://www.w3.org/2000/svg"
+        aria-hidden="true"
+        class="shrink-0"
+      >
+        <circle cx="50" cy="50" r="31" stroke="#6366F1" stroke-width="4.4" opacity="0.92" />
+        <path d="M 50 14 L 86 50 L 50 86 L 14 50 Z" stroke="#6366F1" stroke-width="3.8" stroke-linejoin="round" opacity="0.88" />
+        <path d="M 24 38 C 12 26, 26 12, 38 24 L 76 62 C 88 74, 74 88, 62 76 Z" stroke="#090E18" stroke-width="8.2" stroke-linejoin="round" />
+        <path d="M 24 38 C 12 26, 26 12, 38 24 L 76 62 C 88 74, 74 88, 62 76 Z" stroke="#10B981" stroke-width="4.8" stroke-linecap="round" stroke-linejoin="round" />
+        <circle cx="18" cy="18" r="3.6" fill="#10B981" />
+        <circle cx="82" cy="18" r="3.6" fill="#10B981" />
+        <circle cx="82" cy="82" r="3.6" fill="#10B981" />
+        <circle cx="18" cy="82" r="3.6" fill="#10B981" />
+        <path d="M 38 76 C 26 88, 12 74, 24 62 L 62 24 C 74 12, 88 26, 76 38 Z" stroke="#090E18" stroke-width="8.2" stroke-linejoin="round" />
+        <path d="M 38 76 C 26 88, 12 74, 24 62 L 62 24 C 74 12, 88 26, 76 38 Z" stroke="#22D3EE" stroke-width="4.8" stroke-linecap="round" stroke-linejoin="round" />
+        <path d="M 31 45 L 49 63" stroke="#10B981" stroke-width="4.8" stroke-linecap="round" />
+        <path d="M 51 37 L 69 55" stroke="#818CF8" stroke-width="4.4" stroke-linecap="round" />
+        <circle cx="50" cy="7.5" r="4.6" fill="#090E18" stroke="#22D3EE" stroke-width="3" />
+        <circle cx="92.5" cy="50" r="4.6" fill="#090E18" stroke="#22D3EE" stroke-width="3" />
+        <circle cx="50" cy="92.5" r="4.6" fill="#090E18" stroke="#22D3EE" stroke-width="3" />
+        <circle cx="7.5" cy="50" r="4.6" fill="#090E18" stroke="#22D3EE" stroke-width="3" />
+      </svg>
+    )
+  }
+
+  {
+    showWordmark && (
+      <span class="flex flex-col leading-none">
+        <span class="font-display text-base font-bold tracking-tight text-loom-ink">
+          Etherloom
+        </span>
+        {subtitle && (
+          <span class="mt-0.5 font-mono text-[10px] font-semibold tracking-wider text-loom-cyan">
+            {subtitle}
+          </span>
+        )}
+      </span>
+    )
+  }
+</span>

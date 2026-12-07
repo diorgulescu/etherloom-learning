@@ -1,0 +1,87 @@
+---
+title: "External SSD Storage, CoW Overlays & 15-OS Catalog"
+subtitle: "Keep multi-gigabyte VM libraries on external APFS or ExFAT USB-C SSDs, understand Copy-on-Write .qcow2 overlays and automatic portable rebasing, and explore all 15 supported guest OSes."
+order: 2
+---
+
+import { UnderTheHood } from '../../../components/interactive';
+
+## 1. Engineered for External USB-C / Thunderbolt SSDs
+
+MacBook laptops often ship with tight internal SSD storage, while multi-OS router and UNIX labs accumulate gigabytes of base templates, installer ISOs, and `.pcap` captures. Etherloom's `StorageManager` is designed from day one to run seamlessly off an **external APFS or ExFAT USB-C / Thunderbolt SSD** (for example `/Volumes/Samsung_T7/Etherloom`).
+
+### 1.1 The Smart Internal vs. External Storage Split
+Why do naive QEMU scripts break when moved onto an ExFAT external drive? Because ExFAT does **not** support POSIX symbolic links (breaking Python virtualenvs) or Unix domain sockets / named `mkfifo` pipes, and macOS enforces a strict **`104`-byte `sun_path` kernel limit** on Unix socket paths!
+
+Etherloom solves both constraints automatically by splitting lightweight runtime sockets from heavy VM media:
+
+```text
+  ALWAYS ON INTERNAL MAC SSD (Lightweight Runtime State < 350 MB)
+  ├── ~/Library/Application Support/Etherloom/
+  │   ├── settings.toml            # Active storage root pointer & preferences
+  │   └── python-env/              # Isolated uv virtualenv for tcpflowy (POSIX symlinks!)
+  └── /tmp/etherloom/              # Short-path Unix serial sockets & Wireshark mkfifo pipes!
+
+  RELOCATABLE STORAGE ROOT (Internal SSD OR External APFS / ExFAT /Volumes/<SSD>/Etherloom)
+  ├── .staging/                    # Zero-/tmp-bloat streaming download & xz/gz extraction
+  ├── templates/                   # Read-only (0444) Golden Base .qcow2 images
+  ├── isos/                        # Official installer ISOs/IMGs (OpenBSD, VyOS, custom)
+  ├── labs/                        # Custom user/instructor Guided Lab bundles
+  └── projects/*.etherloom/        # Self-contained lab workspaces:
+      ├── topology.toml            # Declarative nodes, NICs, MACs, wires & impairments
+      ├── overlays/                # Tiny Copy-on-Write per-node differential .qcow2 disks
+      ├── captures/                # Flushed, timestamped LINKTYPE_ETHERNET .pcap files
+      └── shared/                  # Optional virtio-9p host <-> guest file exchange folder
+```
+
+### 1.2 Zero `/tmp` Bloat & Unplugged-Drive Safety Guards
+1. **`.staging/` Streaming Pipeline**: Downloading and decompressing a `600 MB` FreeBSD `.xz` image never touches your internal `/tmp` partition—streaming, SHA-256 verification, decompression, and `qemu-img convert` execute inside `{storage_root}/.staging/` before an atomic rename into `templates/`.
+2. **`st_dev` Mount Guard**: Before writing to `/Volumes/<DriveName>`, Etherloom verifies the POSIX `st_dev` device ID against `/` so an unplugged USB-C cable **never** creates a phantom folder under `/Volumes` on your internal root disk!
+3. **Safe Deletion Guard**: Clicking **Delete Image** in **OS Library** scans all `projects/*.etherloom/overlays/*.qcow2` headers first and warns you if any saved project depends on that Golden Template.
+
+---
+
+## 2. Copy-on-Write (`.qcow2`) Overlays & Automatic Portable Rebasing
+
+When you drop five OpenBSD routers onto a topology canvas, Etherloom does **not** duplicate `5 × 8 GB = 40 GB` of disk images!
+- Each Golden Template in `templates/<slug>-<arch>-base.qcow2` is locked read-only (`chmod 0444`).
+- Each node boots from a tiny **Copy-on-Write (`CoW`) overlay** (`overlays/<node_id>.qcow2`, starting at `~196 KB`!) that records *only* the disk sectors modified by that specific VM.
+- Clicking **Reset Node Disk** or **Reset Lab** simply recreates fresh `196 KB` overlays in `< 500 ms`!
+
+<UnderTheHood title="Automatic Portable Rebasing (qemu-img rebase -u) Across Different Macs & SSDs" tag="ImageStore & CoW Backing Chains">
+Standard `.qcow2` overlays store the path to their backing Golden Template inside the `.qcow2` header. What happens if you move your library from internal storage to `/Volumes/T7/Etherloom`—or plug your external SSD into a lab partner's Mac where the drive mounts under a different path?
+
+Before spawning any QEMU process, Etherloom inspects the overlay's backing header via `qemu-img info --output=json`. If the recorded backing path differs from your current active `templates/` directory, Etherloom automatically repairs the pointer in-place using unsafe-mode metadata rebasing (`qemu-img rebase -u -b <new_template_path> -F qcow2 <overlay.qcow2>`) in milliseconds—making `*.etherloom` project folders 100% portable!
+</UnderTheHood>
+
+### Headless CLI Provisioning (`scripts/prepare-library.sh`)
+Pre-staging 20 external SSDs for a university networking class? Use the companion script in the main Etherloom repository:
+
+```zsh os="macOS Host" title="Provision Golden Templates directly onto an external SSD from Terminal"
+./scripts/prepare-library.sh /Volumes/T7/Etherloom
+./scripts/prepare-library.sh /Volumes/T7/Etherloom --setup-openbsd
+```
+
+---
+
+## 3. Complete 15-OS Supported Catalog Matrix (`HVF` vs. `TCG`)
+
+Open **`OS Library`** in the top toolbar to download, verify, or run 1-click **Guided Template Setup** for all **15 curated operating systems**:
+
+| # | Operating System | Category | Arch | Apple Silicon / Intel Accel | Default NIC & Guest Naming | Default RAM | Key Networking Stack |
+| :-: | :--- | :--- | :---: | :---: | :--- | :---: | :--- |
+| **1** | **Alpine Linux** | Linux | `aarch64` | **HVF** / TCG | `virtio-net-pci` (`eth0`, `eth1`) | `256 MB` | `iproute2`, `nftables`, `tcpdump`, ~2s boot |
+| **2** | **Debian Cloud** | Linux | `aarch64` | **HVF** / TCG | `virtio-net-pci` (`enp0s*` / `eth0`) | `512 MB` | `systemd`, `FRRouting`, `WireGuard`, `Suricata` |
+| **3** | **FreeBSD** | BSD Family | `aarch64` | **HVF** / TCG | `virtio-net-pci` (`vtnet0` / `em0`) | `512 MB` | VNET jails, `pf`/`ipfw`, `dummynet`, `CARP` |
+| **4** | **OpenBSD** | BSD Family | `aarch64` | **HVF** / TCG | `virtio-net-pci` (`vio0` / `em0`) | `512 MB` | `pf`, `CARP`, `pfsync`, `OpenBGPD`, `rpki-client`, `wg(4)` |
+| **5** | **NetBSD** | BSD Family | `aarch64` | **HVF** / TCG | `virtio-net-pci` (`vioif0` / `wm0`) | `256 MB` | `npf` stateful firewall, rump kernels |
+| **6** | **OpenWrt** | Routers & FW | `aarch64` | **HVF** / TCG | `virtio-net-pci` (`eth0`, `eth1`) | `128 MB` | `14 MB` image! UCI `bridge-vlan` DSA, `fw4` |
+| **7** | **MikroTik CHR v7** | Routers & FW | `aarch64` | **HVF** / TCG | `virtio-net-pci` (`ether1..n` 1-based) | `256 MB` | RouterOS v7 eBGP, OSPF, RPKI RTR, VXLAN, MPLS |
+| **8** | **VyOS** | Routers & FW | `x86_64` | MTTCG / **HVF** | `virtio-net-pci` (`eth0`, `eth1`) | `1024 MB` | Juniper-style `configure`/`commit` CLI + FRR |
+| **9** | **OPNsense (`nano`)** | Routers & FW | `x86_64` | MTTCG / **HVF** | `e1000` (`em0`, `em1`) | `2048 MB` | Pre-installed serial appliance + WebGUI |
+| **10** | **pfSense CE** | Routers & FW | `x86_64` | MTTCG / **HVF** | `e1000` (`em0`, `em1`) | `2048 MB` | Enterprise FreeBSD `pf` appliance (Local Import) |
+| **11** | **9front (Plan 9)** | Research & Retro | `x86_64` | MTTCG / **HVF** | `virtio-net-pci` (`/net/ether0`) | `1024 MB` | Synthetic `/net/tcp/clone` stack & `9P2000` |
+| **12** | **OmniOS (Illumos)** | Research & Retro | `x86_64` | MTTCG / **HVF** | `e1000` (`e1000g0`, `e1000g1`) | `2048 MB` | Crossbow VNICs (`dladm`, `ipadm`), DTrace, Zones |
+| **13** | **DragonFly BSD** | BSD Family | `x86_64` | MTTCG / **HVF** | `e1000` (`em0`, `em1`) | `1024 MB` | Per-CPU lockless LWKT network threads, HAMMER2 |
+| **14** | **Haiku OS** | Research & Retro | `x86_64` | MTTCG / **HVF** | `e1000` (`/dev/net/ipro1000/0`) | `1024 MB` | BeOS-inspired graphical desktop over Embedded VNC |
+| **15** | **FreeDOS + mTCP** | Research & Retro | `i386` | Fast TCG | `pcnet` (`PCNTPK 0x60`) | `32 MB` | Sub-second boot, **zero** background OS packet noise! |

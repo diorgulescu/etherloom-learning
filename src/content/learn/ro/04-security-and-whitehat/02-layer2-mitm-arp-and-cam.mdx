@@ -1,0 +1,188 @@
+---
+title: "Securizarea segmentului local — Integritatea cache-ului ARP, protecția FDB și apărări Layer 2"
+subtitle: "De ce actualizările fără stare din RFC 826 și tabelele MAC nelimitate expun rețelele locale, cum detectezi anomaliile în Wireshark și tcpflowy și cum întărești switch-urile prin Dynamic ARP Inspection (DAI), cote pe port, staticarp și AEAD."
+track: "04-security-and-whitehat"
+chapterOrder: 2
+difficulty: "Intermediate"
+estimatedMinutes: 30
+linkedLabId: "10-layer2-arp-mitm-cam-flood"
+---
+
+import { PacketXRay, UnderTheHood, AttackDefenseSplit, EtherloomLabCard } from '../../../../components/interactive';
+
+## 1. Iluzia intimității pe un switch Layer 2 neîntărit
+
+În Capitolul 1.2 am demonstrat de ce înlocuirea unui hub Layer 1 cu un switch Layer 2 (`IEEE 802.1D`) a revoluționat rețelele locale: imediat ce `sw-1` învață pe ce port se află adresa MAC a stației `victim-client` (`52:54:00:a0:10:10`) și pe ce port se află `gw-openbsd` (`52:54:00:a0:10:01`), cadrele TCP unicast circulă direct între Portul `0` și Portul `2`. O a treia mașină conectată în Portul `1` (`10.100.10.66`) primește **zero** cadre unicast!
+
+Mulți administratori se opresc aici și presupun greșit că prezența unui switch garantează automat confidențialitatea cablului — lăsând panouri interne HTTP fără TLS, parole în clar sau sesiuni necriptate în interiorul VLAN-urilor „interne”.
+
+Această presupunere cedează din **două motive arhitecturale** prezente încă din anii 1980 în Ethernet și ARP:
+
+1. **Protocolul ARP (`RFC 826`) este complet lipsit de stare (`stateless`)**:
+   Imaginează-ți avizierul unei clădiri unde oricine poate lipi un bilețel nesemnat pe care scrie: *„`Gateway`-ul (`10.100.10.1`) s-a mutat la biroul 66!”*, iar toți colegii își modifică agenda pe loc — **chiar dacă nimeni nu a pus vreo întrebare!**
+   Conform `RFC 826`, sistemele de operare procesează mesajele `ARP Reply` (`OPER = 2`) fără a verifica dacă au trimis anterior un `ARP Request` (comportament util pentru protocoale legitime de redundanță precum `CARP` din Capitolul 3.2!). Fără validare pe switch, anunțurile `OPER = 2` nesolicitate pot rescrie tabelele de vecini pe ambele capete, deviind traficul printr-o gazdă intermediară!
+2. **Tabela de adrese MAC a switch-ului (`CAM` / `FDB`) are o memorie finită**:
+   Memoria hardware `CAM` a unui switch fizic sau baza de date `FDB` (`Forwarding Database`) a unei punți Linux poate păstra doar un număr finit de intrări `(VLAN, MAC) → Port`. Ce este obligat să facă un switch conform standardului `IEEE 802.1D` atunci când tabela sa s-a umplut și primește un cadru spre o adresă MAC necunoscută? Nu are voie să îl arunce — **trebuie să inunde toate porturile (`fail-open flooding`)**, degradându-se la comportamentul unui hub din anii '80!
+
+### Ce vei stăpâni în acest capitol
+- De ce algoritmul de recepție din `RFC 826` suprascrie intrările dinamice pe baza câmpurilor `SHA` și `SPA` — și cum arată **devierea bidirecțională la Nivelul 2** în **Wireshark** și **`tcpflowy`**.
+- De ce un nod intermediar fără `ip_forward=1` produce o **întrerupere totală (`blackhole`)**, în timp ce activarea rutării lasă două urme criminalistice certe (`TTL = 63` și mesaje **ICMP Type 5 Redirect**).
+- Cum funcționează **epuizarea tabelei CAM / FDB** și cum o blochezi instantaneu prin **cote de adrese MAC per port**.
+- Cum construiești patru straturi de apărare **Blue Team la Nivelul 2**: **Dynamic ARP Inspection (`DAI`)** prin `nftables bridge`, modul **`ifconfig staticarp`** din OpenBSD, vecini **`nud permanent`** în Linux și criptare **`TLS 1.3` / `SSH`**.
+
+---
+
+## 2. Mecanica pe fir și amprentele criminalistice în LAN
+
+### 2.1 De ce `RFC 826` actualizează cache-ul ARP fără o cerere prealabilă
+
+Apasă pe **`Operație ARP (OPER)`** (`oper`), **`Adresa MAC a expeditorului (SHA)`** (`arp_sha`) și **`Adresa IPv4 a expeditorului (SPA)`** (`arp_spa`) în `<PacketXRay />` de mai jos:
+
+<PacketXRay protocol="arp" defaultField="arp_sha" />
+
+Urmărește exact ordinea pașilor din algoritmul standard **`RFC 826`**:
+1. Când sosește un cadru Ethernet cu `EtherType = 0x0806`, kernelul verifică mai întâi dacă adresa **`SPA` (`Sender IPv4`) există deja** în cache-ul său ARP (`ip neigh` în Linux, `arp -an` în BSD).
+2. **Înainte chiar de a verifica dacă `OPER` este `1` (`Request`) sau `2` (`Reply`)**, dacă adresa `SPA` se află deja în tabelă ca intrare dinamică (`REACHABLE` sau `STALE`), **kernelul suprascrie imediat adresa MAC asociată cu noua valoare `SHA`!**
+3. Acest mecanism permite clusterelor `CARP` (`Lab 04`) să mute o adresă IP virtuală în câteva milisecunde prin pachete **Gratuitous ARP** (`SPA == TPA`), însă pe o punte fără reguli de acces permite oricărui port să revendice adresa altui vecin!
+
+Analizează acum amprenta exactă pe fir în **Laboratorul 10** (`victim-client` `.10.10`, puntea `sw-managed` `br-lan`, `gw-openbsd` `.10.1` și portul `eth1` `.10.66`) atunci când switch-ul nu aplică nicio validare L2:
+
+```text
+   STARE NORMALĂ (Comutare Unicast — portul eth1 vede 0 cadre de date)
+   victim-client (.10.10) ──[MAC Dest = 52:54:00:a0:10:01 | TTL=64]──▶ sw-managed (eth0 ──▶ eth2) ──▶ gw-openbsd (.10.1)
+
+   CACHE DE VECINI ALTERAT (Răspunsuri ARP nesolicitate acceptate dinamic)
+   • Tabela ARP pe victim-client indică:  10.100.10.1  ->  52:54:00:a0:10:66 (Portul eth1!)
+   • Tabela ARP pe gw-openbsd indică:     10.100.10.10 ->  52:54:00:a0:10:66 (Portul eth1!)
+
+   URMA CRIMINALISTICĂ PE SWITCH-UL sw-managed:
+   1. eth0 rx: MAC Sursă = ..:10:10 -> MAC Dest = ..:10:66 | IP Sursă = .10.10 -> IP Dest = .10.1 | TTL = 64
+   2. eth1 rx: MAC Sursă = ..:10:66 -> MAC Dest = ..:10:01 | IP Sursă = .10.10 -> IP Dest = .10.1 | TTL = 63  ◀── ANOMALIE!
+```
+
+Privește cât de limpede apare **detecția defensivă** pentru un analist Blue Team:
+- **Indiciul #1 — Alerta Wireshark pentru IP duplicat**: Filtrul `arp.duplicate-address-detected` evidențiază instantaneu în galben faptul că două adrese MAC distincte (`..:10:01` și `..:10:66`) revendică aceeași adresă `10.100.10.1`!
+- **Indiciul #2 — Dublarea cadrului și scăderea `TTL` la `63`**: Dacă gazda intermediară nu are rutarea activă, conexiunea pică imediat; dacă are `ip_forward=1` activ pentru a retransmite pachetele, fiecare pachet IPv4 sosește la `gw-openbsd` cu **`TTL = 63` în loc de `64`**!
+- **Indiciul #3 — Emisia involuntară de pachete `ICMP Type 5 Redirect`**: Când un kernel neajustat primește un pachet pe `eth0` și îl rutează înapoi *tot pe `eth0`* către o destinație din aceeași subrețea `/24`, emite automat mesaje **ICMP Type 5 (`Redirect for Host`)**! Apariția pachetelor `icmp.type == 5` într-un LAN plat este un semnal clasic de alarmă în monitorizarea de securitate!
+
+### 2.2 Epuizarea tabelei FDB / CAM vs. Cotele de securitate pe port
+
+Observă diferența esențială dintre cele două mecanisme de Nivel 2:
+- Redirecționarea ARP vizează **cache-ul `IP ↔ MAC` din stații**, în timp ce tabela switch-ului are doar 3 intrări normale.
+- **Presiunea asupra tabelei FDB / CAM** vizează **memoria internă a switch-ului (`sw-managed`)**: dacă o buclă defectă sau un port necontrolat generează mii de adrese `MAC Sursă` distincte (`02:xx:xx:xx:xx:xx`), memoria CAM fără cote se umple, iar switch-ul începe să inunde (`flood`) cadrele necunoscute pe toate porturile!
+
+<AttackDefenseSplit
+  title="Cache ARP fără stare și epuizare FDB vs. Punte DAI, cote MAC și transport AEAD"
+  vectorTag="Securitate Nivel 2"
+  attackTitle="Domeniu de difuzare plat, fără validare pe port"
+  defenseTitle="Switch Zero-Trust (DAI + Cote) și Criptare AEAD"
+>
+  <div slot="attack">
+    <ul class="list-disc pl-5 space-y-1.5">
+      <li><strong>Actualizări ARP nevalidate:</strong> Stațiile își suprascriu intrările dinamice ori de câte ori primesc răspunsuri <code>OPER=2</code> pe segmentul local.</li>
+      <li><strong>Învățare MAC nelimitată:</strong> Porturile de acces acceptă mii de adrese <code>MAC Sursă</code> deși în priza de perete este conectat un singur laptop!</li>
+      <li><strong>Protocoale interne în clar:</strong> Antetele HTTP necriptate (<code>Authorization: Basic ...</code>) expun credențialele direct în panoul Stream Payload din <code>tcpflowy</code> (entropie <code>~4,8 biți/octet</code>).</li>
+    </ul>
+  </div>
+  <div slot="defense">
+    <ul class="list-disc pl-5 space-y-1.5">
+      <li><strong>Dynamic ARP Inspection (DAI):</strong> Switch-ul verifică fiecare cadru Ethernet și ARP la intrarea în port față de tabela autorizată <code>(Port, MAC, IP)</code>, aruncând pachetele neconforme înainte de a fi comutate!</li>
+      <li><strong>Cote MAC per port:</strong> Parametrul <code>learning_limit 2</code> garantează că un singur port nu poate consuma niciodată întreaga memorie FDB a punții.</li>
+      <li><strong>Criptare autentificată (TLS 1.3 / SSH):</strong> Chiar și într-un Wi-Fi public unde nu controlezi switch-ul, <code>HTTPS</code> și <code>SSH</code> (<code>StrictHostKeyChecking=yes</code>) validează criptografic cheia publică a serverului!</li>
+    </ul>
+  </div>
+</AttackDefenseSplit>
+
+---
+
+## 3. Sub capotă: parametrii `arp_accept` în Linux și modul `staticarp` din OpenBSD
+
+<UnderTheHood title="Cum gestionează Linux stările de vecinătate (arp_accept / nud permanent) vs. flag-ul staticarp din OpenBSD" tag="Linux net/ipv4/arp.c & OpenBSD ifconfig(8)">
+Cum decid nucleele Linux și OpenBSD dacă acceptă un pachet ARP nesolicitat?
+
+1. **Parametrii `sysctl` din Linux (`net/ipv4/arp.c`)**:
+   - **`net.ipv4.conf.all.arp_accept` (Implicit = `0`)**: Cu valoarea `0`, Linux refuză să creeze *intrări noi* în cache din pachete Gratuitous ARP necunoscute. **Totuși**, dacă adresa `10.100.10.1` se află *deja* în tabela de vecini (cum este întotdeauna cazul gateway-ului implicit!), kernelul actualizează intrarea dinamică existentă — cu excepția cazului în care este fixată cu starea **`nud permanent`**!
+   - **`net.ipv4.conf.all.accept_redirects = 0`**: Dezactivează acceptarea rutelor injectate prin mesaje `ICMP Type 5 Redirect`.
+2. **Lacătul absolut de Nivel 2 din OpenBSD: `ifconfig vio0 staticarp`**:
+   - Pe subrețelele critice DMZ sau de interconectare între servere fixe, OpenBSD oferă un atribut direct pe interfața de rețea: **`ifconfig vio0 staticarp`**.
+   - Când `staticarp` este activ pe `vio0`, kernelul OpenBSD **oprește complet trimiterea cererilor ARP și ignoră 100% din pachetele ARP sosite pe fir**, comunicând exclusiv cu adresele MAC încărcate static de administrator prin `arp -s`! Orice manipulare dinamică a tabelei ARP devine imposibilă!
+</UnderTheHood>
+
+---
+
+## 4. Configurații Blue Team multi-OS: `nftables bridge` DAI, cote FDB și `staticarp`
+
+### 4.1 Switch-ul OpenWrt / Linux (`sw-managed`): cote FDB per port + `nftables bridge` DAI
+
+Pe **`sw-managed`** (`br-lan`), combinăm limitarea adreselor MAC învățate pe port cu o tabelă **`nftables bridge`** care verifică simultan **atât adresa MAC din antetul Ethernet exterior (`ether saddr`), cât și adresa MAC și IP-ul din interiorul payload-ului ARP (`arp saddr ether` / `arp saddr ip`)**:
+
+```sh node=node-sw-managed title="Limitare FDB per port și Dynamic ARP Inspection (nftables bridge)"
+# 1. Limitează numărul de adrese MAC dinamice pe fiecare port de acces
+bridge link set dev eth0 learning_limit 2
+bridge link set dev eth1 learning_limit 2
+
+# 2. Validează strict tuplul (Port, Ethernet MAC, ARP SHA, ARP SPA) în puntea L2
+cat << 'EOF' > /etc/nftables-dai.nft
+flush ruleset
+
+table bridge dai {
+    chain forward {
+        type filter hook forward priority 0; policy accept;
+
+        # Portul eth0 -> exclusiv victim-client (52:54:00:a0:10:10 / 10.100.10.10)
+        iifname "eth0" ether saddr != 52:54:00:a0:10:10 counter drop
+        iifname "eth0" ether type arp arp saddr ether != 52:54:00:a0:10:10 counter drop
+        iifname "eth0" ether type arp arp saddr ip != 10.100.10.10 counter drop
+
+        # Portul eth1 -> exclusiv stația de audit (52:54:00:a0:10:66 / 10.100.10.66)
+        iifname "eth1" ether saddr != 52:54:00:a0:10:66 counter drop
+        iifname "eth1" ether type arp arp saddr ether != 52:54:00:a0:10:66 counter drop
+        iifname "eth1" ether type arp arp saddr ip != 10.100.10.66 counter drop
+
+        # Portul eth2 -> exclusiv gw-openbsd (52:54:00:a0:10:01 / 10.100.10.1)
+        iifname "eth2" ether saddr != 52:54:00:a0:10:01 counter drop
+        iifname "eth2" ether type arp arp saddr ip != 10.100.10.1 counter drop
+    }
+}
+EOF
+
+nft -f /etc/nftables-dai.nft
+nft list chain bridge dai forward
+```
+
+Observă de ce verificăm **ambele** câmpuri MAC: un cadru meșteșugit ar putea folosi adresa MAC reală a portului în antetul Ethernet exterior (trecând de un filtru superficial de port!), dar ar putea înscrie o altă adresă MAC în câmpul intern `SHA` al mesajului ARP! Verificarea dublă în `nftables bridge` elimină complet această posibilitate.
+
+### 4.2 Întărirea gazdelor: OpenBSD `staticarp` + Linux `nud permanent` + `arpwatch`
+
+```sh os="Gateway OpenBSD & Stație Linux" title="Fixare vecini ARP permanenți pe OpenBSD (staticarp) și Linux (nud permanent)"
+# --- Pe OpenBSD (gw-openbsd) ---
+arp -s 10.100.10.10 52:54:00:a0:10:10
+arp -s 10.100.10.66 52:54:00:a0:10:66
+# Opțional pentru segmente DMZ cu servere fixe: ignoră complet ARP dinamic pe vio0!
+ifconfig vio0 staticarp
+arp -an
+
+# --- Pe Linux (victim-client) ---
+# Blochează ICMP Redirects și fixează MAC-ul gateway-ului ca PERMANENT
+sysctl -w net.ipv4.conf.all.accept_redirects=0
+ip neigh replace 10.100.10.1 lladdr 52:54:00:a0:10:01 nud permanent dev eth0
+ip neigh show dev eth0
+# 10.100.10.1 lladdr 52:54:00:a0:10:01 PERMANENT
+
+# Monitorizare pasivă SOC cu arpwatch: alertează în syslog orice schimbare IP <-> MAC!
+# syslog: flip flop 10.100.10.1 52:54:00:a0:10:66 (52:54:00:a0:10:01)
+```
+
+---
+
+## 5. Exercițiu practic pe fir în Etherloom: verificarea `DAI` pe switch (`Laboratorul 10`)
+
+<EtherloomLabCard labId="10-layer2-arp-mitm-cam-flood" />
+
+### Verifică singur pe fir
+1. **Pornește Laboratorul 10 (`10-layer2-arp-mitm-cam-flood`)** (sau descarcă **Pachetul Lab `.zip`**) și configurează `sw-managed` (`br-lan`), `gw-openbsd` (`.10.1`), `victim-client` (`.10.10`) și `attacker-l2` (`.10.66`).
+2. **Compară starea dinamică vs. permanentă**: Rulează `ip neigh show` pe `victim-client` după un `ping` către `10.100.10.1` și observă starea `REACHABLE` / `STALE`, apoi fixeaz-o la `PERMANENT`.
+3. **Activează `table bridge dai` și cotele FDB pe `sw-managed`**: Încarcă regulile din Pasul 4 și confirmă prin `nft list ruleset` că traficul legitim are `0` pachete blocate.
+4. **Test de încălcare a politicii și dovada pe fir**: Adaugă temporar adresa secundară `10.100.10.99/24` pe `attacker-l2:eth0` (conectat în portul `eth1` al punții) și trimite `ping -I 10.100.10.99 -c 2 10.100.10.1` în timp ce înregistrezi **`link-sw-gw`**:
+   - Pe `sw-managed`, rulează `nft list chain bridge dai forward` — vei vedea contorul regulii `arp saddr ip != 10.100.10.66 counter drop` crescând exact la `2 packets`!
+   - Pe **`link-sw-gw`**, verifică în `tcpflowy` sau Wireshark că **niciun** cadru ARP neautorizat nu a trecut de punte către `gw-openbsd`!

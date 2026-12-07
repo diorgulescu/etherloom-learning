@@ -1,0 +1,177 @@
+---
+title: "Cum deservește un singur IP public o întreagă rețea (SNAT, Masquerade, DNAT și Conntrack)"
+subtitle: "Interiorul mecanismului NAPT/PAT: translatarea sursei (masquerading), tabela de stări conntrack/pf, redirecționarea porturilor (DNAT / rdr-to), de ce NAT NU este un firewall și nftables vs. BSD pf."
+track: "02-engineering"
+chapterOrder: 4
+difficulty: "Intermediate"
+estimatedMinutes: 28
+linkedLabId: "03-openbsd-pf-stateful-nat"
+---
+
+import { PacketXRay, UnderTheHood, EtherloomLabCard } from '../../../../components/interactive';
+
+## 1. Cincizeci de dispozitive private în spatele unei singure adrese publice
+
+Orice locuință și orice birou modern funcționează în interiorul unui aparent paradox matematic: furnizorul de Internet alocă routerului tău **o singură adresă IPv4 publică** (să spunem `203.0.113.1`), în timp ce în spatele lui comunică simultan treizeci de laptopuri, telefoane și mașini virtuale numerotate în spațiul privat **RFC 1918** (`192.168.10.10`, `192.168.10.11`...).
+
+Dacă nodul `lan-host` (`192.168.10.10`) ar trimite direct în Internet un pachet HTTP nemodificat către `203.0.113.80`, comunicarea s-ar rupe imediat din două motive:
+1. Routerele operatorilor ISP resping pachetele cu adrese sursă private RFC 1918, sau — chiar dacă pachetul ar ajunge la `203.0.113.80` —
+2. Alte zece milioane de locuințe de pe glob au și ele un laptop cu adresa `192.168.10.10`! Serverul `203.0.113.80` **nu are nicio rută** înapoi spre rețeaua ta privată (`Network is unreachable`).
+
+Pentru a salva Internetul de epuizarea adreselor IPv4 la mijlocul anilor 1990, inginerii au creat **translatarea adresei de rețea și a porturilor (`NAPT` / `PAT`, RFC 2663 și RFC 3022)** — numită universal **NAT**.
+
+Imaginează-ți registratura unei clădiri de birouri cu 200 de angajați (`192.168.10.x`) care împart o singură adresă poștală publică (`203.0.113.1`):
+- Ori de câte ori Alice (`192.168.10.10`, socket `:54112`) trimite un colet în exterior, funcționarul de la ieșire înlocuiește adresa ei internă cu adresa clădirii **plus un număr unic de interior (`203.0.113.1:61042`)** și notează o linie în registru (**tabela de stări `conntrack` / `pf`**): `192.168.10.10:54112 ↔ 203.0.113.1:61042 ↔ 203.0.113.80:80`.
+- Chiar dacă Bob (`192.168.10.11`) alege din întâmplare **exact același port local `:54112`** în aceeași milisecundă către același server, registratura îi alocă lui Bob un port extern diferit (`203.0.113.1:61043`)!
+- Când serverul răspunde către `203.0.113.1:61042`, routerul caută `:61042` în tabela sa activă, rescrie destinația înapoi în `192.168.10.10:54112` și livrează pachetul direct pe biroul lui Alice!
+
+---
+
+## 2. `SNAT` / `Masquerade` la ieșire vs. `DNAT` (`Port Forwarding`) la intrare
+
+### 2.1 Urmărirea fiecărui octet rescris pe ambele laturi ale routerului
+
+În Capitolul 1.4 am văzut că un router pur de Nivel 3 **nu modifică niciodată** adresele IP sau porturile TCP/UDP. **NAT încalcă intenționat această graniță între Nivelul 3 și Nivelul 4!** Urmărește un segment `TCP SYN` care traversează `pf-gw` în **Laboratorul 03 din Etherloom**:
+
+```text
+    LAN Privat (link-lan-pf)                   pf-gw (Tabela de stări NAT)                WAN Public (link-pf-wan)
+  ┌──────────────────────────┐             ┌─────────────────────────────┐            ┌──────────────────────────┐
+  │         lan-host         │────────────▶│ vio0 (.10.1)    vio1 (.1)   │───────────▶│         wan-srv          │
+  │      192.168.10.10       │             │                             │            │       203.0.113.80       │
+  └──────────────────────────┘             └─────────────────────────────┘            └──────────────────────────┘
+   Firul A (La ieșire):                      Stare creată în memorie:                  Firul B (La ieșire):
+   IP Sursă  : 192.168.10.10                 LAN: 192.168.10.10:54112                  IP Sursă  : 203.0.113.1 (RESCRIS!)
+   Port Sursă: 54112            ═══════════▶ NAT: 203.0.113.1:61042       ═══════════▶ Port Sursă: 61042       (RESCRIS!)
+   IP Dest   : 203.0.113.80                  WAN: 203.0.113.80:80                      IP Dest   : 203.0.113.80
+   Port Dest : 80                                                                      Port Dest : 80
+   Sume de control IP & TCP: Originale                                                 Sume IP & TCP: AMBELE RECALCULATE!
+```
+
+Observă ce modifică fizic kernelul în fiecare pachet al sesiunii:
+1. **La ieșire (`SNAT` / `Masquerading`)**:
+   - Rescrie **`IPv4 Sursă`** (`192.168.10.10 → 203.0.113.1`) și **`Portul Sursă TCP/UDP`** (`54112 → 61042`). *(Dar ce se întâmplă când rulezi `ping`, având în vedere că protocolul **ICMP** nu are porturi?! Motoarele NAT folosesc ingenios câmpul pe 16 biți **ICMP Echo `Identifier` (`id`)** pe post de „port”, astfel încât zece laptopuri din LAN pot da `ping 1.1.1.1` simultan fără să-și încurce răspunsurile!)*
+   - Care este diferența dintre **`SNAT`** și **`Masquerade`**? `SNAT` static (`snat to 203.0.113.1`) folosește un IP public fix (specific centrelor de date), pe când **`Masquerade`** (`masquerade` în `nftables` / parantezele `nat-to ($wan_if:0)` în OpenBSD `pf`) citește dinamic adresa curentă alocată prin DHCP sau PPPoE pe interfața WAN!
+2. **Dubla recalculare a sumelor de control (`Checksum`)**:
+   - Apasă pe câmpul **`TCP Checksum`** în `<PacketXRay />` de mai jos! Suma de control TCP și UDP include un **pseudo-antet de Nivel 3** care conține `IP Sursă` și `IP Destinație`. Deoarece NAT modifică atât adresa IP, cât și portul, routerul este obligat să actualizeze **atât suma antetului IPv4, cât și suma TCP/UDP** — altfel `wan-srv` ar arunca pachetul ca fiind corupt!
+
+<PacketXRay protocol="tcp" defaultField="tcp_csum" />
+
+3. **La intrare: Redirecționarea de port (`Port Forwarding` / `DNAT` / `rdr-to`)**:
+   - De ce trebuie executat `DNAT` **înainte** de decizia de rutare (`prerouting` în Linux / intrare în `pf`), în timp ce `SNAT` rulează **după** rutare (`postrouting` / ieșire)?
+   - Fiindcă atunci când un client extern se conectează la `203.0.113.1:8080`, adresa `203.0.113.1` este **chiar adresa locală a routerului**! Dacă `DNAT` nu ar schimba destinația în `192.168.10.10:8080` *înainte* de consultarea tabelei FIB, kernelul routerului ar livra pachetul propriilor socket-uri locale (și ar răspunde `RST` fiindcă nimic nu ascultă local pe `:8080`), în loc să-l înainteze în LAN!
+
+---
+
+## 3. Adevăr esențial de arhitectură: de ce NAT NU este un firewall de securitate!
+
+Vei auzi adesea explicația superficială: *„NAT îți protejează rețeaua ca un firewall fiindcă nimeni din exterior nu poate iniția conexiuni spre interior.”* **În ingineria de producție, această confuzie este periculoasă**, din trei motive concrete verificabile pe fir:
+
+1. **Rutarea directă ocolește complet o regulă pură de NAT**:
+   - O regulă `SNAT` / `masquerade` translatează doar pachetele care *ies* spre WAN. Presupune că routerul tău are `ip.forwarding=1` și o regulă NAT, **fără** o politică explicită `block all` în firewall. Orice vecin aflat pe același segment L2 WAN (`203.0.113.0/24` — un echipament compromis în DMZ sau în rețeaua de acces a operatorului) poate adăuga ruta statică `ip route add 192.168.10.0/24 via 203.0.113.1` și se poate conecta **direct** la `192.168.10.10:22`! Routerul va înainta pachetul direct în LAN fără ca motorul NAT să intervină!
+2. **Mapări UDP independente de destinație (`Full-Cone NAT`)**:
+   - Conform RFC 4787, dacă un motor NAT folosește mapare independentă de partener fără filtrare cu stare, imediat ce o aplicație internă deschide portul UDP `:61042` către un server STUN, *orice* adresă IP din lume care ghicește portul `:61042` ar putea trimite datagrame UDP spre interior dacă nu există un **firewall cu stare (`stateful packet filter`)** care să verifice strict perechea `IP:Port` externă!
+3. **IPv6 elimină complet NAT**:
+   - În rețelele IPv6 fiecare stație primește o adresă globală `2000::/3` — nu mai există niciun „paravan NAT”! Securitatea provine **exclusiv** dintr-o politică explicită **`default-deny`** în firewall (`block all` în `pf`, `policy drop` în `nftables`). **NAT rezolvă lipsa adreselor IPv4; firewall-ul cu stare asigură securitatea.**
+
+<UnderTheHood title="Cum funcționează tabelele de stări în kernel: Linux nf_conntrack vs. OpenBSD pf_state_key" tag="Motoare Stateful Kernel">
+Cum reușește un router să inverseze translatarea pentru `1.000.000` de pachete pe secundă fără să parcurgă liniar o listă?
+
+Atât Linux, cât și OpenBSD indexează fiecare conexiune NAT sub **două chei pereche**:
+- **Linux (`net/netfilter/nf_conntrack_core.c`)**: Fiecare structură `struct nf_conn` conține două tupluri inserate într-o tabelă hash RCU globală: `IP_CT_DIR_ORIGINAL` (`192.168.10.10:54112 → 203.0.113.80:80`) și `IP_CT_DIR_REPLY` (`203.0.113.80:80 → 203.0.113.1:61042`). Când sosește `SYN,ACK` de la server pe `:61042`, hash-ul lovește direct `IP_CT_DIR_REPLY` în timp constant `O(1)`!
+- **OpenBSD `pf` (`sys/net/pf.c`)**: Separă cheile în **`skw` (`wire` key — cum arată pachetul pe cablul extern)** și **`sks` (`stack` key — cum arată în rețeaua internă)** în arbori roșu-negru, vizibili clar cu `pfctl -ss`: `192.168.10.10:54112 (203.0.113.1:61042) -> 203.0.113.80:80`.
+</UnderTheHood>
+
+<UnderTheHood title="De ce aplicațiile Peer-to-Peer au nevoie de STUN (RFC 5389) — NAT independent vs. NAT simetric" tag="Traversare NAT">
+Pentru conexiuni directe WireGuard sau apeluri video WebRTC între două laptopuri aflate ambele în spatele unor routere NAT:
+- Un **NAT independent de destinație** păstrează același port extern `203.0.113.1:61042` indiferent cu ce server vorbește socket-ul intern, permițând unui server **STUN** să-i comunice clientului perechea `IP:Port` publică pentru **UDP Hole Punching**.
+- Un **NAT simetric** alocă câte un port extern diferit pentru fiecare destinație nouă, invalidând predicția STUN și forțând trecerea traficului printr-un releu intermediar (**TURN** / **DERP**)!
+</UnderTheHood>
+
+---
+
+## 4. Comparație CLI multi-OS: Linux `nftables` vs. OpenBSD / FreeBSD `pf` și NetBSD `npf`
+
+Pe distribuțiile Linux actuale (Debian 12+, Alpine, OpenWrt `fw4`), **`nftables` (`nft`)** a înlocuit complet vechiul `iptables`. Compară implementarea completă Masquerade + Port Forwarding `:8080` pe **Linux `nftables`**, **OpenBSD `pf`**, **FreeBSD `pf`** și **NetBSD `npf`**:
+
+### 4.1 Pe Linux (`nftables` — `/etc/nftables.conf`)
+
+```sh os="Linux (nftables)" title="Masquerade la ieșire + DNAT pe TCP :8080 + filtru Default-Deny în nftables"
+cat << 'EOF' > /etc/nftables.conf
+flush ruleset
+
+table inet edge {
+  chain prerouting {
+    type nat hook prerouting priority dstnat; policy accept;
+    # Port Forwarding la intrare (DNAT): WAN :8080 -> 192.168.10.10:8080
+    iifname "eth1" tcp dport 8080 dnat ip to 192.168.10.10:8080
+  }
+
+  chain forward {
+    type filter hook forward priority filter; policy drop;
+    ct state { established, related } accept
+    iifname "eth0" oifname "eth1" accept
+    iifname "eth1" ip daddr 192.168.10.10 tcp dport 8080 accept
+  }
+
+  chain postrouting {
+    type nat hook postrouting priority srcnat; policy accept;
+    # Masquerading dinamic pe interfața WAN eth1
+    oifname "eth1" ip saddr 192.168.10.0/24 masquerade
+  }
+}
+EOF
+nft -f /etc/nftables.conf
+# Inspectarea tabelei active de conexiuni (apk add conntrack-tools)
+conntrack -L
+```
+
+### 4.2 Pe OpenBSD `pf` vs. FreeBSD `pf` vs. NetBSD `npf`
+
+*(Detaliu practic esențial în lumea BSD: OpenBSD folosește sintaxa modernă unificată `nat-to` / `rdr-to` direct pe regulile `match`/`pass`, în timp ce FreeBSD `pf` păstrează secțiunea separată `nat on` / `rdr on` plasată înaintea regulilor de filtrare!)*
+
+```sh os="OpenBSD pf (/etc/pf.conf)" title="Sintaxa modernă OpenBSD pf cu nat-to și rdr-to (Laboratorul 03)"
+lan_if = "vio0"
+wan_if = "vio1"
+
+set skip on lo
+set block-policy return
+block log all
+
+# Masquerade la ieșire: parantezele ($wan_if:0) urmăresc dinamic IP-ul WAN
+match out on $wan_if inet from ($lan_if:network) to any nat-to ($wan_if:0)
+pass in on $lan_if inet proto { tcp, udp, icmp } from ($lan_if:network) to any
+pass out on $wan_if inet proto { tcp, udp, icmp } from ($wan_if) to any
+
+# Port Forwarding la intrare: WAN :8080 -> 192.168.10.10:8080
+pass in on $wan_if inet proto tcp from any to ($wan_if) port 8080 rdr-to 192.168.10.10 port 8080
+pass out on $lan_if inet proto tcp from any to 192.168.10.10 port 8080
+```
+
+```sh os="FreeBSD pf & NetBSD npf" title="Regulile echivalente NAT + Port Forwarding pe FreeBSD (vtnet*) și NetBSD (npf.conf)"
+# --- FreeBSD /etc/pf.conf (declarații nat/rdr plasate ÎNAINTEA regulilor block/pass!) ---
+# nat on vtnet1 inet from (vtnet0:network) to any -> (vtnet1:0)
+# rdr on vtnet1 inet proto tcp from any to (vtnet1) port 8080 -> 192.168.10.10 port 8080
+# Afișarea tabelei de stări atât pe OpenBSD, cât și pe FreeBSD:
+pfctl -ss
+
+# --- NetBSD /etc/npf.conf ---
+# map $ext_if dynamic 192.168.10.0/24 -> $ext_v4
+# map $ext_if dynamic 192.168.10.10 port 8080 <- $ext_v4 port 8080
+# Afișarea stărilor pe NetBSD: npfctl list
+```
+
+---
+
+## 5. Exercițiu practic pe fir în Etherloom: dovada NAT pe două fire în `tcpflowy`
+
+Deschide **Laboratorul 03** în Etherloom pentru a înregistra **simultan ambele laturi ale gateway-ului `pf-gw`** și a demonstra translatarea în `tcpflowy`:
+
+<EtherloomLabCard labId="lab-03-openbsd-pf-nat" />
+
+### Verifică singur pe fir
+
+1. **Armează captura pe ambele cabluri**: Configurează `lan-host` (`192.168.10.10`), `pf-gw` (`192.168.10.1` + `203.0.113.1`) și `wan-srv` (`203.0.113.80` — **fără nicio rută** către `192.168.10.0/24`!). Pornește **Record `.pcap`** pe **`link-lan-pf`** și pe **`link-pf-wan`**.
+2. **Testează atât ieșirea Masquerade, cât și intrarea `rdr-to`**: Trimite o cerere HTTP de pe `lan-host` către `203.0.113.80:80`, apoi testează dinspre `wan-srv` portul blocat `:9999` față de portul redirecționat `:8080` pe `203.0.113.1`.
+3. **Compară `pfctl -ss` și diagramele din `tcpflowy`**:
+   - Rulează `pfctl -ss` pe `pf-gw` și identifică perechea `192.168.10.10:54112 (203.0.113.1:61042) -> 203.0.113.80:80`.
+   - Disecă ambele fișiere `.pcap` în **`tcpflowy`**: verifică faptul că pe `link-pf-wan` nu apare niciodată IP-ul privat `192.168.10.10`, conexiunea `:8080` ajunge intactă la `lan-host`, iar sonda pe `:9999` primește `RESET (RST)` direct pe WAN fără să atingă vreodată `link-lan-pf`!

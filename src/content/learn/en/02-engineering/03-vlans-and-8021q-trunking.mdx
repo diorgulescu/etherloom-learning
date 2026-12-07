@@ -1,0 +1,184 @@
+---
+title: "Slicing Physical Wires — 802.1Q VLANs & Router-on-a-Stick with OpenWrt"
+subtitle: "How IEEE 802.1Q inserts a 4-byte 0x8100 tag to carve switches into isolated broadcast domains, Access vs. Trunk ports, OpenWrt UCI bridge-vlan, and Linux/BSD VLAN subinterfaces."
+track: "02-engineering"
+chapterOrder: 3
+difficulty: "Intermediate"
+estimatedMinutes: 30
+linkedLabId: "07-openwrt-8021q-vlans"
+---
+
+import { PacketXRay, UnderTheHood, EtherloomLabCard } from '../../../../components/interactive';
+
+## 1. Three Floors, Three Departments — Without Buying Nine Switches
+
+Imagine designing the network for a three-story engineering company. On every floor you have **Engineering workstations** (`10.10.10.0/24`), **Production servers** (`10.10.30.0/24`), and **Guest Wi-Fi access points** (`10.10.20.0/24`).
+
+You absolutely cannot plug Guest Wi-Fi and Engineering into one flat unmanaged switch: even if you assign them different IP subnets, remember from Track 01 that **one unsegmented switch is one shared Layer 2 broadcast domain**! Any visitor on Guest Wi-Fi could manually type `ip addr add 10.10.10.99/24 dev eth0`, bypass your firewall completely at Layer 2, and sniff every broadcast in Engineering.
+
+Before **Virtual LANs (`VLANs`)**, the only way to isolate those three networks across three floors was brute-force hardware duplication: buying **nine physical switches** (three per floor!), pulling **three separate bundles of riser cables** between floors, and consuming **three physical NIC ports** on your core firewall!
+
+**IEEE `802.1Q` VLANs** replace all of that duplicate copper with 32 bits of header metadata:
+1. **Inside a Switch**: You partition one 24-port switch into multiple completely independent virtual switches (**VLAN `10`**, **VLAN `20`**, **VLAN `30`**). Each VLAN maintains its own isolated `(VID, MAC) → Port` table—broadcasts on VLAN 10 **never** exit ports assigned to VLAN 20!
+2. **Between Switches & Routers (`Trunking`)**: Instead of running three cables up the building riser, you run **one single Trunk wire** that stamps a 4-byte color-coded badge (`VLAN ID = 10` or `VLAN ID = 20`) onto every frame crossing the wire, stripping the badge off again before handing the frame to ordinary end laptops!
+
+---
+
+## 2. Inside IEEE `802.1Q`: The 4-Byte Tag, Access vs. Trunk & Router-on-a-Stick
+
+### 2.1 How `0x8100` Slips Into Byte Offset `12`
+
+Where could IEEE engineers insert a VLAN identifier inside an Ethernet II frame without breaking existing hardware? They couldn't put it in front of `Destination MAC` (that would break cut-through silicon), and they couldn't put it at the tail (before variable-length payloads).
+
+Instead, IEEE `802.1Q` **wedges 4 bytes right between `Source MAC` and `EtherType`**—at byte offset `12`:
+
+```text
+  UNTAGGED ACCESS WIRE (14-Byte Header):
+  ┌──────────────────┬──────────────────┬───────────────┬────────────────────┐
+  │ Destination MAC  │    Source MAC    │   EtherType   │    IPv4 Payload    │
+  │     6 Bytes      │     6 Bytes      │ 0x0800 (2B)   │    ≤ 1500 Bytes    │
+  └──────────────────┴──────────────────┴───────────────┴────────────────────┘
+                                        ▲
+                         802.1Q inserts 4 bytes right here!
+                                        │
+  TAGGED 802.1Q TRUNK WIRE (18-Byte Header):
+  ┌──────────────────┬──────────────────┬───────────────┬───────────────┬───────────────┬──────────────────┐
+  │ Destination MAC  │    Source MAC    │  TPID (16b)   │   TCI (16b)   │Inner EtherType│   IPv4 Payload   │
+  │     6 Bytes      │     6 Bytes      │    0x8100     │PCP│D│ VID(12b)│  0x0800 (2B)  │   ≤ 1500 Bytes   │
+  └──────────────────┴──────────────────┴───────────────┴───────────────┴───────────────┴──────────────────┘
+  Bytes 0..5         Bytes 6..11        Bytes 12..13    Bytes 14..15    Bytes 16..17
+```
+
+Look at the genius of setting the **Tag Protocol Identifier (`TPID`)** to **`0x8100`** at bytes `12..13`—the exact spot where `EtherType` normally sits! Any VLAN-aware NIC or Wireshark dissector reads bytes `12..13`, sees `0x8100`, immediately knows *"Aha! The next 2 bytes are VLAN Tag Control Information (`TCI`), and the real inner `EtherType` (`0x0800` IPv4) was pushed 4 bytes right to bytes `16..17`!"*
+
+Inside the 16-bit **`TCI`** (`bytes 14..15`):
+- **`PCP` (`3 bits`)**: Priority Code Point (`0..7`), carrying `802.1p` Quality-of-Service class.
+- **`DEI` (`1 bit`)**: Drop Eligible Indicator under congestion.
+- **`VID` (`12 bits`)**: The **VLAN Identifier**! Because `2¹² = 4,096` and two values are reserved (`0` = priority-only tag without VLAN ID; `4095` / `0xFFF` = reserved implementation value), every standard switch supports **VLANs `1` through `4094`**.
+
+Click through `TPID`, `PCP`, `DEI`, `VID`, and `Inner EtherType` in `<PacketXRay />` below—notice how `0x8100 000a` decodes directly to **`VLAN ID = 10`**:
+
+<PacketXRay protocol="vlan" defaultField="tci_vid" />
+
+### 2.2 Access Ports (`Untagged`) vs. Trunk Ports (`Tagged`)
+
+Every port on a managed VLAN switch operates in one of two fundamental roles:
+1. **Access Port (`Untagged` + `PVID`) — Faces End Hosts**:
+   - Workstations, printers, and IoT sensors (`host-eng` and `host-guest` in **Lab 07**) have **zero idea VLANs exist**—they send and receive normal 14-byte untagged Ethernet frames!
+   - When an untagged frame enters an Access Port configured with **`PVID = 10`** (*Port VLAN ID*), the switch tags it internally into VLAN 10. When a VLAN 10 frame exits that Access Port toward the laptop, the switch **strips the 4-byte tag** so the laptop receives a normal untagged frame.
+2. **Trunk Port (`Tagged`) — Connects Switches to Switches or Routers**:
+   - Carries multiple VLANs (`10, 20, 30...`) simultaneously over **one cable** by keeping the 4-byte `0x8100` header intact on the wire! Any frame whose `VID` is not on that trunk's allowed VLAN list is dropped at the port boundary.
+
+### 2.3 Router-on-a-Stick & Why Cross-VLAN Packets Cross the Trunk Twice!
+
+If VLAN 10 (`Engineering`) and VLAN 20 (`Guest`) are strictly isolated at Layer 2, how do they talk when policy *allows* routed traffic between them? Through a Layer 3 router! And thanks to `802.1Q` trunking, that router doesn't even need two physical NICs—it uses **one physical NIC (`eth0`) sliced into virtual `802.1Q` sub-interfaces (`eth0.10` and `eth0.20`)**, an architecture affectionately known as **Router-on-a-Stick**:
+
+```text
+  host-eng (10.10.10.10)            openwrt-sw1 (Bridge-VLAN)             openwrt-rtr (Router-on-a-Stick)
+  Access Port (Untagged)                  Trunk Wire (link-dot1q-trunk)
+           │                                           │                                 │
+           │ 1. Untagged Frame (TTL=64)                │                                 │
+           ├──────────────────────▶ [PVID 10 pushes]   │ 2. 0x8100 VID=10 • TTL=64       │
+           │                        [0x8100 VID=10!] ──┼────────────────────────────────▶│ eth0.10 (10.10.10.1)
+           │                                           │                                 │   │ [fw4 / L3 Route!]
+           │                        [Strips VID=20]    │ 3. 0x8100 VID=20 • TTL=63       │   ▼
+  host-guest (10.10.20.20) ◀────────[on eth1:u*!] ◀────┼─────────────────────────────────┤ eth0.20 (10.10.20.1)
+  Access Port (Untagged)
+```
+
+Look at Steps `2` and `3` on **`link-dot1q-trunk`**: when you attach **Live Wireshark** to that single trunk cable in **Lab 07** and send **one** `ICMP Echo Request`, you see **two** frames fly past in milliseconds—first heading right with **`VLAN ID: 10, TTL: 64`**, then heading left with **`VLAN ID: 20, TTL: 63`**!
+
+---
+
+## 3. Under the Hood: OpenWrt DSA / `bridge-vlan` & Native VLAN Security
+
+<UnderTheHood title="Why OpenWrt Retired Legacy swconfig for Linux Bridge-VLAN / DSA (:u* vs. :t)" tag="OpenWrt 21.02+ & Linux Kernel">
+If you search older blogs for OpenWrt VLAN tutorials, you will stumble across obsolete `config switch_vlan` / `swconfig` snippets that no longer exist on modern OpenWrt (`21.02` through `24.10+`)!
+
+Modern Linux and OpenWrt unify software bridges (`br-lan`) and hardware switch chips under the upstream kernel **Distributed Switch Architecture (`DSA`)** and **`vlan_filtering=1`**. In `/etc/config/network`, `config bridge-vlan` uses two crystal-clear port suffixes:
+- **`eth0:u*`**: **`u`** means transmit **untagged** on egress; **`*`** sets this VLAN as the ingress **`PVID`** (*Port VLAN ID*) for untagged frames arriving from the workstation.
+- **`eth2:t`**: **`t`** means transmit and expect **IEEE `802.1Q` tagged** frames (`0x8100`) on this trunk port!
+Also note frame size: adding 4 bytes to a full `1514`-byte frame produces a **`1518`-byte** tagged frame (a *"baby giant"*). Etherloom's `PacketFabric` allocates `9,216`-byte jumbo-capable UDP socket buffers so `802.1Q` (`0x8100`) and double-tagged `802.1ad` QinQ (`0x88a8`) trunks pass with zero truncation!
+</UnderTheHood>
+
+<UnderTheHood title="Why You Should Avoid VLAN 1 and Untagged 'Native VLANs' on Trunks (Double-Tagging Hopping)" tag="Layer 2 Security">
+Many enterprise switches default to leaving **VLAN `1`** untagged on trunk links as a **"Native VLAN."** That creates a famous Layer 2 attack (**Double-Tagging VLAN Hopping**): if an attacker sits on an access port belonging to the same VLAN `1` as the trunk's untagged Native VLAN, they can transmit a frame carrying **two** `802.1Q` tags (`Outer VID=1` + `Inner VID=20`). Switch 1 sees `Outer VID=1 == Native VLAN`, **strips the outer tag** before sending it across the trunk, and Switch 2 sees the exposed **`Inner VID=20`**—delivering the attacker's one-way packet straight into restricted VLAN 20!
+
+**Production Hardening Rule**: Tag **every** active VLAN explicitly on trunks (`:t`), move user access ports off default VLAN `1` (e.g., VLAN `10`, `20`, `30`), and drop untagged frames on pure router trunks!
+</UnderTheHood>
+
+---
+
+## 4. Side-by-Side Multi-OS CLI: OpenWrt, Linux `iproute2`, FreeBSD, OpenBSD & NetBSD
+
+Whether you are configuring a Router-on-a-Stick on Linux, OpenWrt, or any of the three major BSDs, the underlying `802.1Q` wire format is 100% identical—so an OpenBSD `vlan(4)` trunk interoperates seamlessly with an OpenWrt or Linux `8021q` trunk!
+
+### 4.1 Linux (`iproute2`) VLAN-Aware Switch & `802.1Q` Sub-Interface
+
+```sh os="Linux (Alpine / Debian)" title="Configure both a Linux VLAN-filtering switch AND a Router-on-a-Stick subinterface"
+# A) On a Linux Switch: enable vlan_filtering on br0, eth0=Access VLAN 10, eth2=Trunk 10,20
+ip link add name br0 type bridge vlan_filtering 1
+ip link set eth0 master br0 up
+ip link set eth2 master br0 up
+bridge vlan del vid 1 dev eth0
+bridge vlan add vid 10 dev eth0 pvid untagged
+bridge vlan add vid 10 dev eth2
+bridge vlan add vid 20 dev eth2
+bridge vlan show
+
+# B) On a Linux Router-on-a-Stick: create tagged 802.1Q subinterface eth0.10
+ip link add link eth0 name eth0.10 type vlan id 10
+ip addr add 10.10.10.1/24 dev eth0.10
+ip link set eth0 up && ip link set eth0.10 up
+```
+
+### 4.2 FreeBSD, OpenBSD & NetBSD `802.1Q` Trunk Sub-Interfaces
+
+Compare the crisp `ifconfig` syntax across all three BSD systems:
+
+```sh os="FreeBSD / OpenBSD / NetBSD" title="Create 802.1Q VLAN 10 & VLAN 20 router subinterfaces across BSD UNIX"
+# FreeBSD: dotted notation (<parent>.<vid>) creates & binds in one step!
+ifconfig vtnet0 up
+ifconfig vtnet0.10 create inet 10.10.10.1/24 up
+ifconfig vtnet0.20 create inet 10.10.20.1/24 up
+
+# OpenBSD: explicit vnetid + parent (persisted in /etc/hostname.vlan10)
+ifconfig vio0 up
+ifconfig vlan10 create vnetid 10 parent vio0 inet 10.10.10.1/24 up
+ifconfig vlan20 create vnetid 20 parent vio0 inet 10.10.20.1/24 up
+
+# NetBSD: vlan + vlanif keywords on vioif0
+ifconfig vioif0 up
+ifconfig vlan10 create
+ifconfig vlan10 vlan 10 vlanif vioif0 inet 10.10.10.1/24 up
+```
+
+### 4.3 OpenWrt Modern UCI `bridge-vlan` (`Lab 07` Switch Snippet)
+
+```sh node=node-openwrt-sw1 title="Declarative UCI bridge-vlan on OpenWrt (eth0=10u*, eth1=20u*, eth2=10t,20t)"
+uci set network.br_sw=device
+uci set network.br_sw.name='br-lan'
+uci set network.br_sw.type='bridge'
+uci set network.br_sw.vlan_filtering='1'
+
+uci set network.vlan10=bridge-vlan
+uci set network.vlan10.device='br-lan'
+uci set network.vlan10.vlan='10'
+uci add_list network.vlan10.ports='eth0:u*'
+uci add_list network.vlan10.ports='eth2:t'
+uci commit network && /etc/init.d/network restart
+```
+
+---
+
+## 5. Hands-On Etherloom Wire Exercise: Double-Tagged Trunk & `fw4` Zone Isolation
+
+Boot **Lab 07** (`2× OpenWrt` + `2× Alpine`, needing just `768 MB` total RAM!) to inspect real `0x8100` trunk frames and unidirectional `fw4` (`nftables`) inter-VLAN policies:
+
+<EtherloomLabCard labId="lab-07-openwrt-vlans" />
+
+### Verify It Yourself on the Wire
+
+1. **Prove Layer 2 Broadcast Isolation**: Configure `openwrt-sw1`, `openwrt-rtr`, `host-eng` (`VLAN 10`), and `host-guest` (`VLAN 20`). Attach **Live Wireshark** to **`link-guest-access`** and run `arping -c 3 -I eth0 10.10.10.99` on `host-eng`—confirm **`0` ARP frames** from VLAN 10 ever leak onto VLAN 20's access cable!
+2. **Catch the Double Trunk Traversal**: Move **Live Wireshark** to **`link-dot1q-trunk`** with filter `vlan` and run `ping -c 1 10.10.20.20` from `host-eng`. Inspect how the Echo Request appears **twice** on the trunk: first with `vlan.id == 10` (`TTL = 64`), then `1` millisecond later with `vlan.id == 20` (`TTL = 63`)!
+3. **One-Way Firewall Policy (`fw4` / `tcpflowy`)**: Delete `firewall.guest_to_eng` on `openwrt-rtr` (`Step 4`), test TCP `:8080` in both directions, and click **Stop & Dissect with `tcpflowy`** on `link-dot1q-trunk`—verifying `Engineering → Guest` succeeds (`COMPLETE`) while `Guest → Engineering` is stopped cold with **`RESET (RST)`**!

@@ -1,0 +1,186 @@
+---
+title: "Handshakes, SEQ/ACK Math, Sliding Windows & Packet Loss in tcpflowy"
+subtitle: "UDP vs. TCP trade-offs, why SEQ counts payload bytes rather than packets, Window Scaling & BDP math, FIN vs. RST teardowns, and dissecting 80ms + 5% loss in tcpflowy."
+track: "02-engineering"
+chapterOrder: 5
+difficulty: "Intermediate"
+estimatedMinutes: 32
+linkedLabId: "05-tcp-handshakes-window-loss"
+---
+
+import { PacketXRay, UnderTheHood, EtherloomLabCard } from '../../../../components/interactive';
+
+## 1. Building an Immortal Byte Stream Out of Unreliable Postcards
+
+Stop and reflect on a sobering fact about Layer 2 Ethernet and Layer 3 IP: **neither layer promises your packet will ever arrive.**
+
+Any congested router along a 12-hop path across Europe can drop Packet #17 out of a 100-packet download without notifying either endpoint. Packet #18 can overtake Packet #16 over an alternate ECMP link and arrive out of order. A duplicate frame can arrive twice. IP calls this **Best-Effort Delivery**—and its simplicity is the reason core routers can switch terabits per second.
+
+On top of that chaotic Layer 3 foundation, **Layer 4 (`Transport`)** offers applications two sharply contrasting philosophies:
+
+| Dimension | **UDP (`RFC 768` — 8-Byte Header)** | **TCP (`RFC 9293` — 20–60 Byte Header)** |
+| :--- | :--- | :--- |
+| **Abstraction** | **Discrete Datagrams** (`1 send()` = `1` packet) | **Continuous Byte Stream** (no message boundaries!) |
+| **Setup Cost** | **`0` RTT** — fires payload on packet #1 | **`1` RTT** (`SYN → SYN,ACK → ACK` handshake) |
+| **Loss & Ordering** | None in kernel (app handles or ignores drops) | Automatic `SEQ`/`ACK` tracking, reassembly & retransmission |
+| **Pacing** | Sends as fast as the app writes | **Flow Control (`rwnd`)** + **Congestion Control (`cwnd`)** |
+| **Ideal Workload** | DNS (`:53`), WireGuard (`:51820`), QUIC/HTTP3, VoIP | SSH, HTTP/1.1 & HTTP/2, BGP (`:179`), TLS, databases, `9P2000` |
+
+Imagine mailing a 500-page novel one page per postcard across an ocean where 5% of postcards blow overboard. **TCP** solves that problem by **numbering every single character in the book sequentially**, keeping unacknowledged pages in a retransmission buffer, and agreeing continuously on how many pages may fly through the air at once (**the Sliding Window**).
+
+---
+
+## 2. Inside TCP: Handshakes, Byte-Offset `SEQ`/`ACK` Math & Teardowns
+
+Click through `Sequence Number`, `Acknowledgment Number`, `TCP Flags`, `Window Size`, and `Options` in `<PacketXRay />` below before we trace a live session:
+
+<PacketXRay protocol="tcp" defaultField="tcp_seq" />
+
+### 2.1 The Three-Way Handshake & Why `ISN` Starts Random
+
+Before exchanging a single application byte, client and server synchronize two independent 32-bit sequence counters across three segments:
+
+```text
+  tcp-client (10.50.0.10:54112)                            tcp-server (10.50.0.20:9090)
+        │                                                                │
+        │  1. [SYN]      Raw Seq=0x9a410c20 (Rel Seq=0), Len=0           │
+        │     Options: MSS=1460, SACK_PERM, WS=7 (×128), TSval           │
+        ├───────────────────────────────────────────────────────────────▶│
+        │  2. [SYN, ACK] Raw Seq=0x3f809100 (Rel Seq=0), Ack=1, Len=0    │
+        │     Options: MSS=1460, SACK_PERM, WS=7 (×128), TSval/TSecr     │
+        │◀───────────────────────────────────────────────────────────────┤
+        │  3. [ACK]      Rel Seq=1, Rel Ack=1, Len=0   [ESTABLISHED!]    │
+        ├───────────────────────────────────────────────────────────────▶│
+```
+
+Three details in those three lines explain half of all Wireshark & `tcpflowy` captures:
+1. **Cryptographic Random `ISN` (`Initial Sequence Number`)**: Neither side actually starts on the wire at `0`! Each kernel hashes `(Src IP, Src Port, Dst IP, Dst Port, secret_key) + clock` (RFC 6528) so an off-path attacker on the Internet cannot guess `ISN` and spoof a blind connection. To save you from doing 10-digit subtraction in your head, **`tcpflowy` and Wireshark subtract each side's `ISN` to display clean Relative Sequence Numbers (`0, 1, 1449...`)** while still letting you inspect the raw 32-bit hex!
+2. **The "`SYN` Phantom Byte"**: Notice Frame `#1` has **`Len = 0`** (zero payload bytes), yet Frame `#2` replies **`Ack = 1`**! Why? Because both **`SYN`** and **`FIN`** consume **exact `1` sequence number** in the sequence space so they are guaranteed to be acknowledged reliably!
+3. **One-Chance Options (`MSS`, `Window Scale`, `SACK`)**: Maximum Segment Size (`MSS = 1460` on `1500` MTU Ethernet: `1500 − 20B IPv4 − 20B TCP = 1460`, or `1448` payload bytes when 12-byte TCP Timestamps are enabled!), Selective Acknowledgment (`SACK_PERM`), and Window Scale (`WS`) can **only** be negotiated on `SYN` and `SYN,ACK`.
+
+### 2.2 Why `SEQ` Counts *Bytes* Rather Than Packets!
+
+Beginners often expect `Seq` to count `1, 2, 3, 4` one per packet. **It does not!** `SEQ` is the **byte index of the first payload byte inside this segment**, and **`ACK` is the next cumulative byte index the receiver expects to see**:
+- Suppose after `Seq=1, Ack=1`, `tcp-client` sends `"HELLO"` (`5` bytes): that segment carries **`Seq = 1, Len = 5`** (occupying bytes `1, 2, 3, 4, 5`).
+- `tcp-server` replies **`Ack = 6`** (*"I have contiguous bytes through `5`; please send byte `6` next!"*).
+- Next, `tcp-client` streams two full segments of `1,448` bytes back-to-back: Segment A carries **`Seq = 6, Len = 1448`**, and Segment B carries **`Seq = 1454, Len = 1448`** (`6 + 1448 = 1454`)! Because `SEQ` tracks exact bytes rather than packet counts, TCP can repackage a lost segment into a different-sized packet during retransmission without losing its place!
+
+### 2.3 Graceful 4-Way `FIN` (`TIME_WAIT`) vs. Abrupt `RST`
+
+A TCP connection is **two independent one-way pipes** (`Client → Server` and `Server → Client`):
+- **Graceful Close (`FIN`)**: When the client calls `close()` (or `shutdown(SHUT_WR)`), it sends `FIN, ACK` (consuming `+1` sequence byte), meaning *"I am done sending, though I can still read whatever final response you are finishing!"* Once the server also sends `FIN, ACK` and receives the final `ACK`, the side that closed first enters **`TIME_WAIT`** (typically `60` seconds = `2 × Maximum Segment Lifetime`) so delayed stray packets on the Internet cannot corrupt a future connection reusing the same 4-tuple.
+- **Abortive Reset (`RST`)**: Requires **zero acknowledgment** and tears down socket state instantaneously! You see `RST` in three everyday situations: (1) connecting to a closed port where no process is `listen()`ing, (2) hitting an OpenBSD `pf` `block return` / OpenWrt `REJECT` firewall rule, or (3) an application crashing / closing a socket while unread bytes still sit in its receive buffer.
+
+---
+
+## 3. Sliding Windows, `BDP`, and Packet Loss Under `tcpflowy`
+
+### 3.1 Flow Control (`rwnd`), Window Scaling (`RFC 7323`) & `BDP`
+
+If `tcp-client` stopped after every `1,448`-byte packet on **Lab 05**'s `160 ms` RTT transcontinental link (`80 ms` each way) to wait for an `ACK`, it could send at most `1,448 B / 0.160 s ≈ 9 KB/s`—wasting `99.9%` of a Gigabit fiber!
+
+To keep a long fat pipe full, the number of unacknowledged bytes allowed in flight at once must equal at least the link's **Bandwidth-Delay Product (`BDP`)**:
+
+```text
+  BDP = Bandwidth × RTT
+```
+
+On a `100 Mbps` link with `160 ms` RTT, `BDP = 12.5 MB/s × 0.160 s = 2,000,000 bytes` (`~2 MB` in flight)! Yet look back at the TCP header in `<PacketXRay />`: the `Window Size` field is only **16 bits wide** (`max = 65,535` bytes = `64 KB`)! **RFC 7323 (`Window Scaling`)** rescues high-speed networking by negotiating a bit-shift factor `WS` (`0..14`) inside the `SYN`: with **`WS = 7`**, every subsequent `Window` advertisement is multiplied by `2⁷ = 128`, expanding the max receive window up to **`1 GiB`**!
+
+Always distinguish TCP's **two windows**—the sender transmits `min(rwnd, cwnd)`:
+1. **Receive Window (`rwnd` — Flow Control)**: Advertised explicitly in every TCP header by the receiver to protect its own socket RAM. If a slow Python app stops calling `recv()`, `rwnd` shrinks down to **`0` (`TCP ZeroWindow`)**, pausing the sender cleanly until the app drains the buffer (`TCP WindowUpdate`)!
+2. **Congestion Window (`cwnd` — Congestion Control)**: Computed *silently* inside the sender's kernel (`Exponential Slow Start` → `Congestion Avoidance` in **CUBIC**, **NewReno**, or **BBR**) to probe how much capacity intermediate routers have before queues overflow!
+
+### 3.2 Anatomy of a `5%` Loss Event on `link-lossy-wan` (`Lab 05`)
+
+Now trace what **Etherloom's integrated `tcpflowy` dissector** reveals when you stream `128 KB` across **`link-lossy-wan`** (`80 ms` latency + `5%` packet loss):
+
+```text
+  tcp-client (10.50.0.10)            link-lossy-wan (80ms, 5% loss)            tcp-server (10.50.0.20)
+        │                                                                            │
+        │ ── [PSH,ACK] Seq=1    Len=1448 ──────✕  DROPPED BY 5% WIRE IMPAIRMENT!     │
+        │ ── [PSH,ACK] Seq=1449 Len=1448 ───────────────────────────────────────────▶│ [Hole at 1..1448! Buffers 1449..2896]
+        │ ◀─ [ACK]     Ack=1 (Dup ACK #1 • SACK=1449-2897) ──────────────────────────┤ "Still waiting for byte 1!"
+        │ ── [PSH,ACK] Seq=2897 Len=1448 ───────────────────────────────────────────▶│
+        │ ◀─ [ACK]     Ack=1 (Dup ACK #2 • SACK=1449-4345) ──────────────────────────┤
+        │ ── [PSH,ACK] Seq=4345 Len=1448 ───────────────────────────────────────────▶│
+        │ ◀─ [ACK]     Ack=1 (Dup ACK #3 • SACK=1449-5793) ──────────────────────────┤
+  [3× Dup ACK == FAST RETRANSMIT! Halves cwnd & resends Seq=1 immediately!]          │
+        │ ══ [RETRANS] Seq=1    Len=1448 ═══════════════════════════════════════════▶│ [Gap filled! Delivers 1..5792 to app!]
+        │ ◀─ [ACK]     Ack=5793 (Cumulative jump!) ──────────────────────────────────┤
+```
+
+Look at why **Fast Retransmit + Selective Acknowledgment (`SACK`, RFC 2018)** is so smart:
+- Because `Seq=1` vanished while `Seq=1449`, `2897`, and `4345` arrived intact, `tcp-server` cannot advance its cumulative `Ack` past `1`—so for *each* out-of-order segment arriving after the hole, it immediately fires a **Duplicate `ACK = 1`** carrying a `SACK` option listing which later blocks it already holds safely in RAM!
+- Upon seeing **3 Duplicate ACKs**, `tcp-client` doesn't wait a full second for a Retransmission Timeout (`RTO`)—it immediately resends *only* the missing `Seq=1..1448` hole (**Fast Retransmit**) and cuts `cwnd` (`×0.7` in CUBIC, `×0.5` in Reno).
+- However, every loss event still slashes `cwnd`, governed by the famous **Mathis Throughput Equation**:
+
+```text
+  BW_max ≤ MSS / (RTT × √p)
+```
+
+At `RTT = 0.160 s` and `p = 0.05` (`5%` loss), even an infinitely fast NIC is mathematically throttled to roughly `1,448 B / (0.160 × √0.05) ≈ 40 KB/s` (`~320 Kbps`)! And at `15%` loss, retransmitted packets themselves get dropped, forcing **RTO Exponential Backoff** (`RTO` doubles `0.4s → 0.8s → 1.6s → 3.2s` of dead wire silence)!
+
+<UnderTheHood title="Congestion Control Philosophy: Loss-Based (NewReno / CUBIC) vs. Model-Based (BBR)" tag="Linux & BSD TCP Stacks">
+Classic congestion algorithms—**NewReno** (default on OpenBSD) and **CUBIC** (default on Linux and FreeBSD 14+)—use **packet loss** as their primary signal of congestion, steadily growing `cwnd` until a router buffer overflows ( causing *"bufferbloat"* latency spikes) or slashing throughput unnecessarily on slightly lossy wireless/WAN links!
+
+Google's **BBR (*Bottleneck Bandwidth and Round-trip propagation time*)** flips that model on its head: instead of filling queues until packets drop, BBR continuously measures the actual delivery rate (`BtlBw`) and minimum propagation `RTT`, pacing packets smoothly right at the bottleneck capacity even across links with `1–5%` random packet loss!
+</UnderTheHood>
+
+---
+
+## 4. Side-by-Side Multi-OS CLI: Inspecting Live TCP State & `cwnd` Across Linux & BSD
+
+When diagnosing slow transfers in production, you don't have to guess what `cwnd`, `RTT`, or retransmissions are doing—ask the kernel socket table directly!
+
+### 4.1 Linux (`ss -ti` & `sysctl`)
+
+```sh os="Linux (Alpine / Debian)" title="Inspect live per-socket cwnd, RTT, MSS, and retransmit counters on Linux"
+# -t = TCP, -i = internal kernel TCP metrics (cwnd, rtt, wscale, retrans!)
+ss -tni
+sysctl net.ipv4.tcp_congestion_control net.ipv4.tcp_window_scaling net.ipv4.tcp_sack
+```
+
+```text
+State   Recv-Q  Send-Q   Local Address:Port    Peer Address:Port
+ESTAB   0       36200    10.50.0.10:54112      10.50.0.20:9090
+	 cubic wscale:7,7 rto:364 rtt:161.4/2.1 mss:1448 cwnd:10 bytes_retrans:5792
+```
+
+### 4.2 FreeBSD, OpenBSD & NetBSD Socket & TCP Telemetry
+
+```sh os="FreeBSD / OpenBSD / NetBSD" title="Inspect active TCP states, congestion modules, and retransmission counters on BSD"
+# FreeBSD: list TCP sockets + inspect active congestion control algorithm (cubic / newreno)
+sockstat -4c
+sysctl net.inet.tcp.cc.algorithm net.inet.tcp.rfc1323
+netstat -sp tcp | grep -E "data packets|retransmit|duplicate ack"
+
+# OpenBSD: inspect TCP send/recv queues, state machine, and RFC 1323/7323 scaling
+netstat -na -f inet -p tcp
+sysctl net.inet.tcp.rfc1323 net.inet.tcp.sack
+netstat -s -p tcp | grep -E "retransmit|completely duplicate|out-of-order"
+
+# NetBSD: inspect TCP sockets & congestion control (newreno / cubic)
+sockstat -4 -c
+sysctl net.inet.tcp.congctl.selected
+```
+
+---
+
+## 5. Hands-On Etherloom Wire Exercise: Visual Dissection in `tcpflowy`
+
+Launch **Lab 05** inside Etherloom—where `link-lossy-wan` comes pre-impaired with **`80 ms` one-way latency (`160 ms` RTT)** and **`5%` packet loss**—to step through every single event visually in **`tcpflowy`**:
+
+<EtherloomLabCard labId="lab-05-tcp-dissection" />
+
+### Verify It Yourself on the Wire
+
+1. **Measure the `160 ms` RTT**: Boot `tcp-client` (`10.50.0.10/24`) and `tcp-server` (`10.50.0.20/24`), and run `ping -c 5 10.50.0.20` to confirm the `160 ms` round-trip baseline.
+2. **Stream `128 KB` & Dissect in `tcpflowy`**: Start **Record `.pcap`** on **`link-lossy-wan`**, transfer `128 KB` over TCP port `9090` (`Step 2`), and click **Stop & Dissect with `tcpflowy`**.
+3. **Read the Sequence Timeline Ladder**:
+   - Verify the 3-way handshake (`Seq=0 → SYN,ACK Ack=1 → ACK Seq=1`) and scaled `Win=` values.
+   - Locate crimson **`OUT-OF-ORDER`** and **`RETRANS`** pills, and look directly above each `RETRANS` to count the **`Duplicate ACK`** segments holding `Ack=` steady at the missing byte offset!
+   - Check the **Stream Payload & DPI** tab to confirm all `131,072` bytes reassembled cleanly with `0` corrupted bytes!
+4. **Prove Mathis Collapse Live**: Drag the **Packet Loss** slider on `link-lossy-wan` first to **`0%`**, then to **`15%`**, repeating the `128 KB` transfer each time—comparing flow duration and RTO backoff gaps side by side in `tcpflowy`!
+
+Congratulations on completing **Track 02 (`Core Network Engineering`)**! You can now design CIDR subnets in binary, build multi-OS Linux/BSD routers, segment switches with `802.1Q` VLAN trunks, trace kernel NAT states, and diagnose impaired TCP streams under a microscope. In **Track 03 (`Systems, Firewalls & Internet Protocols`)**, we step into enterprise stateful firewalls (`OpenBSD pf`), sub-second HA clusters (`CARP + pfsync`), multi-vendor `eBGP` (`MikroTik CHR ↔ OpenBSD`), `WireGuard` cryptography, and distributed Plan 9 `/net` stacks!

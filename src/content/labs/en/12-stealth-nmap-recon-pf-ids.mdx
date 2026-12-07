@@ -1,0 +1,89 @@
+---
+title: "TCP Flag Normalization, pflog0 Telemetry & Connection Rate Limiting"
+subtitle: "Enforce strict RFC 9293 TCP flag transitions (flags S/SA), normalize IPv4 fragments via pf scrub, inspect binary pflog0 alerts, and auto-quarantine bursts into <scanners>."
+labId: "12-stealth-nmap-recon-pf-ids"
+number: 12
+difficulty: "Intermediate"
+estimatedMinutes: 30
+---
+
+## Node & Interface Addressing Table
+
+| Node | Guest OS | Interfaces | Hardware MAC | IPv4 / Role |
+| :--- | :--- | :--- | :--- | :--- |
+| `recon-box` (`node-recon-box`) | Debian Linux | `eth0` | `52:54:00:c0:01:50` | `203.0.113.50/24` (External Diagnostic Host) |
+| `pf-sensor` (`node-pf-sensor`) | OpenBSD (`scrub` + `pflog0`) | `vio0` / `vio1` | `..:01:01` / `..:02:01` | `203.0.113.1/24` ↔ `10.120.1.1/24` |
+| `app-target` (`node-app-target`) | Alpine Linux | `eth0` | `52:54:00:c0:02:10` | `10.120.1.10/24` (`:80` Open, `:8080` Closed) |
+
+---
+
+## Step-by-Step Console Walkthrough
+
+### Step 1: Configure External Host, `pf-sensor`, and `app-target`
+
+```sh node=node-pf-sensor title="Configure OpenBSD pf-sensor interfaces & forwarding"
+ifconfig vio0 inet 203.0.113.1 netmask 255.255.255.0 up
+ifconfig vio1 inet 10.120.1.1 netmask 255.255.255.0 up
+sysctl net.inet.ip.forwarding=1
+```
+
+```sh node=node-app-target title="Configure app-target (10.120.1.10/24) & :80 HTTP service"
+ip addr flush dev eth0
+ip addr add 10.120.1.10/24 dev eth0
+ip link set eth0 up
+ip route replace default via 10.120.1.1
+sh -c 'while true; do printf "HTTP/1.1 200 OK\r\nContent-Length: 16\r\n\r\nAPP_TARGET_80_OK" | nc -l -p 80; done' &
+```
+
+```sh node=node-recon-box title="Configure external diagnostic host (203.0.113.50/24)"
+ip addr flush dev eth0
+ip addr add 203.0.113.50/24 dev eth0
+ip link set eth0 up
+ip route replace default via 203.0.113.1
+```
+
+### Step 2: Load `pf scrub`, Strict `flags S/SA`, and `<scanners>` Quarantine
+
+```sh node=node-pf-sensor title="Load scrub + dynamic <scanners> rate-limit policy on pf-sensor"
+cat << 'EOF' > /etc/pf.conf
+ext_if = "vio0"
+dmz_if = "vio1"
+app_srv = "10.120.1.10"
+
+table <scanners> persist
+set skip on lo
+set block-policy drop
+match in all scrub (no-df random-id min-ttl 64 reassemble tcp)
+
+block log all
+block in quick on $ext_if from <scanners> to any
+
+pass in on $ext_if inet proto tcp from any to $app_srv port 80 \
+    flags S/SA keep state \
+    (max-src-conn 20, max-src-conn-rate 8/5, overload <scanners> flush global)
+pass out on $dmz_if inet proto tcp from any to $app_srv port 80
+EOF
+pfctl -nf /etc/pf.conf && pfctl -f /etc/pf.conf && pfctl -e
+```
+
+### Step 3: Monitor `pflog0` & Verify Dynamic Rate Quarantine
+
+```sh node=node-pf-sensor title="Stream live blocked-packet telemetry on pflog0"
+tcpdump -n -e -ttt -c 5 -i pflog0 &
+```
+
+```sh node=node-recon-box title="Test allowed :80 vs blocked :8080, then trigger 8/5 rate quarantine"
+printf "GET / HTTP/1.1\r\nHost: 10.120.1.10\r\n\r\n" | nc -w 1 10.120.1.10 80
+nc -zv -w 1 10.120.1.10 8080 || true
+sh -c 'i=1; while [ $i -le 10 ]; do nc -z -w 1 10.120.1.10 80 2>/dev/null || true; i=$((i+1)); done'
+```
+
+```sh node=node-pf-sensor title="Confirm 203.0.113.50 was automatically quarantined into <scanners>"
+pfctl -t scanners -T show
+```
+
+---
+
+## What to Look For in Wireshark & `tcpflowy`
+- **Wireshark Display Filters**: `tcp.flags == 0x029` (`Xmas`), `tcp.flags == 0x000` (`NULL`), and `tcp.flags.syn == 1 && tcp.flags.ack == 0`.
+- **DMZ Isolation & Auto-Ban**: `link-pf-target` sees **zero** blocked port probes; once `203.0.113.50` exceeds `8` connections in `5s`, `pfctl -t scanners -T show` lists `203.0.113.50` and `tcpflowy` exports ready-to-use BPF/Suricata rules!

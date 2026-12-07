@@ -1,0 +1,79 @@
+---
+title: "IP Subnetting & Static Routing From Scratch"
+subtitle: "Bridge two isolated /24 broadcast domains with a dual-homed router, fix asymmetric return routes, and verify L2 MAC rewrites & IPv4 TTL decrements."
+labId: "02-ip-subnetting-static-routing"
+number: 2
+difficulty: "Beginner"
+estimatedMinutes: 25
+---
+
+## Node & Interface Addressing Table
+
+| Node | Guest OS *(Multi-OS Compatible)* | Interface | Hardware MAC | IPv4 / Subnet Role |
+| :--- | :--- | :--- | :--- | :--- |
+| `host-a` (`node-host-a`) | Alpine Linux (`aarch64` HVF) | `eth0` | `52:54:00:20:01:10` | `10.10.1.10/24` (gw `10.10.1.1`) |
+| `rtr-1` (`node-rtr1`) | Alpine Linux *(or FreeBSD `vtnet0`/`1` / NetBSD `vioif0`/`1`)* | `eth0` / `eth1` | `..:01:01` / `..:02:01` | `10.10.1.1/24` ↔ `10.10.2.1/24` |
+| `host-b` (`node-host-b`) | Alpine Linux (`aarch64` HVF) | `eth0` | `52:54:00:20:02:20` | `10.10.2.20/24` (gw `10.10.2.1`) |
+
+---
+
+## Step-by-Step Console Walkthrough
+
+### Step 1: Configure Both `/24` Subnets & Observe Unrouted Failure
+Boot `host-a`, `rtr-1`, and `host-b`, configure their connected `/24` addresses, and confirm `ping -c 1 10.10.2.20` immediately returns `Network is unreachable` before adding routes:
+
+```sh node=node-host-a title="Configure host-a (10.10.1.10/24)"
+ip addr flush dev eth0
+ip addr add 10.10.1.10/24 dev eth0
+ip link set eth0 up
+ping -c 1 10.10.2.20 || true
+```
+
+```sh node=node-rtr1 title="Configure rtr-1 (10.10.1.1/24 & 10.10.2.1/24)"
+ip addr flush dev eth0
+ip addr flush dev eth1
+ip addr add 10.10.1.1/24 dev eth0
+ip addr add 10.10.2.1/24 dev eth1
+ip link set eth0 up
+ip link set eth1 up
+```
+
+```sh node=node-host-b title="Configure host-b (10.10.2.20/24)"
+ip addr flush dev eth0
+ip addr add 10.10.2.20/24 dev eth0
+ip link set eth0 up
+```
+
+### Step 2: Enable Kernel IP Forwarding & Symmetric Return Routes
+Enable `ip_forward=1` on `rtr-1` (or `sysctl net.inet.ip.forwarding=1` if replacing `rtr-1` with **FreeBSD** `vtnet0`/`vtnet1` or **NetBSD** `vioif0`/`vioif1`!) and install static routes on **both** `host-a` and `host-b`:
+
+```sh node=node-rtr1 title="Enable IPv4 forwarding on rtr-1 (Linux iproute2 / BSD sysctl)"
+sysctl -w net.ipv4.ip_forward=1
+# FreeBSD / OpenBSD / NetBSD equivalent: sysctl net.inet.ip.forwarding=1
+```
+
+```sh node=node-host-a title="Add outbound static route on host-a"
+ip route replace 10.10.2.0/24 via 10.10.1.1
+ip route get 10.10.2.20
+```
+
+```sh node=node-host-b title="Add symmetric return route on host-b & start :8080 responder"
+ip route replace 10.10.1.0/24 via 10.10.2.1
+sh -c 'printf "HTTP/1.1 200 OK\r\nContent-Length: 23\r\n\r\nROUTED_ACROSS_SUBNETS!\n" | nc -l -p 8080 &'
+```
+
+### Step 3: Dual-Wire `TTL=1` & HTTP Verification
+Start **Record `.pcap`** on **both** `link-lan1` and `link-lan2`, then trigger an `ICMP Time Exceeded` reply (`-t 1`) followed by a full HTTP GET:
+
+```sh node=node-host-a title="Test TTL=1 expiration & routed HTTP stream"
+ping -c 1 -t 1 10.10.2.20 || true
+sh -c 'printf "GET /check HTTP/1.1\r\nHost: 10.10.2.20\r\n\r\n" | nc -w 1 10.10.2.20 8080'
+```
+
+---
+
+## What to Look For in Wireshark & `tcpflowy`
+- **Wireshark Display Filters**: `icmp.type == 11` (`Time Exceeded in Transit`) and `ip.addr == 10.10.2.20`.
+- **Dual-Wire Diff (`link-lan1` vs. `link-lan2`)**:
+  - `Source IP` (`10.10.1.10`) and `Destination IP` (`10.10.2.20`) stay **100% identical** across both wires.
+  - Ethernet `Src MAC` / `Dst MAC` completely flip (`..:01:10 → ..:01:01` on `link-lan1` becomes `..:02:01 → ..:02:20` on `link-lan2`), **`IPv4 TTL` drops `64 → 63`**, and the IPv4 Header Checksum updates!

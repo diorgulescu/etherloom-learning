@@ -1,0 +1,206 @@
+---
+title: "Criptografie pe fir — Tuneluri WireGuard punct-la-punct și site-to-site"
+subtitle: "De ce VPN-urile clasice s-au complicat inutil, cum leagă Cryptokey Routing prefixele IP de cheile Curve25519, inițierea Noise_IKpsk2 într-un singur RTT pe UDP, calculul exact al MTU-ului de 1420 octeți și puntea criptată Linux ↔ OpenBSD."
+track: "03-systems-and-routing"
+chapterOrder: 4
+difficulty: "Intermediate"
+estimatedMinutes: 28
+linkedLabId: "02-ip-subnetting-static-routing"
+---
+
+import { PacketXRay, UnderTheHood, EtherloomLabCard } from '../../../../components/interactive';
+
+## 1. De ce protocoalele VPN clasice au ajuns muzee de `400.000` de linii de cod
+
+Să presupunem că administrezi două sedii tehnice — **Sediul A (`10.10.1.0/24`)** în București pe Linux și **Sediul B (`10.10.2.0/24`)** în Frankfurt pe OpenBSD — separate de Internetul public. Vrei ca stațiile din `10.10.1.0/24` să comunice direct cu serverele din `10.10.2.0/24` cu confidențialitate totală și garanția criptografică că niciun octet nu a fost interceptat sau modificat pe traseu.
+
+Timp de douăzeci de ani, inginerii au avut la dispoziție doar două opțiuni greoaie:
+1. **IPsec (`IKEv1` / `IKEv2` + `ESP`)**: O familie stufoasă de zeci de standarde RFC în care cele două capete negociază prin multiple schimburi ce cifru, ce funcție hash, ce grup Diffie-Hellman și ce lanț de certificate ASN.1 X.509 să folosească (`Phase 1` + `Phase 2`). Mai rău, politicile clasice XFRM interceptau pachetele invizibil în interiorul stivei IP, fără o interfață virtuală clară în tabela de rutare!
+2. **OpenVPN**: Mult mai intuitiv la rutare (expune o interfață `tun0`), dar bazat pe un demon de peste `100.000` de linii de cod în spațiul utilizator cuplat cu întregul OpenSSL/TLS — copiind fiecare pachet din kernel în spațiul utilizator pentru criptare și apoi înapoi în kernel pentru transmisie!
+
+În 2015, criptograful și dezvoltatorul de kernel **Jason A. Donenfeld** a pus o întrebare radicală: *Cum ar fi dacă un VPN ar funcționa la fel de simplu ca `~/.ssh/authorized_keys` combinat cu o placă de rețea virtuală obișnuită (`wg0`), scris în mai puțin de `4.000` de linii de cod auditabil în kernel?*
+
+**WireGuard** a eliminat complet negocierea cifrurilor, autoritățile de certificare X.509 și conexiunile permanente, înlocuindu-le cu trei principii elegante:
+1. **O singură suită criptografică modernă, fixă**: Zero negocieri — fiecare nod WireGuard folosește **`Curve25519`** (schimb de chei ECDH), **`ChaCha20-Poly1305`** (criptare autentificată AEAD), **`BLAKE2s`**, **`SipHash-2-4`** și **`HKDF`**. Nu există algoritmi vechi la care un atacator să poată forța o retrogradare (`downgrade`)!
+2. **O simplă interfață de Nivel 3 (`wg0`)**: Creezi interfața `wg0`, îi asociezi o cheie privată pe 32 de octeți și dirijezi subrețelele prin ea cu utilitarele standard `ip route` sau `ifconfig` — atât în **Linux** (`net/wireguard`), cât și nativ în kernelul **OpenBSD** (**`wg(4)`**, integrat încă din OpenBSD 6.8!) sau **FreeBSD** (`if_wg`).
+3. **`Cryptokey Routing` (rutare prin chei criptografice)**: Fiecare partener (`peer`) configurat pe `wg0` leagă direct o **cheie publică `Curve25519` de 32 de octeți** de o listă **`AllowedIPs`**, unificând tabela de rutare și lista ACL anti-falsificare într-o singură structură!
+
+### Ce vei demonstra direct pe fir
+- Cum funcționează **`Cryptokey Routing` (`AllowedIPs`)** în *ambele* sensuri: selecția rutei la ieșire **și** validarea criptografică a adresei IP sursă la intrare.
+- Anatomia pe fir a inițierii **`Noise_IKpsk2` într-un singur RTT** (`148B` Initiation → `92B` Response) și a pachetelor de date `Type 4` peste **`UDP/51820`**.
+- De ce MTU-ul implicit al unei interfețe WireGuard este **`1420` octeți** (`1500 − 40 − 8 − 32`), cum îl demonstrezi cu `ping` (`DF=1`) și cum previne ajustarea **`TCP MSS` (`1380`)** blocarea conexiunilor TLS/Git.
+- Cum construiești o punte criptată **Site-to-Site între Linux și OpenBSD** în Etherloom și verifici în Wireshark dispariția completă a adreselor private `10.10.x.x` pe firul extern.
+
+---
+
+## 2. Mecanica protocolului: `Cryptokey Routing`, `Noise_IKpsk2` și calculul MTU `1420`
+
+### 2.1 `Cryptokey Routing`: de ce `AllowedIPs` este simultan rutare și `firewall`
+
+Urmărește traseul unui pachet atunci când **`host-a` (`10.10.1.10`)** trimite un `ping` către **`host-b` (`10.10.2.20`)** printr-un tunel Site-to-Site între **Linux `gw-a`** (`203.0.113.10`) și **OpenBSD `gw-b`** (`198.51.100.20`):
+
+```text
+   LAN Sediul A (10.10.1.0/24)   gw-a (Linux wg0)       WAN Public (UDP/51820)         gw-b (OpenBSD wg0)     LAN Sediul B (10.10.2.0/24)
+  ┌────────────┐               ┌──────────────────┐                                  ┌──────────────────┐               ┌────────────┐
+  │   host-a   │──În clar─────▶│ eth0: 10.10.1.1  │═══ Text cifrat ChaCha20-Poly1305═▶│ vio1:198.51...20 │──În clar─────▶│   host-b   │
+  │10.10.1.10  │  Src: .1.10   │ wg0 : 10.99.0.1  │    Ext: 203.0.113.10:51820       │ wg0 : 10.99.0.2  │  Src: .1.10   │10.10.2.20  │
+  └────────────┘  Dst: .2.20   │ eth1: 203.0...10 │      -> 198.51.100.20:51820      │ vio0: 10.10.2.1  │  Dst: .2.20   └────────────┘
+                               └──────────────────┘    [Antetul IP intern 100% opac!]└──────────────────┘
+                               Cheie Peer B: K_pub_B                                 Cheie Peer A: K_pub_A
+                               AllowedIPs: 10.10.2.0/24,                             AllowedIPs: 10.10.1.0/24,
+                                           10.99.0.2/32                                          10.99.0.1/32
+```
+
+În interiorul interfeței `wg0`, **`Cryptokey Routing`** impune o regulă bidirecțională strictă:
+1. **La ieșire (`tx` pe `gw-a:wg0`)**:
+   - Tabela de rutare a kernelului Linux vede `10.10.2.0/24 dev wg0` și predă pachetul IPv4 în clar (`10.10.1.10 → 10.10.2.20`) driverului `wg0`.
+   - `wg0` caută destinația `10.10.2.20` în arborele `AllowedIPs`, găsește potrivirea `10.10.2.0/24 → K_pub_B`, criptează întregul pachet IP intern cu cheia de sesiune `ChaCha20-Poly1305` a lui `K_pub_B`, îl împachetează într-o datagramă exterioară **`UDP` (`203.0.113.10:51820 → 198.51.100.20:51820`)** și îl expediază pe WAN!
+2. **La intrare (`rx` pe `gw-b:wg0` — protecție criptografică anti-spoofing)**:
+   - `gw-b` primește pachetul `UDP/51820`, verifică **eticheta de autentificare `Poly1305` de 16 octeți** (aruncând pe loc orice pachet modificat sau neautentic!) și decriptează pachetul IPv4 intern asociat cheii `K_pub_A`.
+   - **A doua verificare decisivă**: Înainte să accepte pachetul decriptat (`Src = 10.10.1.10`), `gw-b` verifică invers în tabela `AllowedIPs`: *„Aparține adresa `10.10.1.10` prefixelor autorizate pentru cheia `K_pub_A`?”* Da (`10.10.1.0/24`)! Dacă un al treilea partener compromis (`AllowedIPs = 10.10.3.0/24`) ar încerca să injecteze în tunel un pachet falsificat cu `Src IP = 10.10.1.10`, `wg0` l-ar **bloca instantaneu**!
+
+### 2.2 Inițierea la cerere într-un singur RTT (`Noise_IKpsk2`) și mobilitatea (`Roaming`)
+
+Dacă ridici interfața `wg0` pe ambele routere și pornești Wireshark pe WAN **înainte de a trimite vreun pachet**, ce vezi pe fir? **Absolut niciun pachet!**
+
+WireGuard este complet tăcut când nu are date de transmis — cheile de sesiune sunt negociate **strict la cerere** în milisecunda în care un pachet intră în `wg0`:
+
+| Tip mesaj WireGuard | Payload UDP exact | Rolul exact pe fir |
+| :--- | :--- | :--- |
+| **`Type 1` (`Initiation`)** | **`148 octeți`** | Inițiatorul trimite o cheie efemeră `Curve25519` nouă + cheia sa statică criptată + marcajul temporal monoton `TAI64N` (`12B`) + semnăturile `mac1`/`mac2`. |
+| **`Type 2` (`Response`)** | **`92 octeți`** | Receptorul răspunde **într-un singur RTT** cu propria cheie efemeră `Curve25519`. Ambele capete derivă prin `HKDF` cheile simetrice `ChaCha20-Poly1305`! |
+| **`Type 3` (`Cookie Reply`)** | **`64 octeți`** | Trimis *doar* sub atac DoS intens, cerând clientului să își dovedească adresa IP prin `mac2` înainte de calculele pe curbe eliptice. |
+| **`Type 4` (`Transport Data`)** | **`32 octeți` + IP intern** | `4B Tip(4)` + `4B Receiver Index` + `8B Contor Nonce pe 64 biți` + `Pachetul IPv4/IPv6 intern criptat` + `16B Etichetă Poly1305`. |
+
+Iar **mobilitatea fără întreruperi (`roaming`)** rezultă gratuit din acest design: de fiecare dată când `gw-b` validează criptografic un pachet `Type 1` sau `Type 4` de la `K_pub_A`, actualizează automat în memorie `Endpoint`-ul exterior (`IP:Port`) al partenerului! De aceea poți trece cu laptopul de pe Wi-Fi-ul de birou pe hotspot-ul 5G al telefonului fără ca sesiunea SSH prin WireGuard să se întrerupă!
+
+### 2.3 Calculul exact al MTU-ului (`1420` octeți) și ajustarea `TCP MSS` (`1380`)
+
+Orice inginer întâlnește la un moment dat simptomul clasic al tunelurilor prost calibrate: *„Comanda `ping` prin `wg0` răspunde în `0,4 ms`, `ssh` afișează promptul, dar când rulez `git clone` sau accesez o pagină HTTPS conexiunea îngheață complet!”*
+
+Apasă pe **`Lungime totală pachet`** (`ipv4_totlen`) și pe **`Fanioane (`DF = 1`)`** (`ipv4_flags_frag`) în `<PacketXRay />` de mai jos și urmărește scăderea exactă pe octeți:
+
+<PacketXRay protocol="ipv4" defaultField="ipv4_totlen" />
+
+Când un pachet `Type 4` iese pe placa fizică WAN (`eth1` / `vio1`, cu **MTU standard = `1500` octeți**), în acei `1500` de octeți trebuie să încapă **toate** antetele de încapsulare:
+
+```text
+  Limita payload-ului Ethernet pe placa WAN fizică   1500 octeți
+  − Antetul IP exterior (20B pe IPv4; 40B pe IPv6)  −  40 octeți  (acoperă dual-stack IPv6!)
+  − Antetul UDP exterior (Porturi + Lungime + Sumă) −   8 octeți
+  − Antetul WireGuard Type 4 (Tip + Index + Contor) −  16 octeți
+  − Eticheta criptografică Poly1305 (AEAD Tag)      −  16 octeți
+  ──────────────────────────────────────────────────────────────
+  MTU-ul sigur implicit pentru interfața wg0        = 1420 octeți! (1440 doar pe WAN IPv4)
+  TCP MSS optim prin wg0 (1420 − 20B IP − 20B TCP)  = 1380 octeți! (1360 pentru IPv6 intern)
+```
+
+De ce îngheață transferurile mari dacă lipsește `MSS clamping`?
+1. Stațiile `host-a` și `host-b` au plăci locale `eth0` cu `MTU = 1500`, deci în timpul `SYN` / `SYN,ACK` își anunță reciproc **`MSS = 1460`**.
+2. Comenzile scurte în SSH (`80` octeți) trec fără probleme. Însă primul segment TLS plin (`1500` octeți, cu bitul **`DF = 1`**) depășește limita de `1420` octeți a tunelului `wg0`!
+3. Dacă un firewall de pe parcurs blochează din greșeală mesajele ICMP `Fragmentation Needed` (**gaură neagră PMTUD**), emițătorul nu află niciodată că trebuie să micșoreze segmentele! Soluția de producție este adăugarea regulii de **`TCP MSS clamping` la `1380`** pe routerul tunelului (`max-mss 1380` în OpenBSD `pf` / `maxseg size set rt mtu` în Linux `nftables`), care ajustează opțiunea `MSS` direct în pachetele `SYN`!
+
+---
+
+## 3. Sub capotă: invizibilitate la scanare și rotirea cheilor la 180 de secunde
+
+<UnderTheHood title="Invizibil pentru Nmap: de ce WireGuard nu răspunde niciodată sondelor UDP neautentificate și rotește cheile la 180s" tag="Noise_IKpsk2 & Kernel wg(4)">
+Dacă scanezi un server OpenVPN sau IPsec cu `nmap -sU`, serverul îți răspunde cu un pachet de negociere TLS/IKE — anunțându-și prezența în tot Internetul.
+
+Dacă rulezi `nmap -sU -p 51820` către un server **WireGuard**, scanerul nu primește **niciun octet înapoi**! De ce?
+1. **Dovada cunoașterii cheii publice prin `mac1`**: Ultimii `32` de octeți ai oricărui pachet `Type 1` (`148B`) conțin `mac1 = BLAKE2s(HASH("mac1----" || Cheie_Publică_Server), Pachet)`. Dacă scanerul **nu cunoaște deja cheia ta publică Curve25519 pe 32 de octeți**, verificarea `mac1` pică în câteva microsecunde, iar kernelul aruncă datagrama în **tăcere absolută** — zero răspunsuri UDP și zero erori ICMP!
+2. **Protecție anti-replay fără memorie alocată per client (`TAI64N`)**: Inițiatorul criptează în `Type 1` o ștampilă de timp monotonă **`TAI64N`** cu rezoluție de nanosecundă (`12 octeți`). Serverul reține doar *ultimul* `TAI64N` valid pentru fiecare partener configurat și ignoră orice pachet `Type 1` retrimis cu o valoare mai veche sau egală!
+3. **Confidențialitate înainte (`Perfect Forward Secrecy` — `PFS`)**: Datele tale nu sunt criptate niciodată direct cu cheia statică din fișierul de configurare! La fiecare **`120–180` de secunde** (`REKEY_AFTER_TIME`), WireGuard efectuează automat în fundal un nou schimb efemer `Curve25519` și șterge vechile chei de sesiune din memoria RAM a kernelului!
+</UnderTheHood>
+
+---
+
+## 4. Configurații reale Site-to-Site: Linux (`wg0`) ↔ OpenBSD nativ (`wg(4)`)
+
+Hai să interconectăm **Sediul A (`gw-linux`, `10.10.1.0/24`, WAN `203.0.113.10`)** cu **Sediul B (`gw-openbsd`, `10.10.2.0/24`, WAN `198.51.100.20`)** folosind implementările din kernel pe ambele sisteme!
+
+### 4.1 Generarea cheilor și configurarea Sediului A în Linux (`iproute2` + `wg` + `nftables`)
+
+```sh os="Linux (Gateway Sediul A — Debian / Alpine)" title="Generare chei Curve25519 și ridicare tunel Site-to-Site wg0 în Linux"
+# 1. Generează perechea de chei pe 32 octeți (umask 077 protejează cheia privată!)
+umask 077
+wg genkey | tee /etc/wireguard/site-a.key | wg pubkey > /etc/wireguard/site-a.pub
+cat /etc/wireguard/site-a.pub
+# Cheia publică a Sediului A (se copiază în wgpeer pe OpenBSD!)
+
+# 2. Creează interfața wg0 în kernel cu IP-ul de tunel /30 și MTU 1420
+ip link add dev wg0 type wireguard
+ip addr add 10.99.0.1/30 dev wg0
+ip link set mtu 1420 dev wg0
+
+# 3. Configurează cheia locală, cheia publică OpenBSD și prefixele AllowedIPs
+wg set wg0 \
+    listen-port 51820 \
+    private-key /etc/wireguard/site-a.key \
+    peer "<CHEIE_PUBLICA_OPENBSD_BASE64>" \
+    endpoint 198.51.100.20:51820 \
+    allowed-ips 10.99.0.2/32,10.10.2.0/24 \
+    persistent-keepalive 25
+
+ip link set up dev wg0
+ip route replace 10.10.2.0/24 dev wg0
+sysctl -w net.ipv4.ip_forward=1
+
+# 4. Ajustare automată TCP MSS la MTU-ul rutei (1380B) în nftables
+nft add table inet mangle
+nft 'add chain inet mangle forward { type filter hook forward priority mangle; tcp flags syn / syn,rst tcp option maxseg size set rt mtu; }'
+
+# Verifică ultimul handshake, endpoint-ul și traficul criptat:
+wg show wg0
+```
+
+### 4.2 Configurarea Sediului B în OpenBSD (`wg(4)` integrat nativ în `ifconfig`!)
+
+Unul dintre marile avantaje ale OpenBSD este că driverul **`wg(4)` este inclus direct în kernelul de bază și în comanda `ifconfig`** — nu ai nevoie de niciun pachet extern! Generezi cheia privată în Base64 cu `openssl`, ridici `wg0` și adaugi `max-mss 1380` în `/etc/pf.conf`:
+
+```sh os="OpenBSD (Gateway Sediul B — Kernel wg0 nativ)" title="Configurare wg0 nativ în kernel + ajustare MSS în OpenBSD pf"
+# 1. Generează cheia privată de 32 octeți în format Base64 cu utilitarul de bază OpenSSL
+WG_PRIV=$(openssl rand -base64 32)
+
+# 2. Creează interfața wg0 pe portul 51820 cu MTU 1420
+ifconfig wg0 create wgport 51820 wgkey "$WG_PRIV"
+ifconfig wg0 inet 10.99.0.2/30 mtu 1420 up
+
+# Afișează cheia publică derivată automat (`wgpubkey`) pentru a o copia pe Linux!
+ifconfig wg0 | grep wgpubkey
+
+# Înregistrează Sediul A (Linux) și prefixele sale Cryptokey Routing (`wgaip`)
+ifconfig wg0 wgpeer "<CHEIE_PUBLICA_LINUX_BASE64>" \
+    wgendpoint 203.0.113.10 51820 \
+    wgaip 10.99.0.1/32 \
+    wgaip 10.10.1.0/24 \
+    wgpka 25
+
+# Adaugă ruta spre LAN-ul din Sediul A prin wg0 și activează rutarea
+route add 10.10.1.0/24 10.99.0.1
+sysctl net.inet.ip.forwarding=1
+
+# În /etc/pf.conf: permite UDP/51820 pe WAN + ajustează TCP MSS la 1380 pe wg0!
+# pass in on vio1 inet proto udp from any to (vio1) port 51820
+# match on wg0 scrub (max-mss 1380)
+# pass on wg0 inet from { 10.10.1.0/24, 10.10.2.0/24 } to { 10.10.1.0/24, 10.10.2.0/24 }
+```
+
+*(În **FreeBSD 14+**, modulul de kernel `if_wg` se configurează similar fie cu `wg-quick up wg0`, fie direct cu `ifconfig wg0 create` + `wg set`!)*
+
+---
+
+## 5. Exercițiu practic pe fir în Etherloom: opacitatea textului cifrat și testul MTU `1420`
+
+<EtherloomLabCard labId="02-ip-subnetting-static-routing" />
+
+### Verifică singur pe fir
+1. **Transformă o legătură în clar într-o punte criptată**: Pornește de la **Laboratorul 02** (sau așază pe pânza Etherloom un gateway Debian, un gateway OpenBSD și două gazde Alpine) astfel încât subrețelele `10.10.1.0/24` și `10.10.2.0/24` să comunice prin `wg0`.
+2. **Surprinde inițierea într-un singur RTT**: Deschide **Live Wireshark** (`udp.port == 51820`) pe firul WAN de tranzit *înainte* de a trimite trafic (`persistent-keepalive 0`). Observă liniștea completă pe cablu! Trimite acum `ping -c 1 10.10.2.20` de pe `host-a`:
+   - Cadrul `#1`: payload `UDP` de exact **`148 octeți`** (`Type 1` Handshake Initiation).
+   - Cadrul `#2`: payload `UDP` de exact **`92 octeți`** (`Type 2` Handshake Response).
+   - Cadrele `#3` și `#4`: payload `UDP` de **`116 octeți`** (`32B` încapsulare WireGuard `Type 4` + `84B` pachetul ICMP intern criptat!). Verifică panoul hexazecimal: nici `10.10.1.10` (`0a 0a 01 0a`), nici `10.10.2.20` (`0a 0a 02 14`) nu mai sunt vizibile nicăieri pe cablul extern!
+3. **Demonstrează limita matematică de `1420` octeți**: Rulează de pe `gw-linux`:
+   - `ping -M do -s 1392 -c 1 10.99.0.2` (`1392` date + `8` ICMP + `20` IPv4 = **`1420` octeți** → **trece instantaneu!**)
+   - `ping -M do -s 1393 -c 1 10.99.0.2` (`1421` octeți → **respins pe loc** cu `Frag needed and DF set (mtu = 1420)`!)
+4. **Strică intenționat și diagnostichează (verifică anti-spoofing-ul `AllowedIPs`!)**: Adaugă adresa secundară `10.10.99.5/24` pe `host-a` și încearcă `ping -I 10.10.99.5 -c 1 10.10.2.20` fără a declara `10.10.99.0/24` în `wgaip` pe OpenBSD. Chiar dacă pachetul ajunge criptat pe fir, driverul `wg0` din OpenBSD îl aruncă după decriptare fiindcă sursa `10.10.99.5` nu este autorizată pentru cheia Sediului A!

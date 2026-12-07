@@ -1,0 +1,193 @@
+---
+title: "Anatomia sondelor de porturi în Wireshark vs. Firewall-uri cu stare și Suricata IDS"
+subtitle: "De ce jurnalele aplicațiilor nu văd conexiunile semi-deschise, disecția pe fir a sondelor SYN, Connect, FIN, NULL, Xmas, ACK și UDP, amprentarea stivei OS, carantina automată în OpenBSD pf (scrub + <scanners>) și reguli Suricata testate pe capturi .pcap."
+track: "04-security-and-whitehat"
+chapterOrder: 4
+difficulty: "Intermediate"
+estimatedMinutes: 30
+linkedLabId: "12-stealth-nmap-recon-pf-ids"
+---
+
+import { PacketXRay, UnderTheHood, AttackDefenseSplit, EtherloomLabCard } from '../../../../components/interactive';
+
+## 1. De ce `/var/log/nginx/access.log` rămâne complet gol
+
+Imaginează-ți un administrator de sistem care investighează o alertă de securitate: senzorul perimetral (`IDS`) tocmai a raportat că adresa externă `203.0.113.50` a verificat toate porturile TCP de pe serverul `app-target` (`10.120.1.10`). Administratorul se conectează prin SSH pe `app-target`, verifică `access.log` în Nginx, verifică `error.log` și jurnalele aplicației.
+
+**Nu apare absolut nicio linie în jurnalele aplicației.**
+
+De ce nu a înregistrat Nginx nimic? Amintește-ți granița exactă dintre **kernelul sistemului de operare** și **procesele din spațiul utilizator** din Capitolul 2.5:
+- Un serviciu (`nginx`, `sshd`, `postgres`) doarme în apelul blocant `accept()` până când kernelul **finalizează toți cei trei pași** ai inițierii TCP (`SYN → SYN,ACK → ACK`)!
+- Dacă o sondă externă trimite `SYN`, primește `SYN, ACK` (aflând astfel că portul este **DESCHIS**!) și răspunde imediat cu **`TCP RST`** în loc de `ACK`, kernelul șterge conexiunea embrionară înainte ca `accept()` să se trezească! Aplicația nu află niciodată că a fost testată.
+- Mai mult: în absența unui `firewall` cu stare, o regulă veche de peste patruzeci de ani din **`RFC 793` (`1981`)** determină stivele TCP fără filtrare să dezvăluie starea porturilor chiar și la pachete fără **niciun fanion activ (`NULL`)** sau cu **`FIN + PSH + URG` aprinse simultan (`Xmas`)**!
+
+Pentru a apăra eficient o rețea și a scrie reguli `IDS` fără alarme false, trebuie să cunoști **semnătura exactă pe octeți a fiecărui tip de sondă** — și modul în care **OpenBSD `pf`** (`flags S/SA` + `scrub` + `overload <scanners>`) le neutralizează instantaneu.
+
+### Ce vei stăpâni în acest capitol
+- De ce descoperirea gazdelor în LAN folosește **cereri ARP de Nivel 2** în loc de ICMP `ping`, precum și anatomia pe fir a sondelor **Full Connect**, **Half-Open `SYN`**, **`FIN`/`NULL`/`Xmas`**, **`ACK`** și **UDP (`ICMP Port Unreachable`)**.
+- Cum diferențiază **amprentarea pasivă și activă (`p0f` / opțiuni TCP)** un sistem Linux de OpenBSD, FreeBSD, macOS sau Windows dintr-un singur pachet `SYN`!
+- Cum normalizează **OpenBSD `pf` `scrub`** fragmentele, câmpul `IP ID` și fanioanele ilegale (`SYN+FIN`), în timp ce **`max-src-conn-rate` + `overload <scanners> flush global`** izolează automat sursele agresive.
+- Cum scrii reguli personalizate **Suricata IDS** și le validezi determinist pe fișiere `.pcap` capturate în Etherloom.
+
+---
+
+## 2. Anatomia pe fir a sondelor de recunoaștere și amprentarea stivei OS
+
+### 2.1 Cele șase profiluri clasice de sondare sub lupa Wireshark
+
+Apasă pe **`Fanioane de control TCP`** (`tcp_flags`), **`Fereastra de recepție`** (`tcp_win`) și **`Opțiuni TCP SYN`** (`tcp_opts`) în `<PacketXRay />` de mai jos:
+
+<PacketXRay protocol="tcp" defaultField="tcp_flags" />
+
+Compară exact ce circulă pe cablu — și cum răspunde o **gazdă neprotejată** față de un **`firewall` cu stare OpenBSD `pf` (`block drop`)** — pentru cele șase mecanisme clasice:
+
+| Mecanism de sondare | Antetul trimis pe fir | Gazdă neprotejată: Port **DESCHIS** | Gazdă neprotejată: Port **ÎNCHIS** | În spatele `pf` cu stare (`block drop` + `flags S/SA`) |
+| :--- | :--- | :--- | :--- | :--- |
+| **1. Descoperire în subrețea** | `ARP Request` (`0x0806`) în `/24` local; `ICMP Echo` + `TCP :443/:80` la distanță | Gazda **trebuie** să răspundă cu `ARP Reply` ca să comunice în LAN! | Răspunde tot cu `ARP Reply` dacă IP-ul este activ! | Switch-ul DAI fixează MAC-urile; `pf` filtrează L3/L4. |
+| **2. Conectare completă (`connect()`)** | `SYN` (`0x02`) → `ACK` (`0x10`) → `RST,ACK` (`0x14`) | `SYN,ACK` → `ACK` → `RST,ACK` (**4 cadre**; trezește `accept()` în jurnale!) | `RST, ACK` (`0x14`, **2 cadre**) | Porturile permise răspund; toate celelalte rămân în **tăcere totală**! |
+| **3. Sondă semi-deschisă (`SYN`)** | `SYN` brut (`0x02`), fereastră mică (`1024`), opțiuni minime | `SYN,ACK` → clientul trimite imediat `RST` (**3 cadre**, `0` jurnale în aplicație!) | `RST, ACK` (`0x14`, **2 cadre**) | Porturile nepermise nu răspund; rafalele pe porturi deschise intră în `<scanners>`! |
+| **4. `NULL` / `FIN` / `Xmas` (`RFC 793`)** | `Flags = 0x00` (`NULL`), `0x01` (`FIN`) sau `0x29` (`FIN+PSH+URG`) | **Tăcere!** (`RFC 793` ignoră pachetele fără `SYN`/`RST` pe port deschis) | **`RST, ACK`!** (`RFC 793` resetează portul închis!) | **100% neutralizat!** Pică `flags S/SA` → **tăcere uniformă pe TOATE porturile!** |
+| **5. Sondă `ACK` (mapare ACL)** | `ACK` gol (`0x10`) cu număr aleator | `RST` (dacă trece de un ACL fără stare!) | `RST` (dovedește absența urmăririi stării!) | **100% neutralizat!** `ACK`-ul fără stare este oprit pe `vio0` și scris în `pflog0`! |
+| **6. Sondă pe porturi UDP** | Datagramă `UDP` goală sau specifică DNS/NTP | Răspuns aplicație (sau **tăcere** dacă payload-ul e invalid) | **`ICMP Type 3 Code 3`** (`Port Unreachable`) | Linux limitează erorile ICMP la **`1/sec`** (`icmp_ratelimit=1000`); `pf` tace complet! |
+
+Observă două detalii fascinante din tabelul de mai sus:
+- De ce funcționau în anii '90 sondele **`FIN` (`0x01`)**, **`NULL` (`0x00`)** și **`Xmas` (`0x29`)**? Deoarece **RFC 793 (pagina 65)** cere ca un port `CLOSED` să răspundă cu `RST` la orice segment fără `RST`, în timp ce un port `LISTEN` ignoră tăcut segmentele fără `SYN`! Împotriva unui router vechi fără stare care bloca doar biții `SYN`, tăcerea trăda porturile deschise! În secunda în care activezi **OpenBSD `pf`** (`flags S/SA` implicit) sau **Linux `nftables`** (`ct state invalid drop`), toate pachetele `NULL`/`FIN`/`Xmas` sunt oprite la perimetru — porturile deschise și cele închise devin complet indistingibile!
+- Și de ce durează **18 ore** testarea tuturor celor `65.535` de porturi UDP pe o mașină Linux nefiltrată?! Deoarece parametrul `net.ipv4.icmp_ratelimit = 1000` limitează trimiterea mesajelor `ICMP Port Unreachable` la **cel mult 1 pachet pe secundă**!
+
+### 2.2 Amprentarea pasivă și activă a sistemului de operare (`p0f`)
+
+Cum poate un senzor pasiv precum **`p0f`** să identifice sistemul de operare al unui client dintr-un **singur pachet `TCP SYN`**? Fiecare kernel are valori implicite distincte în patru câmpuri:
+
+```text
+  Familie OS             IPv4 TTL inițial   Bitul DF   Fereastră SYN        Ordinea caracteristică a opțiunilor TCP SYN
+  ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  Linux (5.x / 6.x)      64                 DF = 1     64240 (44 × MSS)     MSS, SACK_PERM, TSval, NOP, WScale(7)
+  OpenBSD (7.x)          64                 DF = 0/1   16384                MSS, NOP, NOP, SACK_PERM, NOP, WScale(6), TS
+  FreeBSD / macOS        64                 DF = 1     65535                MSS, NOP, WScale(6), NOP, NOP, TSval, SACK
+  Windows 10 / 11        128                DF = 1     64240 / 65535        MSS, NOP, WScale(8), NOP, NOP, SACK_PERM
+  FreeDOS + mTCP (Lab06) 64                 DF = 0     4096                 MSS (doar 4 octeți — zero zgomot!)
+```
+
+<AttackDefenseSplit
+  title="Sonde semi-deschise și anomalii RFC 793 vs. Normalizare pf scrub, carantină și Suricata"
+  vectorTag="Recunoaștere & IDS"
+  attackTitle="Sondarea porturilor și amprentarea stivei"
+  defenseTitle="Perimetru normalizat + Carantină automată + IDS"
+>
+  <div slot="attack">
+    <ul class="list-disc pl-5 space-y-1.5">
+      <li><strong>Unghiul mort înainte de <code>accept()</code>:</strong> Secvențele <code>SYN → SYN,ACK → RST</code> identifică serviciile deschise fără a genera intrări în jurnalele aplicațiilor.</li>
+      <li><strong>Combinații atipice de fanioane:</strong> Pachetele <code>NULL (0x00)</code>, <code>FIN (0x01)</code>, <code>Xmas (0x29)</code> și <code>SYN+FIN (0x03)</code> testează prezența regulilor fără stare.</li>
+      <li><strong>Amprentarea stivei:</strong> Contoarele <code>IP ID</code>, valorile <code>TTL</code> și ordinea opțiunilor TCP trădează versiunea sistemului din spatele routerului.</li>
+    </ul>
+  </div>
+  <div slot="defense">
+    <ul class="list-disc pl-5 space-y-1.5">
+      <li><strong>Normalizarea pachetelor (<code>pf scrub</code>):</strong> Reasamblează fragmentele suprapuse, randomizează câmpul <code>IP ID</code> (<code>random-id</code>) și aruncă pachetele ilegale <code>SYN+FIN</code> / <code>SYN+RST</code>!</li>
+      <li><strong>Tăcere cu stare + Carantină dinamică:</strong> <code>block drop</code> + <code>flags S/SA</code> neutralizează sondele <code>FIN</code>/<code>Xmas</code>, iar <code>max-src-conn-rate 8/5, overload &lt;scanners&gt; flush global</code> blochează automat sursele rapide în RAM!</li>
+      <li><strong>Telemetrie pe fir:</strong> <code>pflog0</code> și <strong>Suricata</strong> alertează încă de la primul pachet cu fanioane anormale.</li>
+    </ul>
+  </div>
+</AttackDefenseSplit>
+
+---
+
+## 3. Sub capotă: cum elimină `pf scrub` tehnicile de ocolire a sistemelor IDS
+
+<UnderTheHood title="Amprentarea pasivă (p0f) și modul în care OpenBSD pf scrub reasamblează fragmentele și curăță fanioanele ilegale" tag="OpenBSD sys/net/pf_norm.c">
+În celebrul articol din 1998 (*„Insertion, Evasion, and Denial of Service: Eluding Network Intrusion Detection”*), Thomas Ptacek și Timothy Newsham au demonstrat o vulnerabilitate fundamentală a senzorilor IDS pasivi: dacă un flux este spart în **fragmente IPv4 suprapuse** sau segmente cu `TTL` diferit, senzorul IDS poate reasambla o variantă inofensivă a pachetului, în timp ce kernelul țintă (`Linux` vs. `BSD` vs. `Windows`) păstrează celălalt fragment suprapus!
+
+OpenBSD a creat subsistemul **`pf scrub` (`sys/net/pf_norm.c`)** exact pentru a elimina orice ambiguitate între ceea ce vede senzorul de securitate și ceea ce ajunge la server:
+1. **Reasamblarea completă a fragmentelor**: Directiva `match in all scrub (reassemble tcp)` reconstruiește pachetele fragmentate în memoria firewall-ului și transmite pe firul DMZ **exclusiv pachete complete și curate**!
+2. **Eliminarea fanioanelor contradictorii**: Orice pachet care combină ilegal biți opuși — precum **`SYN + FIN`** (`0x03`) sau **`SYN + RST`** (`0x06`) — este aruncat instantaneu în funcția `pf_normalize_tcp()`, înainte ca regulile să fie măcar parcurse!
+3. **Protecție contra amprentării (`random-id` și `min-ttl`)**: Opțiunea `random-id` înlocuiește contorul `IPv4 Identification` cu numere aleatoare criptografice, iar `min-ttl 64` uniformizează adâncimea topologiei interne!
+</UnderTheHood>
+
+---
+
+## 4. Configurații Blue Team multi-OS: auto-carantină în OpenBSD `pf` și reguli Suricata
+
+### 4.1 OpenBSD `pf-sensor`: `scrub` + carantina dinamică `<scanners>` (`Laboratorul 12`)
+
+Pe **`pf-sensor`** (`vio0` extern `203.0.113.1/24`, `vio1` DMZ `10.120.1.1/24`), acest fișier `/etc/pf.conf` blochează tăcut orice anomalie de fanioane, o înregistrează pe `pflog0` și introduce automat în tabela `<scanners>` orice adresă care deschide mai mult de `8` conexiuni în `5` secunde (`flush global` închide pe loc toate stările existente ale acelei adrese!):
+
+```sh node=node-pf-sensor title="Configurare pf scrub, validare S/SA și carantină automată <scanners> în OpenBSD"
+cat << 'EOF' > /etc/pf.conf
+ext_if = "vio0"
+dmz_if = "vio1"
+app_srv = "10.120.1.10"
+
+table <scanners> persist
+
+set skip on lo
+set block-policy drop
+
+# 1. Reasamblează fragmentele, randomizează IP ID și elimină combinațiile SYN+FIN!
+match in all scrub (no-df random-id min-ttl 64 reassemble tcp)
+
+# 2. Blocare tăcută implicită + blocare instantanee (quick) pentru tabela <scanners>
+block log all
+block in quick on $ext_if from <scanners> to any
+
+# 3. Permite DOAR porturile :22 și :80 cu S/SA strict + prag automat de rată!
+pass in on $ext_if inet proto tcp from any to $app_srv port { 22, 80 } \
+    flags S/SA keep state \
+    (max-src-conn 20, max-src-conn-rate 8/5, overload <scanners> flush global)
+
+pass out on $dmz_if inet proto tcp from any to $app_srv port { 22, 80 }
+EOF
+
+pfctl -nf /etc/pf.conf && pfctl -f /etc/pf.conf && pfctl -e
+
+# Inspectează adresele puse în carantină și expiră intrările mai vechi de o oră:
+pfctl -t scanners -T show
+pfctl -t scanners -T expire 3600
+```
+
+### 4.2 Scrierea și validarea regulilor Suricata IDS pe capturi `.pcap`
+
+În paralel cu firewall-ul perimetral, echipele SOC rulează **Suricata** pe o sondă pasivă sau pe fișiere `.pcap` pentru a detecta imediat pachetele cu fanioane anormale:
+
+```sh os="Senzor IDS Debian / Alpine (Suricata)" title="Reguli personalizate Suricata pentru anomalii TCP testate pe un fișier .pcap"
+cat << 'EOF' > /etc/suricata/rules/etherloom-recon.rules
+# 1. Detectează sonda TCP NULL (niciun fanion de control setat!)
+alert tcp any any -> $HOME_NET any (msg:"ETHERLOOM IDS Sonda TCP NULL (Flags=0x00)"; \
+    flags:0; classtype:attempted-recon; sid:9001001; rev:1;)
+
+# 2. Detectează sonda TCP Xmas (FIN + PSH + URG active simultan = 0x29)
+alert tcp any any -> $HOME_NET any (msg:"ETHERLOOM IDS Sonda TCP Xmas (FIN+PSH+URG)"; \
+    flags:FPU,12; classtype:attempted-recon; sid:9001002; rev:1;)
+
+# 3. Detectează combinația ilegală SYN+FIN folosită la amprentare
+alert tcp any any -> $HOME_NET any (msg:"ETHERLOOM IDS Pachet ilegal TCP SYN+FIN"; \
+    flags:SF,12; classtype:attempted-recon; sid:9001003; rev:1;)
+
+# 4. Detectează rafale rapide de conexiuni SYN (>10 SYN în 5s de la aceeași sursă)
+alert tcp any any -> $HOME_NET any (msg:"ETHERLOOM IDS Rafala rapida TCP SYN"; \
+    flags:S,12; flow:stateless; \
+    threshold: type both, track by_src, count 10, seconds 5; \
+    classtype:network-scan; sid:9001004; rev:1;)
+EOF
+
+# Testează regulile determinist direct pe o captură .pcap din Etherloom!
+suricata -r /tmp/link-recon-pf.pcap \
+    -S /etc/suricata/rules/etherloom-recon.rules \
+    -l /tmp/suricata-out
+cat /tmp/suricata-out/fast.log
+```
+
+Observă modificatorul `,12` din `flags:S,12;` și `flags:FPU,12;`: acesta îi cere motorului Suricata să ignore cei doi biți de notificare a congestiei (`ECN-Echo` și `CWR` din RFC 3168), astfel încât regula rămâne precisă indiferent de starea ECN a rețelei!
+
+---
+
+## 5. Exercițiu practic pe fir în Etherloom: telemetrie și carantină automată (`Laboratorul 12`)
+
+<EtherloomLabCard labId="12-stealth-nmap-recon-pf-ids" />
+
+### Verifică singur pe fir
+1. **Pornește Laboratorul 12 (`12-stealth-nmap-recon-pf-ids`)** (sau descarcă pachetul **`12-stealth-nmap-recon-pf-ids-bundle.zip`**) și configurează `recon-box` (`203.0.113.50`), `pf-sensor` și `app-target` (`10.120.1.10:80`).
+2. **Demonstrează izolarea pe două fire**: Pornește **Record `.pcap`** pe **`link-recon-pf`** și **`link-pf-target`** și urmărește `tcpdump -nettti pflog0` pe `pf-sensor`. De pe `recon-box`, testează portul permis `:80` (`nc -w 1 10.120.1.10 80` → `APP_TARGET_80_OK`) și portul neautorizat `:8080` (`nc -zv -w 2 10.120.1.10 8080` → timeout).
+   - Confirmă în **`tcpflowy`** că `link-pf-target` a văzut **zero** pachete către `:8080`, în timp ce `pflog0` a raportat regula exactă `block in on vio0`!
+3. **Declanșează și verifică auto-carantina `<scanners>`**: De pe `recon-box`, deschide rapid `10` conexiuni consecutive către `:80` în mai puțin de `2` secunde (`i=1; while [ $i -le 10 ]; do nc -z -w 1 10.120.1.10 80; i=$((i+1)); done`):
+   - Rulează imediat `pfctl -t scanners -T show` pe `pf-sensor` — adresa **`203.0.113.50`** apare acum automat în tabela `<scanners>`!
+   - Încearcă încă o dată `nc -w 2 10.120.1.10 80` — chiar și portul `:80` este acum blocat instantaneu de regula `block in quick on $ext_if from <scanners>` până la curățarea tabelei cu `pfctl -t scanners -T flush`!

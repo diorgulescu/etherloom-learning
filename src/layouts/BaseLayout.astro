@@ -1,0 +1,181 @@
+---
+import '../styles/global.css';
+import TopNavbar from '../components/chrome/TopNavbar.astro';
+import SearchModal from '../components/chrome/SearchModal.astro';
+import Footer from '../components/chrome/Footer.astro';
+import {
+  getCounterpartPath,
+  getLocaleFromPath,
+  withBase,
+  type Locale,
+} from '../i18n/routes';
+import { UI_STRINGS } from '../i18n/ui';
+
+interface Props {
+  title: string;
+  description?: string;
+  lang?: Locale;
+}
+
+const { title, description, lang } = Astro.props;
+const pathname = Astro.url.pathname;
+const locale: Locale = lang ?? getLocaleFromPath(pathname);
+const t = UI_STRINGS[locale];
+const metaDesc = description ?? t.footerTagline;
+
+const siteOrigin = Astro.site ? Astro.site.origin : 'https://etherloom.github.io';
+const enUrl = new URL(getCounterpartPath(pathname, 'en'), siteOrigin).toString();
+const roUrl = new URL(getCounterpartPath(pathname, 'ro'), siteOrigin).toString();
+const faviconHref = withBase('/brand/logo.png');
+const ogImageHref = new URL(withBase('/brand/promo-artwork.png'), siteOrigin).toString();
+---
+
+<!doctype html>
+<html lang={locale} data-theme="dark">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <link rel="icon" type="image/png" href={faviconHref} />
+    <title>{title} — Etherloom</title>
+    <meta name="description" content={metaDesc} />
+
+    <!-- Bilingual hreflang Alternates -->
+    <link rel="alternate" hreflang="en" href={enUrl} />
+    <link rel="alternate" hreflang="ro" href={roUrl} />
+    <link rel="alternate" hreflang="x-default" href={enUrl} />
+
+    <!-- OpenGraph -->
+    <meta property="og:title" content={`${title} — Etherloom`} />
+    <meta property="og:description" content={metaDesc} />
+    <meta property="og:image" content={ogImageHref} />
+    <meta property="og:type" content="website" />
+
+    <!-- Zero-Flash Pre-Paint Theme Bootstrap (Etherloom Dark #0D1321 default) -->
+    <script is:inline>
+      (function () {
+        try {
+          var saved = localStorage.getItem('etherloom-theme');
+          var theme = saved === 'light' ? 'light' : 'dark';
+          document.documentElement.setAttribute('data-theme', theme);
+        } catch (_) {
+          document.documentElement.setAttribute('data-theme', 'dark');
+        }
+      })();
+    </script>
+  </head>
+
+  <body
+    class="flex min-h-screen flex-col bg-loom-canvas text-loom-ink"
+    data-copy-text={t.copyButton}
+    data-copied-text={t.copiedButton}
+  >
+    <TopNavbar lang={locale} />
+
+    <div class="flex-1">
+      <slot />
+    </div>
+
+    <Footer lang={locale} />
+    <SearchModal lang={locale} />
+
+    <!-- Global Theme Switcher, Counterpart Scroll Preservation & Code Copy Handler -->
+    <script>
+      function syncThemeUi() {
+        const isLight = document.documentElement.getAttribute('data-theme') === 'light';
+        document.querySelectorAll<HTMLElement>('[data-icon-dark]').forEach((el) => {
+          el.classList.toggle('hidden', isLight);
+        });
+        document.querySelectorAll<HTMLElement>('[data-icon-light]').forEach((el) => {
+          el.classList.toggle('hidden', !isLight);
+        });
+        document.querySelectorAll<HTMLElement>('[data-label-dark]').forEach((el) => {
+          el.classList.toggle('hidden', isLight);
+          if (!isLight) el.classList.add('sm:inline');
+        });
+        document.querySelectorAll<HTMLElement>('[data-label-light]').forEach((el) => {
+          el.classList.toggle('hidden', !isLight);
+          if (isLight) el.classList.add('sm:inline');
+        });
+      }
+
+      syncThemeUi();
+
+      document.querySelectorAll('[data-theme-toggle]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const current = document.documentElement.getAttribute('data-theme');
+          const next = current === 'light' ? 'dark' : 'light';
+          document.documentElement.setAttribute('data-theme', next);
+          try {
+            localStorage.setItem('etherloom-theme', next);
+          } catch {
+            // Ignore private-mode storage restriction
+          }
+          syncThemeUi();
+        });
+      });
+
+      // Preserve current section hash or relative scroll position across EN <-> RO switching
+      try {
+        const pendingRatio = sessionStorage.getItem('etherloom-lang-scroll');
+        if (pendingRatio !== null && !window.location.hash) {
+          sessionStorage.removeItem('etherloom-lang-scroll');
+          const ratio = Number(pendingRatio);
+          if (!Number.isNaN(ratio) && ratio > 0) {
+            requestAnimationFrame(() => {
+              const maxScroll =
+                document.documentElement.scrollHeight - window.innerHeight;
+              if (maxScroll > 0) {
+                window.scrollTo({ top: Math.round(ratio * maxScroll), behavior: 'instant' as ScrollBehavior });
+              }
+            });
+          }
+        }
+      } catch {
+        // Ignore sessionStorage restrictions
+      }
+
+      document.querySelectorAll<HTMLAnchorElement>('[data-lang-switch]').forEach((link) => {
+        link.addEventListener('click', () => {
+          try {
+            if (window.location.hash) {
+              const baseHref = link.getAttribute('href')?.split('#')[0] || '';
+              link.setAttribute('href', `${baseHref}${window.location.hash}`);
+            } else {
+              const maxScroll =
+                document.documentElement.scrollHeight - window.innerHeight;
+              if (maxScroll > 40 && window.scrollY > 40) {
+                sessionStorage.setItem(
+                  'etherloom-lang-scroll',
+                  String(window.scrollY / maxScroll)
+                );
+              }
+            }
+          } catch {
+            // Ignore storage errors
+          }
+        });
+      });
+
+      // Localize & wire all build-time code block Copy buttons
+      const copyText = document.body.dataset.copyText || 'Copy';
+      const copiedText = document.body.dataset.copiedText || 'Copied!';
+      document.querySelectorAll<HTMLButtonElement>('[data-copy-code]').forEach((btn) => {
+        btn.textContent = copyText;
+        btn.addEventListener('click', async () => {
+          const frame = btn.closest('.loom-code-frame');
+          const codeEl = frame?.querySelector('pre code');
+          if (!codeEl?.textContent) return;
+          try {
+            await navigator.clipboard.writeText(codeEl.textContent);
+            btn.textContent = copiedText;
+            setTimeout(() => {
+              btn.textContent = copyText;
+            }, 1400);
+          } catch {
+            // Clipboard restricted
+          }
+        });
+      });
+    </script>
+  </body>
+</html>

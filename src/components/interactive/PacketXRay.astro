@@ -1,0 +1,450 @@
+---
+import { PROTOCOL_SCHEMAS, type PacketProtocol, type FieldRole } from '../../data/protocols';
+import { getLocaleFromPath, type Locale } from '../../i18n/routes';
+import { UI_STRINGS } from '../../i18n/ui';
+
+interface Props {
+  protocol: PacketProtocol;
+  defaultField?: string;
+  allowProtocolSwitch?: boolean;
+  lang?: Locale;
+}
+
+const {
+  protocol = 'tcp',
+  defaultField,
+  allowProtocolSwitch = false,
+  lang,
+} = Astro.props;
+
+const locale: Locale = lang ?? getLocaleFromPath(Astro.url.pathname);
+const t = UI_STRINGS[locale];
+const schema = PROTOCOL_SCHEMAS[protocol] ?? PROTOCOL_SCHEMAS.tcp;
+const activeFieldId = defaultField ?? schema.defaultFieldId;
+const initialField =
+  schema.fields.find((f) => f.id === activeFieldId) ?? schema.fields[0];
+
+const roleStyles: Record<FieldRole, string> = {
+  addressing:
+    'border-cyan-400/45 bg-cyan-500/10 text-loom-ink hover:bg-cyan-500/20 data-[active=true]:ring-2 data-[active=true]:ring-cyan-400 data-[active=true]:bg-cyan-500/25',
+  control:
+    'border-indigo-400/45 bg-indigo-500/10 text-loom-ink hover:bg-indigo-500/20 data-[active=true]:ring-2 data-[active=true]:ring-indigo-400 data-[active=true]:bg-indigo-500/25',
+  length:
+    'border-emerald-400/45 bg-emerald-500/10 text-loom-ink hover:bg-emerald-500/20 data-[active=true]:ring-2 data-[active=true]:ring-emerald-400 data-[active=true]:bg-emerald-500/25',
+  integrity:
+    'border-amber-400/45 bg-amber-500/10 text-loom-ink hover:bg-amber-500/20 data-[active=true]:ring-2 data-[active=true]:ring-amber-400 data-[active=true]:bg-amber-500/25',
+  payload:
+    'border-rose-400/45 bg-rose-500/10 text-loom-ink hover:bg-rose-500/20 data-[active=true]:ring-2 data-[active=true]:ring-rose-400 data-[active=true]:bg-rose-500/25',
+};
+
+const roleLegend =
+  locale === 'ro'
+    ? [
+        { role: 'addressing', dot: 'bg-cyan-400', label: 'Adresare' },
+        { role: 'control', dot: 'bg-indigo-400', label: 'Control / Fanioane' },
+        { role: 'length', dot: 'bg-emerald-400', label: 'Lungime / Fereastră' },
+        { role: 'integrity', dot: 'bg-amber-400', label: 'Integritate' },
+        { role: 'payload', dot: 'bg-rose-400', label: 'Opțiuni / Payload' },
+      ]
+    : [
+        { role: 'addressing', dot: 'bg-cyan-400', label: 'Addressing' },
+        { role: 'control', dot: 'bg-indigo-400', label: 'Control / Flags' },
+        { role: 'length', dot: 'bg-emerald-400', label: 'Length / Window' },
+        { role: 'integrity', dot: 'bg-amber-400', label: 'Checksum' },
+        { role: 'payload', dot: 'bg-rose-400', label: 'Options / Payload' },
+      ];
+
+const allProtocols: PacketProtocol[] = ['ethernet', 'arp', 'vlan', 'ipv4', 'tcp', 'ninep'];
+const serializedSchemas = JSON.stringify(
+  allowProtocolSwitch ? PROTOCOL_SCHEMAS : { [schema.id]: schema }
+);
+
+const labels = {
+  bitOffset: locale === 'ro' ? 'Offset biți' : 'Bit Offset',
+  wireHex: locale === 'ro' ? 'Octeți pe fir (Hex)' : 'Sample Wire Hex',
+  decoded: locale === 'ro' ? 'Valoare decodificată' : 'Decoded Value',
+  wireshark: locale === 'ro' ? 'Filtru Wireshark' : 'Wireshark Display Filter',
+  bpf: locale === 'ro' ? 'Filtru tcpdump / BPF' : 'tcpdump / BPF Filter',
+  clickHint:
+    locale === 'ro'
+      ? 'Apasă pe orice câmp din diagramă sau din banda hex pentru disecție detaliată'
+      : 'Click any header cell or wire hex slice below to inspect bit offsets & filters',
+  copy: t.copyButton,
+  copied: t.copiedButton,
+};
+---
+
+<etherloom-packet-xray
+  class="not-prose my-7 block overflow-hidden rounded-2xl border border-loom-border bg-loom-card shadow-loom-card"
+  data-protocol={schema.id}
+  data-locale={locale}
+  data-copy-label={labels.copy}
+  data-copied-label={labels.copied}
+  data-schemas={serializedSchemas}
+>
+  <!-- Top Header -->
+  <div class="flex flex-wrap items-center justify-between gap-3 border-b border-loom-border bg-loom-panel px-4 py-3.5 sm:px-5">
+    <div>
+      <div class="flex flex-wrap items-center gap-2">
+        <span data-xray-layer class="rounded-md border border-cyan-400/30 bg-cyan-500/10 px-2 py-0.5 font-mono text-[11px] font-semibold text-loom-cyan">
+          {schema.layerBadge[locale]}
+        </span>
+        <span data-xray-rfc class="rounded-md border border-loom-border bg-loom-card px-2 py-0.5 font-mono text-[11px] text-loom-muted">
+          {schema.rfcRef}
+        </span>
+      </div>
+      <h4 data-xray-title class="mt-1.5 font-display text-base font-bold text-loom-ink sm:text-lg">
+        {schema.title[locale]}
+      </h4>
+      <p data-xray-subtitle class="mt-0.5 text-xs text-loom-muted sm:text-sm">
+        {schema.subtitle[locale]}
+      </p>
+    </div>
+
+    {
+      allowProtocolSwitch && (
+        <div class="flex flex-wrap items-center gap-1 rounded-xl border border-loom-border bg-loom-card p-1 font-mono text-xs" role="tablist" aria-label="Protocol selector">
+          {allProtocols.map((p) => (
+            <button
+              type="button"
+              role="tab"
+              aria-selected={p === schema.id ? 'true' : 'false'}
+              data-xray-proto-btn={p}
+              class:list={[
+                'rounded-lg px-2.5 py-1 font-semibold uppercase transition-colors',
+                p === schema.id
+                  ? 'bg-loom-panel text-loom-cyan shadow-sm ring-1 ring-cyan-400/35'
+                  : 'text-loom-muted hover:text-loom-ink',
+              ]}
+            >
+              {p === 'ninep' ? '9P2000' : p === 'vlan' ? '802.1Q' : p}
+            </button>
+          ))}
+        </div>
+      )
+    }
+  </div>
+
+  <!-- Legend & Sample Wire Context -->
+  <div class="flex flex-wrap items-center justify-between gap-2 border-b border-loom-border px-4 py-2 text-[11px] sm:px-5">
+    <div class="flex flex-wrap items-center gap-3">
+      {
+        roleLegend.map((item) => (
+          <span class="inline-flex items-center gap-1.5 font-mono text-loom-muted">
+            <span class:list={['h-2 w-2 rounded-full', item.dot]} />
+            {item.label}
+          </span>
+        ))
+      }
+    </div>
+    <span data-xray-context class="font-mono text-loom-muted">
+      {schema.sampleContext[locale]}
+    </span>
+  </div>
+
+  <!-- 32-Bit RFC Header Grid -->
+  <div class="overflow-x-auto px-4 pt-4 pb-3 sm:px-5">
+    <div class="min-w-[560px]">
+      <!-- Bit Ruler (0..31) -->
+      <div class="mb-1.5 grid grid-cols-32 font-mono text-[10px] text-loom-muted select-none" style="grid-template-columns: repeat(32, minmax(0, 1fr));">
+        <span class="col-span-4 text-left">0</span>
+        <span class="col-span-4 text-left">4</span>
+        <span class="col-span-8 text-left">8</span>
+        <span class="col-span-8 text-left">16</span>
+        <span class="col-span-7 text-left">24</span>
+        <span class="col-span-1 text-right">31</span>
+      </div>
+
+      <!-- Header Cells -->
+      <div
+        data-xray-grid
+        class="grid gap-1.5"
+        style="grid-template-columns: repeat(32, minmax(0, 1fr));"
+      >
+        {
+          schema.fields.map((field) => (
+            <button
+              type="button"
+              data-xray-field={field.id}
+              data-role={field.role}
+              data-active={field.id === initialField.id ? 'true' : 'false'}
+              style={`grid-column: span ${field.gridSpan} / span ${field.gridSpan};`}
+              class:list={[
+                'group flex min-h-[50px] flex-col items-start justify-between rounded-lg border px-2 py-1.5 text-left transition-all cursor-pointer focus:outline-none',
+                roleStyles[field.role],
+              ]}
+            >
+              <span class="w-full truncate font-mono text-[11px] font-semibold leading-tight">
+                {field.shortLabel}
+              </span>
+              <span class="w-full truncate font-mono text-[10px] text-loom-muted">
+                {field.hexBytes}
+              </span>
+            </button>
+          ))
+        }
+      </div>
+    </div>
+  </div>
+
+  <!-- Interactive Wire Hex Strip -->
+  <div class="border-t border-loom-border bg-loom-panel/60 px-4 py-2.5 sm:px-5">
+    <div class="mb-1 flex items-center justify-between font-mono text-[10px] uppercase tracking-wider text-loom-muted">
+      <span>{labels.wireHex}</span>
+      <span>{labels.clickHint}</span>
+    </div>
+    <div data-xray-hexstrip class="flex flex-wrap items-center gap-1.5 font-mono text-xs">
+      {
+        schema.fields.map((field) => (
+          <button
+            type="button"
+            data-xray-hex={field.id}
+            data-active={field.id === initialField.id ? 'true' : 'false'}
+            class="rounded border border-loom-border bg-loom-card px-2 py-0.5 text-loom-muted transition-colors hover:text-loom-ink data-[active=true]:border-cyan-400 data-[active=true]:bg-cyan-500/15 data-[active=true]:font-semibold data-[active=true]:text-loom-cyan"
+          >
+            {field.hexBytes}
+          </button>
+        ))
+      }
+    </div>
+  </div>
+
+  <!-- Selected Field Inspection Card -->
+  <div class="border-t border-loom-border bg-loom-card p-4 sm:p-5">
+    <div class="flex flex-wrap items-baseline justify-between gap-2">
+      <h5 data-detail-name class="font-display text-base font-bold text-loom-cyan sm:text-lg">
+        {initialField.name[locale]}
+      </h5>
+      <div class="flex flex-wrap items-center gap-2 font-mono text-xs">
+        <span data-detail-bits class="rounded-md border border-loom-border bg-loom-panel px-2.5 py-0.5 text-loom-ink">
+          {labels.bitOffset}: {initialField.bitOffset}..{initialField.bitOffset + initialField.bitLength - 1} ({initialField.bitLength}b)
+        </span>
+        <span data-detail-hex class="rounded-md border border-cyan-400/30 bg-cyan-500/10 px-2.5 py-0.5 font-semibold text-loom-cyan">
+          0x: {initialField.hexBytes}
+        </span>
+      </div>
+    </div>
+
+    <div class="mt-2 rounded-lg border border-loom-border bg-loom-panel px-3 py-2 font-mono text-xs text-loom-ink">
+      <span class="text-loom-muted">{labels.decoded}: </span>
+      <strong data-detail-decoded>{initialField.decodedValue[locale]}</strong>
+    </div>
+
+    <p data-detail-explanation class="mt-3 text-sm leading-relaxed text-loom-ink">
+      {initialField.explanation[locale]}
+    </p>
+
+    <!-- Copyable Wireshark & BPF Filter Pills -->
+    <div class="mt-4 grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+      <div class="flex items-center justify-between gap-2 rounded-lg border border-loom-border bg-loom-panel px-3 py-2">
+        <div class="min-w-0">
+          <div class="font-mono text-[10px] uppercase tracking-wider text-loom-muted">
+            {labels.wireshark}
+          </div>
+          <code data-detail-ws class="block truncate font-mono text-xs font-semibold text-loom-emerald">
+            {initialField.wiresharkFilter}
+          </code>
+        </div>
+        <button
+          type="button"
+          data-copy-target="ws"
+          class="shrink-0 rounded-md border border-loom-border bg-loom-card px-2.5 py-1 font-mono text-[11px] font-medium text-loom-muted hover:border-cyan-400/50 hover:text-loom-cyan"
+        >
+          {labels.copy}
+        </button>
+      </div>
+
+      <div class="flex items-center justify-between gap-2 rounded-lg border border-loom-border bg-loom-panel px-3 py-2">
+        <div class="min-w-0">
+          <div class="font-mono text-[10px] uppercase tracking-wider text-loom-muted">
+            {labels.bpf}
+          </div>
+          <code data-detail-bpf class="block truncate font-mono text-xs font-semibold text-loom-indigo">
+            {initialField.bpfFilter}
+          </code>
+        </div>
+        <button
+          type="button"
+          data-copy-target="bpf"
+          class="shrink-0 rounded-md border border-loom-border bg-loom-card px-2.5 py-1 font-mono text-[11px] font-medium text-loom-muted hover:border-cyan-400/50 hover:text-loom-cyan"
+        >
+          {labels.copy}
+        </button>
+      </div>
+    </div>
+  </div>
+</etherloom-packet-xray>
+
+<script>
+  const ROLE_CLASS: Record<string, string> = {
+    addressing:
+      'border-cyan-400/45 bg-cyan-500/10 text-loom-ink hover:bg-cyan-500/20 data-[active=true]:ring-2 data-[active=true]:ring-cyan-400 data-[active=true]:bg-cyan-500/25',
+    control:
+      'border-indigo-400/45 bg-indigo-500/10 text-loom-ink hover:bg-indigo-500/20 data-[active=true]:ring-2 data-[active=true]:ring-indigo-400 data-[active=true]:bg-indigo-500/25',
+    length:
+      'border-emerald-400/45 bg-emerald-500/10 text-loom-ink hover:bg-emerald-500/20 data-[active=true]:ring-2 data-[active=true]:ring-emerald-400 data-[active=true]:bg-emerald-500/25',
+    integrity:
+      'border-amber-400/45 bg-amber-500/10 text-loom-ink hover:bg-amber-500/20 data-[active=true]:ring-2 data-[active=true]:ring-amber-400 data-[active=true]:bg-amber-500/25',
+    payload:
+      'border-rose-400/45 bg-rose-500/10 text-loom-ink hover:bg-rose-500/20 data-[active=true]:ring-2 data-[active=true]:ring-rose-400 data-[active=true]:bg-rose-500/25',
+  };
+
+  class EtherloomPacketXRay extends HTMLElement {
+    connectedCallback() {
+      const rawSchemas = this.dataset.schemas;
+      if (!rawSchemas) return;
+      const schemas = JSON.parse(rawSchemas);
+      const locale = (this.dataset.locale === 'ro' ? 'ro' : 'en') as 'en' | 'ro';
+      const copyLabel = this.dataset.copyLabel || 'Copy';
+      const copiedLabel = this.dataset.copiedLabel || 'Copied!';
+      const bitOffsetWord = locale === 'ro' ? 'Offset biți' : 'Bit Offset';
+
+      let currentProto = this.dataset.protocol || 'tcp';
+      let currentSchema = schemas[currentProto];
+      if (!currentSchema) return;
+
+      const gridEl = this.querySelector<HTMLElement>('[data-xray-grid]');
+      const hexStripEl = this.querySelector<HTMLElement>('[data-xray-hexstrip]');
+      const nameEl = this.querySelector<HTMLElement>('[data-detail-name]');
+      const bitsEl = this.querySelector<HTMLElement>('[data-detail-bits]');
+      const hexEl = this.querySelector<HTMLElement>('[data-detail-hex]');
+      const decodedEl = this.querySelector<HTMLElement>('[data-detail-decoded]');
+      const explEl = this.querySelector<HTMLElement>('[data-detail-explanation]');
+      const wsEl = this.querySelector<HTMLElement>('[data-detail-ws]');
+      const bpfEl = this.querySelector<HTMLElement>('[data-detail-bpf]');
+
+      const selectField = (fieldId: string) => {
+        const field =
+          currentSchema.fields.find((f: any) => f.id === fieldId) ||
+          currentSchema.fields[0];
+        if (!field) return;
+
+        this.querySelectorAll<HTMLElement>('[data-xray-field]').forEach((btn) => {
+          btn.dataset.active = btn.dataset.xrayField === field.id ? 'true' : 'false';
+        });
+        this.querySelectorAll<HTMLElement>('[data-xray-hex]').forEach((btn) => {
+          btn.dataset.active = btn.dataset.xrayHex === field.id ? 'true' : 'false';
+        });
+
+        if (nameEl) nameEl.textContent = field.name[locale];
+        if (bitsEl) {
+          bitsEl.textContent = `${bitOffsetWord}: ${field.bitOffset}..${
+            field.bitOffset + field.bitLength - 1
+          } (${field.bitLength}b)`;
+        }
+        if (hexEl) hexEl.textContent = `0x: ${field.hexBytes}`;
+        if (decodedEl) decodedEl.textContent = field.decodedValue[locale];
+        if (explEl) explEl.textContent = field.explanation[locale];
+        if (wsEl) wsEl.textContent = field.wiresharkFilter;
+        if (bpfEl) bpfEl.textContent = field.bpfFilter;
+      };
+
+      const bindFieldButtons = () => {
+        this.querySelectorAll<HTMLButtonElement>('[data-xray-field]').forEach((btn) => {
+          btn.addEventListener('click', () => {
+            if (btn.dataset.xrayField) selectField(btn.dataset.xrayField);
+          });
+        });
+        this.querySelectorAll<HTMLButtonElement>('[data-xray-hex]').forEach((btn) => {
+          btn.addEventListener('click', () => {
+            if (btn.dataset.xrayHex) selectField(btn.dataset.xrayHex);
+          });
+        });
+      };
+
+      const renderProtocol = (protoKey: string) => {
+        const next = schemas[protoKey];
+        if (!next || !gridEl || !hexStripEl) return;
+        currentProto = protoKey;
+        currentSchema = next;
+
+        const layerEl = this.querySelector('[data-xray-layer]');
+        const rfcEl = this.querySelector('[data-xray-rfc]');
+        const titleEl = this.querySelector('[data-xray-title]');
+        const subEl = this.querySelector('[data-xray-subtitle]');
+        const ctxEl = this.querySelector('[data-xray-context]');
+
+        if (layerEl) layerEl.textContent = next.layerBadge[locale];
+        if (rfcEl) rfcEl.textContent = next.rfcRef;
+        if (titleEl) titleEl.textContent = next.title[locale];
+        if (subEl) subEl.textContent = next.subtitle[locale];
+        if (ctxEl) ctxEl.textContent = next.sampleContext[locale];
+
+        gridEl.innerHTML = '';
+        hexStripEl.innerHTML = '';
+
+        next.fields.forEach((field: any) => {
+          const cell = document.createElement('button');
+          cell.type = 'button';
+          cell.dataset.xrayField = field.id;
+          cell.dataset.active = field.id === next.defaultFieldId ? 'true' : 'false';
+          cell.style.gridColumn = `span ${field.gridSpan} / span ${field.gridSpan}`;
+          cell.className = `group flex min-h-[50px] flex-col items-start justify-between rounded-lg border px-2 py-1.5 text-left transition-all cursor-pointer focus:outline-none ${
+            ROLE_CLASS[field.role] || ROLE_CLASS.control
+          }`;
+
+          const lbl = document.createElement('span');
+          lbl.className = 'w-full truncate font-mono text-[11px] font-semibold leading-tight';
+          lbl.textContent = field.shortLabel;
+
+          const hx = document.createElement('span');
+          hx.className = 'w-full truncate font-mono text-[10px] text-loom-muted';
+          hx.textContent = field.hexBytes;
+
+          cell.append(lbl, hx);
+          gridEl.appendChild(cell);
+
+          const hexBtn = document.createElement('button');
+          hexBtn.type = 'button';
+          hexBtn.dataset.xrayHex = field.id;
+          hexBtn.dataset.active = field.id === next.defaultFieldId ? 'true' : 'false';
+          hexBtn.className =
+            'rounded border border-loom-border bg-loom-card px-2 py-0.5 text-loom-muted transition-colors hover:text-loom-ink data-[active=true]:border-cyan-400 data-[active=true]:bg-cyan-500/15 data-[active=true]:font-semibold data-[active=true]:text-loom-cyan';
+          hexBtn.textContent = field.hexBytes;
+          hexStripEl.appendChild(hexBtn);
+        });
+
+        bindFieldButtons();
+        selectField(next.defaultFieldId);
+      };
+
+      bindFieldButtons();
+
+      this.querySelectorAll<HTMLButtonElement>('[data-xray-proto-btn]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const targetProto = btn.dataset.xrayProtoBtn;
+          if (!targetProto) return;
+          this.querySelectorAll<HTMLButtonElement>('[data-xray-proto-btn]').forEach((b) => {
+            const isSel = b === btn;
+            b.setAttribute('aria-selected', String(isSel));
+            b.className = isSel
+              ? 'rounded-lg px-2.5 py-1 font-semibold uppercase transition-colors bg-loom-panel text-loom-cyan shadow-sm ring-1 ring-cyan-400/35'
+              : 'rounded-lg px-2.5 py-1 font-semibold uppercase transition-colors text-loom-muted hover:text-loom-ink';
+          });
+          renderProtocol(targetProto);
+        });
+      });
+
+      this.querySelectorAll<HTMLButtonElement>('[data-copy-target]').forEach((btn) => {
+        btn.addEventListener('click', async () => {
+          const target = btn.dataset.copyTarget;
+          const text = target === 'ws' ? wsEl?.textContent : bpfEl?.textContent;
+          if (!text) return;
+          try {
+            await navigator.clipboard.writeText(text.trim());
+            btn.textContent = copiedLabel;
+            setTimeout(() => {
+              btn.textContent = copyLabel;
+            }, 1400);
+          } catch {
+            // Clipboard unavailable in restricted context
+          }
+        });
+      });
+    }
+  }
+
+  if (!customElements.get('etherloom-packet-xray')) {
+    customElements.define('etherloom-packet-xray', EtherloomPacketXRay);
+  }
+</script>

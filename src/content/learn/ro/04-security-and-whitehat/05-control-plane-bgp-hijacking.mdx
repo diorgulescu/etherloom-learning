@@ -1,0 +1,221 @@
+---
+title: "Securizarea planului global de control — Sub-prefixe BGP, filtre MANRS și validare RPKI"
+subtitle: "De ce un singur sub-prefix /24 nefiltrat învinge la nivel mondial un /23 legitim prin Longest-Prefix Match, analiza incidentului YouTube / Pakistan Telecom din 2008 și blindarea routerelor prin liste MANRS, limite max-prefix și RPKI ROA (RFC 6811)."
+track: "04-security-and-whitehat"
+chapterOrder: 5
+difficulty: "Advanced"
+estimatedMinutes: 35
+linkedLabId: "13-bgp-subprefix-hijack-filtering"
+---
+
+import { SubnetVisualizer, UnderTheHood, AttackDefenseSplit, EtherloomLabCard } from '../../../../components/interactive';
+
+## 1. Duminică, 24 februarie 2008 — cum a amuțit un singur `/24` platforma YouTube pe toată planeta
+
+În seara de duminică, 24 februarie 2008, sute de milioane de utilizatori din Europa, Asia și America au tastat `www.youtube.com` în browser și au privit cum pagina rămâne suspendată într-o gaură neagră. Centrele de date YouTube din California (`AS 36561`) aveau curent electric. Serverele lor funcționau normal. Certificatele nu expiraseră.
+
+În schimb, la **12.000 de kilometri distanță, în Karachi**, un inginer de la **Pakistan Telecom (`AS 17557`)** primise o dispoziție internă de reglementare pentru a bloca accesul abonaților locali din Pakistan către adresele YouTube (`208.65.153.x`).
+
+Urmărește aritmetica exactă a prefixelor care s-a propagat pe întregul glob în următoarele **90 de secunde**:
+1. YouTube (`AS 36561`) anunța legitim în Internet blocul agregat **`208.65.152.0/22`** (`1.024` adrese IPv4, de la `208.65.152.0` până la `208.65.155.255`).
+2. În interiorul `AS 17557`, inginerul a creat o rută de tip `null-route` (`blackhole`) pentru sub-prefixul mai specific **`208.65.153.0/24`** (`256` adrese aflate chiar în mijlocul blocului `/22` al YouTube!) — și **a exportat din greșeală acel `/24` pe o sesiune `eBGP` nefiltrată** către operatorul său internațional de tranzit (`PCCW`, `AS 3491`).
+3. Deoarece `PCCW` nu filtrase sesiunea acelui client strict la prefixele alocate oficial pentru `AS 17557`, a acceptat anunțul `208.65.153.0/24` și l-a retransmis în toată zona globală fără rută implicită (`Default-Free Zone — DFZ`).
+4. În mai puțin de două minute, fiecare router ISP din Londra, București, Frankfurt, New York și Tokyo avea în tabela sa de înaintare (`FIB`) **două rute valide**:
+   - `208.65.152.0/22` → spre **YouTube (`AS 36561`)** (chiar cu `LOCAL_PREF` mare și `AS_PATH` scurt!)
+   - `208.65.153.0/24` → spre **Pakistan Telecom (`AS 17557`)**
+
+Ce rută a ales absolut fiecare router de pe Pământ pentru pachetele trimise spre `www.youtube.com` (`208.65.153.238`)?!
+
+Amintește-ți legea de fier a rutării IP din Capitolul 2.1: **regula celui mai lung prefix potrivit (`Longest-Prefix Match`: `/24` > `/22`) bate orice atribut BGP!** Fiindcă `/22` și `/24` sunt *prefixe diferite*, BGP nici măcar nu le-a pus în competiție directă în tabela `RIB` — le-a instalat pe **amândouă** în `FIB`-ul hardware, iar toate ASIC-urile din lume au trimis traficul global al YouTube direct spre Karachi!
+
+### Ce vei stăpâni în acest capitol
+- De ce **anunțarea unui sub-prefix (`/24` în interiorul unui `/23` sau `/22`)** ocolește complet criteriile BGP `LOCAL_PREF` și `AS_PATH`, câștigând direct în **`FIB`-ul kernelului** prin `Longest-Prefix Match`.
+- De ce **`/24` (în IPv4)** și **`/48` (în IPv6)** reprezintă pragul maxim de specificitate acceptat în tabela globală a Internetului (`DFZ`).
+- Cum implementezi cei patru piloni ai standardului **MANRS (*Mutually Agreed Norms for Routing Security*)**: liste stricte **`prefix-set`** per client, siguranțe **`max-prefix`**, filtrarea lungimii prefixelor și **validarea criptografică a originii rutelor (`RPKI ROA`, RFC 6811)**.
+- Cum configurezi **`roa-set` + `deny quick from ebgp ovs invalid`** în **OpenBSD `OpenBGPD`** și **`rpki-verify`** în **MikroTik RouterOS v7** (`Laboratorul 13`).
+
+---
+
+## 2. Mecanica planului de control: `RIB` vs. `FIB` și certificatele `RPKI ROA`
+
+### 2.1 Vizualizarea împărțirii unui `/23` în două sub-prefixe `/24` (`Laboratorul 13`)
+
+Explorează în `<SubnetVisualizer />` de mai jos blocul de documentație RFC 5737 folosit în **Laboratorul 13** (`198.51.100.0/23`, `512` adrese) și cele două jumătăți `/24` ale sale (`198.51.100.0/24` și `198.51.101.0/24`):
+
+<SubnetVisualizer
+  initialIp="198.51.100.80"
+  initialCidr={23}
+  presets={["198.51.100.0/23", "198.51.100.0/24", "198.51.101.0/24"]}
+/>
+
+Urmărește diferența exactă dintre **selecția rutei în `RIB`-ul BGP** și **înaintarea pachetului în `FIB`-ul kernelului** în topologia cu 3 Sisteme Autonome din Laboratorul 13 (`Originea legitimă AS 65002`, `ISP-ul de tranzit AS 65001` și `Vecinul nefiltrat AS 65066`):
+
+```text
+  client-eye (10.130.0.10) ──▶ isp-as65001 (Tranzit OpenBGPD) ───┬──▶ legit-as65002 (CHR)  [Anunță 198.51.100.0/23, LP=200]
+   Accesează 198.51.100.80      │                                └──▶ rogue-as65066 (OBSD) [Anunță 198.51.100.0/24, LP=100]
+                                ▼
+                   ┌────────────────────────────────────────────────────────────┐
+                   │ Tabela RIB din OpenBGPD:                                   │
+                   │  *> 198.51.100.0/23 via 172.16.13.2 (AS 65002, lpref 200)  │ ◀── Câștigă /23!
+                   │  *> 198.51.100.0/24 via 172.16.66.2 (AS 65066, lpref 100)  │ ◀── Câștigă /24!
+                   ├────────────────────────────────────────────────────────────┤
+                   │ Căutare în FIB pentru Destinația = 198.51.100.80:          │
+                   │  24 biți potriviți (/24) > 23 biți potriviți (/23)         │
+                   │  ══▶ NEXT-HOP ALES: 172.16.66.2 (AS 65066 CÂȘTIGĂ ÎN FIB!) │
+                   └────────────────────────────────────────────────────────────┘
+```
+
+Compară cele două situații posibile în planul de control:
+1. **Conflict pe același prefix (`Ambii anunță 198.51.100.0/23`)**:
+   - Deoarece cheia de prefix este identică, `OpenBGPD` le compară direct în **`RIB`**: `AS 65002` (`localpref 200`) învinge net `AS 65066` (`localpref 100`), deci în `FIB` ajunge doar ruta legitimă!
+2. **Conflict prin sub-prefix (`Agregat legitim /23` vs. `Sub-prefix neautorizat /24`)**:
+   - `198.51.100.0/23` și `198.51.100.0/24` sunt **intrări distincte** în `RIB`! Ambele primesc marcajul `*>`, ambele coboară în `FIB`, iar `/24` atrage **`100%` din pachete**!
+   - *„Dar de ce nu s-ar putea anunța un `/25` sau `/32` ca să bată și un `/24`?”* Fiindcă pentru a preveni explozia memoriei în routerele globale, operatorii din zona `DFZ` resping orice prefix IPv4 mai lung de **`/24`** (`prefixlen > 24`) și orice prefix IPv6 mai lung de **`/48`**!
+
+### 2.2 Validarea criptografică a originii rutelor (`RPKI ROA`, `RFC 6811`)
+
+Cum pot verifica automat toate routerele lumii ce Sistem Autonom deține legal blocul `198.51.100.0/23`?
+
+Răspunsul standardizat de IETF este infrastructura **RPKI (*Resource Public Key Infrastructure*, RFC 6480 și RFC 6811)**:
+1. Cele cinci registre regionale de Internet (`RIPE NCC` în Europa, `ARIN`, `APNIC`, `LACNIC`, `AFRINIC`) funcționează ca ancore criptografice pentru blocurile IP pe care le alocă.
+2. Deținătorul legitim al blocului semnează în portalul RIPE/ARIN un obiect criptografic numit **ROA (*Route Origin Authorization*)**:
+   `Prefix = 198.51.100.0/23 • MaxLength = 23 • Origin AS Autorizat = 65002`
+3. Operatorii ISP rulează local un validator RPKI (**`rpki-client`**, dezvoltat de echipa OpenBSD și inclus nativ în sistemul de bază!), care verifică semnăturile tuturor certificatelor ROA și încarcă tabela validată (`roa-set`) în `OpenBGPD` sau `RouterOS v7`.
+4. Fiecare anunț `BGP UPDATE` primește astfel una dintre cele **trei stări de validare a originii (`ovs`)**:
+
+| Stare RPKI (`ovs`) | Când este atribuită această stare | Acțiunea standard pe routerul ISP |
+| :--- | :--- | :--- |
+| **`valid`** | Există un certificat ROA valid al cărui **`Origin ASN` corespunde** *și* **`prefixlen <= maxlen`**. | **Acceptă** (continuă evaluarea filtrelor). |
+| **`not-found`** | Nu există încă niciun certificat ROA publicat pentru blocul respectiv. | **Acceptă** (dacă trece de filtrele de prefix). |
+| **`invalid`** | Există un ROA acoperitor, **DAR** fie **(a)** `Origin ASN` nu corespunde (`65066 != 65002`), **FIE (b)** `prefixlen > maxlen` (`/24 > 23`)! | **`deny quick` — Respinge imediat ruta înainte de RIB!** |
+
+Privește dubla protecție din rândul **`invalid`**: deoarece ROA-ul semnat de `AS 65002` are **`maxlen 23`**, sub-prefixul `/24` din `AS 65066` pică testul din ambele motive (`65066 != 65002` și `24 > 23`)!
+
+<AttackDefenseSplit
+  title="Prioritatea sub-prefixului (/24 vs. /23) vs. Filtre MANRS și validare criptografică RPKI"
+  vectorTag="Securitatea Planului de Control"
+  attackTitle="Sesiune eBGP fără filtrare pe client"
+  defenseTitle="MANRS + Validare RPKI ROA (ovs invalid)"
+>
+  <div slot="attack">
+    <ul class="list-disc pl-5 space-y-1.5">
+      <li><strong>Import permisiv pe clienți:</strong> Operatorul de tranzit folosește o regulă generică <code>allow from ebgp</code> în loc să fixeze explicit prefixele fiecărui client.</li>
+      <li><strong>LPM bate atributele BGP:</strong> Un sub-prefix <code>/24</code> neautorizat câștigă în <code>FIB</code> în fața unui <code>/23</code> legitim chiar și când ruta legitimă are <code>LOCAL_PREF</code> dublu!</li>
+      <li><strong>Scurgeri masive de tabelă:</strong> Absența limitei <code>max-prefix</code> permite unui client greșit configurat să inunde sesiunea cu sute de mii de rute.</li>
+    </ul>
+  </div>
+  <div slot="defense">
+    <ul class="list-disc pl-5 space-y-1.5">
+      <li><strong>Validarea originii RPKI (<code>ovs invalid</code>):</strong> Respinge automat orice rută care încalcă certificatul <code>ROA</code> (ASN greșit sau <code>prefixlen &gt; maxlen</code>)!</li>
+      <li><strong>Liste stricte <code>prefix-set</code> + <code>source-as</code>:</strong> Fiecare port de client acceptă <em>exclusiv</em> blocurile CIDR și numărul ASN înregistrate contractual.</li>
+      <li><strong>Igiena lungimii și praguri de siguranță:</strong> Impune <code>prefixlen 8 - 24</code> (IPv4), blochează prefixele private RFC 1918 pe peering-urile externe și setează <code>max-prefix</code>!</li>
+    </ul>
+  </div>
+</AttackDefenseSplit>
+
+---
+
+## 3. Sub capotă: limitele validării originii, `RFC 9319` și `ASPA`
+
+<UnderTheHood title="De ce RPKI oprește instantaneu erorile de origine — și de ce manipularea căii AS_PATH necesită filtre de prefix și ASPA" tag="RFC 6811, RFC 9319 & OpenBSD rpki-client">
+Un arhitect de rețea trebuie să știe exact **ce garantează** și **ce nu verifică** un certificat RPKI `ROA`:
+
+1. **RPKI validează *ultimul ASN (originea)*, nu întregul lanț `AS_PATH`**:
+   - Un certificat `ROA` atestă criptografic că *„`AS 65002` are dreptul să fie originea prefixului `198.51.100.0/23` (`maxlen 23`)”*. Aceasta blochează **100% din greșelile umane de configurare** (precum incidentul din 2008!) și orice anunț cu origine neautorizată (`AS_PATH: 65066`).
+   - *Dar ce s-ar întâmpla dacă un nod rău-intenționat `AS 65066` ar anunța `198.51.100.0/23` adăugând fals la capătul listei `AS_PATH` chiar numărul legitim `65002` (`AS_PATH: 65066 65002`)?!*
+   - Observă cât de mult îl limitează deja `maxlen 23`: în primul rând, **nu mai poate folosi trucul sub-prefixului `/24`** (`24 > 23` rămâne `ovs: invalid`! Respectă întotdeauna **`RFC 9319`**: setează `maxlen` exact la lungimea prefixului pe care îl anunți efectiv!). În al doilea rând, calea falsificată `65066 65002` este mai lungă cu un hop!
+2. **Închiderea completă a lanțului (`Prefix Filters` + `ASPA`)**:
+   - Pe porturile directe către clienți, filtrul explicit `allow from $cust prefix-set "cust-65066" source-as 65066` oprește pe loc anunțul!
+   - La nivel global între operatori, echipa OpenBSD **`rpki-client` / `OpenBGPD`** și IETF au dezvoltat obiectele **ASPA (*Autonomous System Provider Authorization*)**, prin care fiecare AS semnează criptografic *lista furnizorilor săi autorizați de tranzit*, detectând automat căile `AS_PATH` contrafăcute!
+</UnderTheHood>
+
+---
+
+## 4. Configurații de producție multi-vendor: OpenBSD `OpenBGPD` și MikroTik RouterOS v7
+
+### 4.1 OpenBSD `OpenBGPD` (`isp-as65001`): `roa-set`, `ovs invalid` și filtre MANRS (`Laboratorul 13`)
+
+Pe routerele OpenBSD conectate la Internet, serviciul nativ `rpki-client` generează automat fișierul `/var/db/rpki-client/openbgpd` inclus în `/etc/bgpd.conf`. În **Laboratorul 13 izolat**, definim aceeași structură `roa-set` direct în `/etc/bgpd.conf`:
+
+```sh node=node-isp-as65001 title="Blindarea routerului de tranzit AS 65001 cu RPKI roa-set și filtre MANRS în OpenBSD"
+cat << 'EOF' > /etc/bgpd.conf
+AS 65001
+router-id 172.16.13.1
+holdtime 15
+
+network 10.130.0.0/24
+
+# 1. Tabelă criptografică Route Origin Authorization (RFC 6811 + RFC 9319 maxlen strict!)
+roa-set {
+    198.51.100.0/23 maxlen 23 source-as 65002
+}
+
+# 2. Liste explicite MANRS de prefixe permise per client
+prefix-set "cust-as65002" { 198.51.100.0/23 }
+prefix-set "cust-as65066" { 192.0.2.0/24 }
+
+neighbor 172.16.13.2 {
+    remote-as 65002
+    descr "Client-Legitim-AS65002"
+    max-prefix 25 restart 10
+}
+
+neighbor 172.16.66.2 {
+    remote-as 65066
+    descr "Client-Peer-AS65066"
+    max-prefix 25 restart 10
+}
+
+# 3. Respinge IMEDIAT orice rută invalidă RPKI (`quick` oprește evaluarea!)
+deny quick from ebgp ovs invalid
+
+# 4. Blochează prefixele IPv4 mai specifice decât /24
+deny quick from ebgp inet prefixlen > 24
+
+# 5. Permite fiecărui vecin EXCLUSIV propriul prefix-set și propriul ASN!
+allow from 172.16.13.2 prefix-set "cust-as65002" source-as 65002
+allow from 172.16.66.2 prefix-set "cust-as65066" source-as 65066
+allow to ebgp prefix 10.130.0.0/24
+EOF
+
+chmod 0600 /etc/bgpd.conf
+bgpd -nv -f /etc/bgpd.conf && bgpctl reload
+
+# Verifică starea RPKI (`V` = Valid, `I` = Invalid) în RIB și ruta activă în FIB!
+bgpctl show rib ovs invalid
+bgpctl show rib detail 198.51.100.80
+bgpctl show fib 198.51.100.80
+```
+
+### 4.2 Validarea RPKI prin protocolul RTR în MikroTik RouterOS v7
+
+**MikroTik RouterOS v7** se conectează prin protocolul standard **RTR (`RFC 8210`)** la un validator local (`rpki-client`, `Routinator`) și evaluează starea `rpki-verify` direct în `/routing/filter/rule`:
+
+```sh os="MikroTik RouterOS v7 (Router de tranzit)" title="Configurare validare RPKI RTR + filtru de client MANRS în RouterOS v7"
+# 1. Conectare la cache-ul validator RPKI prin RTR (port TCP 8282 / 323)
+/routing/rpki add group=rpki-validators address=10.130.0.250 port=8282 expire-interval=3600
+
+# 2. Respinge rutele invalide RPKI și validează prefixul + ASN-ul clientului!
+/routing/filter/rule add chain=cust-as65002-in \
+    rule="rpki-verify rpki-validators; if (rpki == invalid) { reject; }"
+/routing/filter/rule add chain=cust-as65002-in \
+    rule="if (dst == 198.51.100.0/23 && bgp-as-path 65002$) { accept; } else { reject; }"
+
+# Inspectează tabela ROA primită și validitatea rutelor BGP:
+/routing/rpki/roa print
+/routing/route print detail where bgp
+```
+
+---
+
+## 5. Exercițiu practic pe fir în Etherloom: blocarea sub-prefixului neautorizat (`Laboratorul 13`)
+
+<EtherloomLabCard labId="13-bgp-subprefix-hijack-filtering" />
+
+### Verifică singur pe fir
+1. **Pornește Laboratorul 13 (`13-bgp-subprefix-hijack-filtering`)** (sau descarcă pachetul complet **`13-bgp-subprefix-hijack-filtering-bundle.zip`**) și configurează `client-eye` (`10.130.0.10`), `isp-as65001` (OpenBSD), `legit-as65002` (MikroTik CHR care anunță `198.51.100.0/23`) și `rogue-as65066` (`172.16.66.2`).
+2. **Observă cum `/24` învinge `/23` în `FIB` fără RPKI**: Pornește **Record `.pcap`** pe **`link-isp-legit`** și **`link-isp-rogue`**. Cu politica inițială permisivă din Pasul 2 pe `isp-as65001`, pornește `bgpd` pe `rogue-as65066` pentru a anunța `198.51.100.0/24`:
+   - Inspectează **`link-isp-rogue`** în **`tcpflowy`**: identifică pachetul `TCP/179` `BGP UPDATE` (`NLRI: 198.51.100.0/24`, `AS_PATH: 65066`).
+   - Rulează `bgpctl show fib 198.51.100.80` pe `isp-as65001`: deși `AS 65002` avea `localpref 200`, `FIB`-ul alege `172.16.66.2` prin `Longest-Prefix Match`!
+3. **Activează `roa-set` + filtrele MANRS și reîncarcă**: Aplică fișierul `/etc/bgpd.conf` întărit din Pasul 3 (`roa-set` + `deny quick from ebgp ovs invalid` + `prefix-set`) și execută `bgpctl reload`:
+   - Rulează `bgpctl show rib all` — confirmă că ruta `198.51.100.0/24` este marcată `ovs: invalid` și exclusă din selecție, `bgpctl show fib 198.51.100.80` indică din nou `172.16.13.2` (`AS 65002`), iar **`link-isp-legit`** preia instantaneu tot traficul clientului!

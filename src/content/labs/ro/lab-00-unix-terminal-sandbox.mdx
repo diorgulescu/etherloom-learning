@@ -1,0 +1,98 @@
+---
+title: "Laborator UNIX fără stres: Alpine Linux ↔ FreeBSD față în față"
+subtitle: "Antrenament Copy-on-Write fără niciun risc: explorează arborele /, editează fișiere în ee/nano/vi, construiește pipe-uri de analiză, compară ss -tulnp cu sockstat -4l și transmite mesaje live pe fir."
+labId: "lab-00-unix-terminal-sandbox"
+number: 0
+difficulty: "Absolute Beginner"
+estimatedMinutes: 25
+---
+
+## De ce nu poți strica absolut nimic aici
+
+Fiecare mașină virtuală din Etherloom pornește de pe un disc diferențial **Copy-on-Write (`.qcow2`)** așezat peste un șablon de bază protejat la scriere (`0444`). Chiar dacă ai șterge din greșeală `/etc` în `alpine-box` sau `freebsd-box`, Mac-ul tău rămâne 100% neatins — iar un singur clic pe **Reset Disk** readuce mașina la starea inițială în două secunde.
+
+## Tabelul nodurilor și interfețelor
+
+| Nod | Familia OS (Guest) | Interfață | Adresă MAC | IPv4 / Rol |
+| :--- | :--- | :--- | :--- | :--- |
+| `alpine-box` (`node-alpine-box`) | Alpine Linux (`musl` + BusyBox + `iproute2`) | `eth0` | `52:54:00:00:00:10` | `10.0.0.10/24` (CLI Linux & emițător Netcat) |
+| `freebsd-box` (`node-freebsd-box`) | FreeBSD RELEASE (Sistem BSD integrat) | `vtnet0` | `52:54:00:00:00:20` | `10.0.0.20/24` (CLI BSD & receptor `:8080`) |
+
+---
+
+## Ghid practic pas cu pas în consolă
+
+### Pasul 1: Explorează `/` față în față pe Linux și FreeBSD
+Autentifică-te ca `root` (fără parolă pe ambele șabloane) și compară modul în care Linux și BSD organizează arborele unificat `/`:
+
+```sh node=node-alpine-box title="Inspectează arborele / și informațiile despre kernel pe Alpine Linux"
+pwd
+whoami && id
+ls -la /
+ls /etc | head -n 8
+cat /proc/version
+```
+
+```sh node=node-freebsd-box title="Compară /etc cu /usr/local/etc și sysctl pe FreeBSD"
+pwd
+whoami && id
+ls -la /
+ls -ld /etc /usr/local/etc
+sysctl hw.model kern.ostype kern.osrelease
+```
+
+### Pasul 2: Editează text fără panică (`ee` & `vi`) și construiește un `pipe`
+Deschide mai întâi editorul prietenos fără moduri **Easy Editor (`ee`)** pe FreeBSD — scrie un rând, apasă `Esc` pentru meniu și alege **leave editor → save changes**:
+
+```sh node=node-freebsd-box title="Editează un mesaj de bun-venit cu Easy Editor (ee) pe FreeBSD"
+ee /tmp/greeting.txt
+cat /tmp/greeting.txt
+```
+
+Exersează apoi secvența de supraviețuire **`vi`** pe `alpine-box` (`vi /tmp/motd.txt` → apasă `i` pentru inserare → apasă `Esc` → tastează `:wq` și `Enter`), după care generează un jurnal HTTP prin Heredoc cu ghilimele simple și filtrează-l printr-un `pipe` în 5 etape:
+
+```sh node=node-alpine-box title="Generează un jurnal prin Heredoc și filtrează-l printr-un pipe în 5 etape"
+cat << 'EOF' > /tmp/access.log
+203.0.113.45 GET /admin.php 404
+192.0.2.10 GET /index.html 200
+198.51.100.9 GET /wp-login.php 404
+203.0.113.45 GET /.env 404
+203.0.113.45 GET /backup.zip 404
+EOF
+
+cat /tmp/access.log | grep "404" | awk '{print $1}' | sort | uniq -c
+```
+
+### Pasul 3: Activează firul virtual, inspectează `socket`-urile (`sockstat` vs `ss`) și trimite `SIGTERM`
+Configurează adresele IPv4 la ambele capete ale cablului `link-unix-wire`, pornește în fundal un proces `nc -lk 8080` pe FreeBSD redirecționat în `/tmp/inbox.log`, găsește-i `PID`-ul cu `sockstat -4l`, trimite un mesaj de pe Alpine și închide procesul curat cu semnalul politicos `SIGTERM`:
+
+```sh node=node-freebsd-box title="Activează vtnet0, pornește receptorul în fundal pe :8080 și află PID-ul"
+ifconfig vtnet0 inet 10.0.0.20/24 up
+ifconfig vtnet0
+nc -lk 8080 >> /tmp/inbox.log &
+sockstat -4l
+```
+
+```sh node=node-alpine-box title="Activează eth0, verifică portul TCP 8080 și trimite un mesaj pe fir"
+ip addr add 10.0.0.10/24 dev eth0
+ip link set eth0 up
+ip -br link show eth0
+ping -c 2 10.0.0.20
+echo "Salut FreeBSD de pe Alpine prin fd 1 stdout!" | nc -w 1 10.0.0.20 8080
+ss -tan
+```
+
+```sh node=node-freebsd-box title="Citește mesajul sosit și oprește nc curat cu SIGTERM (15)"
+cat /tmp/inbox.log
+# Oprește procesul politicos cu SIGTERM și verifică codul de ieșire ($?):
+pkill -TERM nc
+echo "Cod de iesire: $?"
+sockstat -4l
+```
+
+---
+
+## Ce să urmărești în Wireshark și `tcpflowy`
+- Fă clic dreapta pe cablul **`link-unix-wire`** în Etherloom Studio și alege **Live Wireshark** (sau **Record `.pcap` → Dissect with `tcpflowy`**) înainte de a trimite mesajul Netcat la Pasul 3.
+- **Filtru Wireshark**: `arp || icmp || tcp.port == 8080`.
+- Observă cum o simplă înlănțuire în terminal (`echo "..." | nc 10.0.0.20 8080`) transformă fluxul standard de ieșire (`fd 1`) în cadre Ethernet II reale (`52:54:00:00:00:10 → 52:54:00:00:00:20`), o rezoluție ARP și o sesiune TCP completă reconstruită octet cu octet în **`tcpflowy`** — puntea directă către **Modulul 01**!

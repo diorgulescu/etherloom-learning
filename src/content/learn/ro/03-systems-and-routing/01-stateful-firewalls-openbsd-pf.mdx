@@ -1,0 +1,272 @@
+---
+title: "Filosofia și practica filtrării cu stare a pachetelor (OpenBSD pf și nftables)"
+subtitle: "De ce listele ACL fără stare eșuează în rețele reale, cum urmăresc tabelele de stări ferestrele TCP și sesiunile UDP/ICMP, regula last-match-wins în OpenBSD pf vs. Linux nftables și diferența pe fir dintre block drop și block return."
+track: "03-systems-and-routing"
+chapterOrder: 1
+difficulty: "Intermediate"
+estimatedMinutes: 30
+linkedLabId: "03-openbsd-pf-stateful-nat"
+---
+
+import { PacketXRay, UnderTheHood, AttackDefenseSplit, EtherloomLabCard } from '../../../../components/interactive';
+
+## 1. Dilema paznicului cu amnezie (de ce listele ACL fără stare eșuează)
+
+Imaginează-ți că trebuie să protejezi poarta de acces dintre rețeaua unui birou de inginerie (`192.168.10.0/24`) și Internetul public (`203.0.113.0/24`). Cerința de securitate pare banală: *„Colegii din interior au voie să acceseze orice site HTTPS din Internet, dar niciun necunoscut din Internet nu are voie să inițieze conexiuni către calculatoarele noastre interne.”*
+
+Dacă routerul tău dispune doar de un **filtru de pachete fără stare (`stateless packet filter` / `ACL`)** — mecanismul clasic al routerelor din anii 1990, care inspectează fiecare pachet izolat, fără nicio memorie despre ce a trecut pe fir cu o milisecundă înainte — te lovești imediat de o contradicție imposibilă:
+
+1. Când `lan-host` (`192.168.10.10`, port efemer `54112`) inițiază o conexiune către `wan-srv` (`203.0.113.80`, portul `443`), regula ta de ieșire permite `192.168.10.0/24 → any port 443`.
+2. O jumătate de milisecundă mai târziu, serverul `wan-srv` răspunde de la **`203.0.113.80:443 → 192.168.10.10:54112`**. Deoarece filtrul fără stare suferă de amnezie completă, el nu știe că `lan-host` a cerut această conversație!
+3. Ca să lase răspunsurile web să se întoarcă, administratorii anilor '90 erau nevoiți să scrie reguli permisive precum: *„Permite la intrare orice pachet TCP care vine de la portul sursă `443` sau care are bitul `ACK` setat către porturile `1024–65535`.”*
+4. Atacatorii au exploatat instantaneu breșa: dacă își fixau portul sursă al scanerului la **`443`** (`nmap -g 443`) sau trimiteau sonde cu fanionul **`ACK` activ** (`nmap -sA`), lista ACL fără stare îi lăsa să treacă nestingheriți direct în rețeaua internă!
+
+Un **`firewall` cu stare (`stateful packet filter`)** — consacrat în lumea UNIX prin celebrul **OpenBSD `pf` (*Packet Filter*)** și implementat în Linux-ul modern prin **`nftables` (`nf_conntrack`)**, respectiv în NetBSD prin **`npf`** — rezolvă definitiv această problemă oferind kernelului o memorie rapidă și strictă a sesiunilor active:
+
+- Setul de reguli este evaluat **o singură dată pe conexiune**: exact la primul pachet care cere deschiderea sesiunii (un `TCP SYN` curat, verificat prin masca `flags S/SA`).
+- Dacă o regulă `pass` aprobă acel `SYN`, kernelul înregistrează o **intrare de stare (`state entry`)** într-o structură din RAM, reținând tuplul de 5 elemente, direcția, translatarea NAT (dacă există) și **limitele exacte pe 32 de biți ale numerelor de secvență `SEQ` și ale ferestrei TCP** pentru ambii parteneri.
+- Fiecare pachet ulterior al conversației (`SYN,ACK`, `PSH,ACK`, `FIN`, retransmiteri și chiar **erorile ICMP asociate** care citează acea conexiune!) este verificat **mai întâi în tabela de stări** în câteva nanosecunde, ocolind evaluarea regulilor până la închiderea sau expirarea conexiunii!
+
+### Ce vei demonstra direct pe fir
+- De ce OpenBSD `pf` aplică implicit masca `flags S/SA` pe orice regulă `pass` și cum urmărește tabela de stări **ferestrele TCP**, **conversațiile UDP** și **erorile ICMP asociate (`related`)**.
+- Cum se compară modelul de evaluare **„ultima regulă potrivită câștigă” (`last-matching-rule-wins`)** din OpenBSD `pf` (împreună cu directiva `quick`, macro-urile, parantezele dinamice `($wan_if)` și tabelele `<bruteforce>`) cu lanțurile de cârlige (`hooks`) din **Linux `nftables`**.
+- Diferența exactă pe fir în **`tcpflowy`** între **`block drop`** (tăcere completă → `SYN_TIMEOUT`) și **`block return`** (`TCP RST, ACK` / `ICMP Unreachable` → `RESET` instantaneu).
+- Cum citești telemetria binară a pachetelor blocate în timp real cu `tcpdump -nettti pflog0` și `pfctl -ss`.
+
+---
+
+## 2. Interiorul mașinii de stări: ferestre TCP, cronometre UDP și erori ICMP
+
+### 2.1 Verificarea strictă `flags S/SA` și validarea ferestrei de secvență
+
+Cum previne un `firewall` cu stare pachetele falsificate injectate la mijlocul unei sesiuni? Apasă pe câmpurile **`Fanioane de control TCP`** (`tcp_flags`) și **`Număr de secvență (SEQ)`** (`tcp_seq`) în `<PacketXRay />` de mai jos:
+
+<PacketXRay protocol="tcp" defaultField="tcp_flags" />
+
+În OpenBSD `pf`, o regulă concisă precum `pass in on $lan_if proto tcp from ($lan_if:network) to any` este extinsă automat de parser la **`flags S/SA keep state`**:
+- Notația cu mască **`S/SA`** înseamnă: *„verifică **doar** biții `SYN` (`S`) și `ACK` (`A`); impune ca `SYN` să fie `1`, iar `ACK` să fie `0`”* (lăsând biții moderni de congestie `ECE`/`CWR` liberi să fie negociați fără blocaje false!).
+- Orice pachet neinvitat `SYN,ACK`, `ACK` gol, `FIN` sau `Xmas` (`FIN+PSH+URG`) care sosește fără o stare activă pică testul de tabelă, pică și condiția `flags S/SA` și este aruncat pe loc.
+- Mai mult: spre deosebire de filtrele superficiale care verifică doar adresele IP și porturile, OpenBSD `pf` și Linux `nf_conntrack` urmăresc **numerele `SEQ`, `ACK` și fereastra scalată (`rwnd × 2^WS`)** la fiecare pachet! Dacă un atacator ghicește portul sesiunii tale BGP sau SSH și trimite o rafală de pachete `TCP RST` cu numere `SEQ` aleatoare ca să îți întrerupă conexiunea, `pf` observă că `SEQ`-ul cade în afara ferestrei curente, incrementează contorul `bad-offset` (`pfctl -si`) și blochează `RST`-ul falsificat!
+
+<AttackDefenseSplit
+  title="Sonde ACK/FIN fără stare vs. Filtrare strictă cu stare (flags S/SA)"
+  vectorTag="Arhitectură Firewall"
+  attackTitle="Ocolirea ACL-ului fără stare (nmap -sA / -g 443)"
+  defenseTitle="Validare S/SA + Fereastră de secvență în pf / nftables"
+>
+  <div slot="attack">
+    <p class="mb-2">Împotriva unui router vechi cu ACL fără stare care permite la intrare orice pachet cu bitul <code>ACK</code> sau cu portul sursă <code>443</code>:</p>
+    <ul class="list-disc pl-5 space-y-1.5">
+      <li>Atacatorul construiește un segment TCP brut cu <code>Flags = ACK (0x10)</code>, <code>SrcPort = 443</code> și <code>DstPort = 5432</code> (PostgreSQL).</li>
+      <li>ACL-ul fără stare vede <code>ACK == 1</code>, presupune naiv că face parte dintr-o descărcare HTTPS inițiată din interior și îl trimite în LAN!</li>
+      <li>Serverul intern răspunde cu <code>TCP RST</code>, dezvăluind atacatorului ce gazde interne sunt active în spatele routerului.</li>
+    </ul>
+  </div>
+  <div slot="defense">
+    <p class="mb-2">Împotriva OpenBSD <code>pf</code> (<code>flags S/SA keep state</code>) sau Linux <code>nftables</code> (<code>ct state established,related</code>):</p>
+    <ul class="list-disc pl-5 space-y-1.5">
+      <li><strong>Pasul 1 (Căutare în stări):</strong> Kernelul caută tuplul <code>(IP_Atacator:443 ↔ 192.168.10.10:5432, proto 6)</code> în arborele de stări — <strong>0 potriviri</strong>.</li>
+      <li><strong>Pasul 2 (Evaluarea regulilor):</strong> Deoarece <code>Flags = 0x10 (ACK)</code> nu respectă masca <code>flags S/SA</code> (lipsește <code>SYN</code>!), nicio regulă <code>pass</code> nu poate deschide o stare nouă.</li>
+      <li><strong>Rezultat:</strong> Pachetul este oprit chiar la intrarea în <code>vio1</code> și jurnalizat pe <code>pflog0</code>; niciun octet nu ajunge în LAN!</li>
+    </ul>
+  </div>
+</AttackDefenseSplit>
+
+### 2.2 Cum urmărește un `firewall` „cu stare” protocoalele UDP și ICMP?
+
+O întrebare excelentă apare imediat: *„Protocolul UDP nu are nici `SYN`, nici `FIN` — cum poate exista o stare pentru UDP?!”*
+
+Atât `pf`, cât și `nftables` mențin **pseudo-stări bazate pe cronometre adaptive** asociate tuplului de 5 elemente:
+1. **Pseudo-sesiuni UDP**: Când `lan-host` (`192.168.10.10:51902`) trimite o interogare DNS (`UDP`) către `9.9.9.9:53`, `pf` creează starea `192.168.10.10:51902 -> 9.9.9.9:53 SINGLE:NO_TRAFFIC` cu un cronometru scurt `udp.first` (`60s` implicit). În clipa în care `9.9.9.9:53` răspunde exact către `:51902`, starea trece în `MULTIPLE:MULTIPLE` (`60s` de inactivitate glisantă). Orice pachet UDP venit de la *altă* adresă sau alt port este blocat!
+2. **ICMP Echo (`ping`)**: Starea este indexată folosind câmpul pe 16 biți **ICMP `Identifier` (`id`)**! O cerere `Echo Request (Type 8, id=0x4a12)` permite la întoarcere *exclusiv* un `Echo Reply (Type 0, id=0x4a12)` înainte de expirarea cronometrului `icmp.first` (`20s`).
+3. **Erori ICMP asociate (`Path MTU Discovery` și `traceroute`)**: Ce se întâmplă când segmentul tău TCP (`203.0.113.1:61042 → 198.51.100.80:443`, `DF=1`) întâlnește pe traseu un router intermediar (`198.51.100.254`) cu MTU redus la `1420` octeți? Acel router trimite înapoi eroarea **ICMP Type 3 Code 4 (`Fragmentation Needed`)** de pe *propria lui adresă IP* (`198.51.100.254`), cu care tu nu ai vorbit niciodată! Deoarece standardul RFC 792 obligă orice eroare ICMP să includă în `payload`-ul ei **antetul IP original + primii 8 octeți din antetul L4 care au provocat eroarea**, `pf` și `nf_conntrack` (`ct state related`) citesc antetul TCP citat în interiorul mesajului ICMP, verifică dacă sesiunea `203.0.113.1:61042 → 198.51.100.80:443` există în tabela de stări, aplică inversarea NAT dacă este cazul și livrează eroarea legitimă către `lan-host`!
+
+### 2.3 Semantica evaluării: OpenBSD `pf` vs. Linux `nftables`
+
+Înainte să scrii configurații de producție, fixează clar diferența fundamentală dintre cele două motoare:
+
+```text
+  OPENBSD pf (/etc/pf.conf)                      LINUX nftables (/etc/nftables.conf)
+  ─────────────────────────                      ───────────────────────────────────
+  1. Căutarea în tabela de stări rulează PRIMA!  1. Cârlige Netfilter (prerouting → input /
+     (Potrivire? Pachetul trece în O(log N)!)       forward → output → postrouting)
+  2. Nu există stare? Evaluează SUS → JOS:       2. În interiorul unui lanț, regulile curg
+     • ULTIMA REGULĂ POTRIVITĂ CÂȘTIGĂ!             SUS → JOS, iar PRIMUL VERDICT CÂȘTIGĂ!
+     • Cuvântul-cheie `quick` oprește            3. De aceea, prima linie din `forward`/`input`
+       evaluarea pe loc (ieșire imediată).          TREBUIE să declare explicit:
+     • Începi cu `block log all` sus, apoi          `ct state established,related accept`!
+       adaugi excepțiile `pass` mai jos!
+```
+
+De ce au ales creatorii OpenBSD regula **„ultima potrivire câștigă” (`last-matching-rule-wins`)** în `pf`? Fiindcă o politică de securitate clară curge firesc **de la general la particular**:
+1. Linia 1 fixează postura implicită `default-deny`: `block log all` (*blochează tot*).
+2. Linia 2 permite subrețeaua internă: `pass in on $lan_if from 192.168.10.0/24 to any`.
+3. Linia 3 izolează o imprimantă nesigură din acea subrețea: `block in on $lan_if from 192.168.10.250 to any`. Fiind plasată *după* linia 2, regula mai specifică suprascrie natural permisiunea generală! În paralel, regulile de igienă perimetrală — precum `antispoof quick for $wan_if` sau `block in quick from <bruteforce>` — folosesc **`quick`** chiar în vârful fișierului pentru a arunca pachetele ostile instantaneu.
+
+### 2.4 `block drop` vs. `block return` — semnătura pe fir în `tcpflowy`
+
+Când firewall-ul blochează o conexiune neautorizată, are două moduri complet diferite de a reacționa pe cablu:
+
+| Politică | Comportament pe fir la un `TCP SYN` / `UDP` blocat | Ce vede emițătorul și disectorul `tcpflowy` | Unde se folosește în producție |
+| :--- | :--- | :--- | :--- |
+| **`block drop`** *(implicit în OpenBSD)* | **Tăcere radio absolută** (`0` octeți trimiși înapoi). | Emițătorul așteaptă `1s`, retrimite `SYN`, așteaptă `2s`, `4s`… (`SYN_TIMEOUT` după `30–75s`). Încetinește scanerele de `100×` și nu consumă lățime de bandă! | **Interfețe WAN expuse la Internet** (`vio1`). |
+| **`block return`** | Trimite pe loc **`TCP RST, ACK`** (pentru TCP) sau **`ICMP Port Unreachable`** (pentru UDP). | **`RESET (RST)`** (`Connection refused`) în `< 1 ms`! | **Interfețe interne LAN / DMZ** (`vio0`), ca aplicațiile interne prost configurate să primească eroare imediat, fără să blocheze fire de execuție timp de un minut! |
+
+*(Sfat practic: în OpenBSD `pf` poți combina ambele strategii simultan — setezi global `set block-policy drop` pentru WAN și adaugi `block return in on $lan_if` pentru clienții interni!)*
+
+---
+
+## 3. Sub capotă: arbori roșu-negru, tabele hash RCU și `pflog0`
+
+<UnderTheHood title="Arborii de stare roșu-negru din OpenBSD pf (pf_state_key) vs. tabelele hash RCU din Linux nf_conntrack" tag="OpenBSD sys/net/pf.c & Linux nf_conntrack">
+Cum reușește o mașină virtuală modestă cu OpenBSD sau Linux să verifice sute de mii de pachete pe secundă și să reziste atacurilor de epuizare algoritmică?
+
+1. **OpenBSD `sys/net/pf.c` (`struct pf_state` și dubla cheie `pf_state_key`)**:
+   - OpenBSD organizează stările active în **arbori binari echilibrați roșu-negru (`RB_TREE`)**. Chiar dacă un atacator încearcă să genereze mii de conexiuni special alese pentru a produce coliziuni într-o funcție hash clasică, căutarea într-un arbore roșu-negru este garantată matematic la cel mult **`O(log₂ N)`** (`~17` comparații de pointeri pentru `100.000` de conexiuni simultane!).
+   - Când NAT este activ, o singură structură `pf_state` leagă **două** chei `pf_state_key` (`SK_WIRE` = tuplul public de pe firul WAN; `SK_STACK` = tuplul privat din LAN). Astfel, pachetele de răspuns găsesc atât permisiunea de trecere, cât și adresa internă de destinație printr-o **singură** căutare!
+2. **Linux `net/netfilter/nf_conntrack_core.c`**:
+   - Linux stochează perechile de tupluri (`ORIGINAL` și `REPLY`) într-o tabelă hash fără blocaje globale bazată pe **RCU (*Read-Copy-Update*)** și funcția criptografică **SipHash-2-4** inițializată cu o cheie secretă la pornirea kernelului — oferind căutare medie `O(1)` pe procesoare multi-core și imunitate la coliziuni intenționate.
+3. **Telemetrie binară fără formatare de text în kernel (`pflog0`)**:
+   - Formatarea șirurilor ASCII `syslog` în timpul unui atac `SYN flood` ar sufoca procesorul! În schimb, cuvântul-cheie `log` din OpenBSD copiază antetul pachetului împreună cu o structură binară compactă `struct pfloghdr` (numărul regulii, acțiunea `block`/`pass`, direcția, interfața) direct pe pseudo-interfața BPF **`pflog0`**, de unde `pflogd` sau `tcpdump -nettti pflog0` o decodifică în siguranță în spațiul utilizator!
+</UnderTheHood>
+
+---
+
+## 4. Configurații reale multi-OS și telemetrie în timp real
+
+### 4.1 OpenBSD `/etc/pf.conf` + inspecție cu `pfctl` și `pflog0`
+
+Iată un fișier `/etc/pf.conf` complet de producție pentru `pf-gw` (`vio0` LAN `192.168.10.1/24`, `vio1` WAN `203.0.113.1/24`), care ilustrează **parantezele dinamice pe interfețe**, **tabelele dinamice în RAM** (`<bruteforce>`), **limitarea ratei de conectare SSH**, **NAT** și **politicile diferențiate WAN vs. LAN**:
+
+```sh os="OpenBSD pf (/etc/pf.conf)" title="Firewall cu stare de producție + tabelă dinamică anti-bruteforce în OpenBSD"
+lan_if = "vio0"
+wan_if = "vio1"
+web_dmz = "192.168.10.10"
+
+# Tabelă radix în RAM (modificabilă dinamic prin pfctl -t fără reîncărcarea regulilor!)
+table <bruteforce> persist
+table <rfc1918> const { 10/8, 172.16/12, 192.168/16 }
+
+set skip on lo
+set block-policy drop
+set loginterface $wan_if
+
+# Normalizarea fragmentelor și randomizarea câmpului IPv4 ID
+match in all scrub (no-df random-id max-mss 1460)
+
+# Translatarea sursei la ieșire (NAT Masquerading)
+match out on $wan_if inet from ($lan_if:network) to any nat-to ($wan_if:0)
+
+# 1. Politică default-deny (pe WAN aruncă tăcut; în LAN răspunde rapid cu RST/ICMP!)
+block log all
+block return in on $lan_if all
+
+# 2. Igienă perimetrală cu ieșire imediată (`quick` oprește evaluarea restului fișierului)
+antispoof quick for { $lan_if, $wan_if }
+block in quick on $wan_if from { <bruteforce>, <rfc1918> } to any
+
+# 3. Protecție SSH: peste 10 conexiuni în 10s adaugă IP-ul în <bruteforce> și îi taie stările!
+pass in on $wan_if inet proto tcp from any to ($wan_if) port 22 \
+    flags S/SA keep state \
+    (max-src-conn 15, max-src-conn-rate 10/10, overload <bruteforce> flush global)
+
+# 4. Port forwarding WAN :8080 -> aplicația internă :8080
+pass in on $wan_if inet proto tcp from any to ($wan_if) port 8080 rdr-to $web_dmz port 8080
+pass out on $lan_if inet proto tcp from any to $web_dmz port 8080
+
+# 5. Permite traficul inițiat din LAN (TCP/UDP/ICMP) cu urmărirea stării
+pass in on $lan_if inet proto { tcp, udp, icmp } from ($lan_if:network) to any
+pass out on $wan_if inet proto { tcp, udp, icmp } from ($wan_if) to any
+```
+
+Validează sintaxa (`-nf`), încarcă setul de reguli (`-f`), verifică contoarele pe fiecare regulă (`-vvsr`) și urmărește în direct pachetele respinse pe **`pflog0`**:
+
+```sh node=node-pf-gw title="Validare sintactică, contoare pe reguli și telemetrie live pe pflog0"
+pfctl -nf /etc/pf.conf && pfctl -f /etc/pf.conf
+
+# Afișează tabela de stări active și contoarele de pachete/octeți per regulă
+pfctl -ss
+pfctl -vvsr | head -n 14
+
+# Urmărește în timp real ce regulă exactă a blocat un pachet și pe ce interfață!
+tcpdump -n -e -ttt -i pflog0
+# 00:00:00.000000 rule 0/0(match): block in on vio1: 203.0.113.80.49812 > 203.0.113.1.9999: Flags [S], seq 289104411, win 64240
+
+# Inspectează sau deblochează o adresă din tabela <bruteforce> la cald:
+pfctl -t bruteforce -T show
+pfctl -t bruteforce -T delete 203.0.113.99
+```
+
+### 4.2 Configurația echivalentă în Linux `/etc/nftables.conf` (Debian / Alpine)
+
+Compară exact aceeași arhitectură cu stare scrisă în **Linux `nftables`** (subsistemul modern care a unificat vechile utilitare `iptables`, `ip6tables`, `arptables` și `ebtables` într-o singură mașină virtuală atomică în kernel):
+
+```sh os="Linux nftables (/etc/nftables.conf)" title="Firewall cu stare echivalent + set dinamic anti-bruteforce în Linux nftables"
+#!/usr/sbin/nft -f
+flush ruleset
+
+define LAN_IF = eth0
+define WAN_IF = eth1
+define LAN_NET = 192.168.10.0/24
+define WEB_DMZ = 192.168.10.10
+
+table inet filter {
+    set bruteforce {
+        type ipv4_addr
+        flags dynamic, timeout
+        timeout 1h
+    }
+
+    chain input {
+        type filter hook input priority filter; policy drop;
+
+        iifname "lo" accept
+        ct state vmap { established : accept, related : accept, invalid : drop }
+        ip saddr @bruteforce drop
+
+        # Limitare rată SSH (adaugă automat atacatorii în setul @bruteforce)
+        iifname $WAN_IF tcp dport 22 ct state new \
+            add @bruteforce { ip saddr limit rate over 10/minute burst 10 packets } drop
+        iifname $WAN_IF tcp dport 22 ct state new accept
+
+        # Respingere rapidă și explicită pentru clienții interni din LAN
+        iifname $LAN_IF reject with icmpx type admin-prohibited
+    }
+
+    chain forward {
+        type filter hook forward priority filter; policy drop;
+
+        ct state vmap { established : accept, related : accept, invalid : drop }
+        iifname $LAN_IF oifname $WAN_IF ip saddr $LAN_NET accept
+        iifname $WAN_IF oifname $LAN_IF ip daddr $WEB_DMZ tcp dport 8080 ct state new accept
+    }
+}
+
+table ip nat {
+    chain prerouting {
+        type nat hook prerouting priority dstnat;
+        iifname $WAN_IF tcp dport 8080 dnat to $WEB_DMZ:8080
+    }
+    chain postrouting {
+        type nat hook postrouting priority srcnat;
+        oifname $WAN_IF ip saddr $LAN_NET masquerade
+    }
+}
+```
+
+*(În **NetBSD**, filtrul nativ **`npf` (`/etc/npf.conf`)** îmbină eleganța sintactică din `pf` cu scalabilitatea multi-core: `group "external" on $wan_if { pass stateful out final all; pass stateful in final family inet4 proto tcp to $wan_if port ssh; }`, inspectat prin `npfctl show` și `npfctl stats`!)*
+
+---
+
+## 5. Exercițiu practic pe fir în Etherloom: `block return` vs. `block drop`
+
+<EtherloomLabCard labId="lab-03-openbsd-pf-nat" />
+
+### Verifică singur pe fir
+1. **Deschide Laboratorul 03 (`03-openbsd-pf-stateful-nat`)** și configurează nodurile `lan-host`, `pf-gw` și `wan-srv` până la Pasul 2 (`set block-policy return` + `block log all`).
+2. **Pornește captura `.pcap`** pe legătura **`link-pf-wan`** (`pf-gw:vio1 ── wan-srv:eth0`), iar în consola lui `pf-gw` lasă deschis `tcpdump -nettti pflog0`.
+3. **Testează `block return`**: De pe `wan-srv`, încearcă conectarea la portul blocat `:9999` (`nc -zv -w 2 203.0.113.1 9999`). Observă că primești **instantaneu** eroarea `Connection refused`, iar `pflog0` afișează pe loc `rule 0/0(match): block in on vio1`!
+4. **Modifică și compară (`block drop`)**: Pe `pf-gw`, înlocuiește `set block-policy return` cu **`set block-policy drop`**, reîncarcă regulile cu `pfctl -f /etc/pf.conf` și rulează din nou `nc -zv -w 3 203.0.113.1 9999` de pe `wan-srv`. De data aceasta comanda rămâne blocată toate cele `3` secunde până la `Operation timed out`!
+5. **Compară ambele încercări în `tcpflowy`**: Oprește captura pe **`link-pf-wan`** și deschide **`tcpflowy`**:
+   - Prima tentativă (`block return`) arată `SYN` urmat în `< 0,3 ms` de răspunsul **`[RST, ACK]`** (`State: RESET`).
+   - A doua tentativă (`block drop`) arată `SYN` urmat de retransmiteri **`[RETRANS] SYN`** la `+1,0s` și `+3,0s` cu **zero pachete de răspuns** de la `pf-gw` (`State: SYN_TIMEOUT`)!

@@ -1,0 +1,79 @@
+---
+title: "Subrețele IP și rutare statică de la zero"
+subtitle: "Conectează două domenii de difuzare /24 izolate printr-un router cu două interfețe, rezolvă rutarea simetrică de întoarcere și verifică rescrierea MAC și scăderea TTL."
+labId: "02-ip-subnetting-static-routing"
+number: 2
+difficulty: "Beginner"
+estimatedMinutes: 25
+---
+
+## Tabelul nodurilor și adresării interfețelor
+
+| Nod | Sistem de operare *(Compatibil Multi-OS)* | Interfață | Adresă MAC | IPv4 / Rol în subrețea |
+| :--- | :--- | :--- | :--- | :--- |
+| `host-a` (`node-host-a`) | Alpine Linux (`aarch64` HVF) | `eth0` | `52:54:00:20:01:10` | `10.10.1.10/24` (gw `10.10.1.1`) |
+| `rtr-1` (`node-rtr1`) | Alpine Linux *(sau FreeBSD `vtnet0`/`1` / NetBSD `vioif0`/`1`)* | `eth0` / `eth1` | `..:01:01` / `..:02:01` | `10.10.1.1/24` ↔ `10.10.2.1/24` |
+| `host-b` (`node-host-b`) | Alpine Linux (`aarch64` HVF) | `eth0` | `52:54:00:20:02:20` | `10.10.2.20/24` (gw `10.10.2.1`) |
+
+---
+
+## Ghid practic pas cu pas în consolă
+
+### Pasul 1: Configurarea celor două subrețele `/24`
+Pornește `host-a`, `rtr-1` și `host-b`, configurează adresele `/24` și observă eroarea imediată `Network is unreachable` înainte de adăugarea rutelor:
+
+```sh node=node-host-a title="Configurare host-a (10.10.1.10/24)"
+ip addr flush dev eth0
+ip addr add 10.10.1.10/24 dev eth0
+ip link set eth0 up
+ping -c 1 10.10.2.20 || true
+```
+
+```sh node=node-rtr1 title="Configurare rtr-1 (10.10.1.1/24 și 10.10.2.1/24)"
+ip addr flush dev eth0
+ip addr flush dev eth1
+ip addr add 10.10.1.1/24 dev eth0
+ip addr add 10.10.2.1/24 dev eth1
+ip link set eth0 up
+ip link set eth1 up
+```
+
+```sh node=node-host-b title="Configurare host-b (10.10.2.20/24)"
+ip addr flush dev eth0
+ip addr add 10.10.2.20/24 dev eth0
+ip link set eth0 up
+```
+
+### Pasul 2: Activarea înaintării pachetelor (`ip_forward`) și a rutelor simetrice
+Activează `ip_forward=1` pe `rtr-1` (sau `sysctl net.inet.ip.forwarding=1` dacă rulezi varianta pe **FreeBSD** `vtnet0` ori **NetBSD** `vioif0`!) și adaugă rutele pe **ambele** gazde:
+
+```sh node=node-rtr1 title="Activare IPv4 forwarding pe rtr-1 (Linux / BSD)"
+sysctl -w net.ipv4.ip_forward=1
+# Echivalentul FreeBSD / OpenBSD / NetBSD: sysctl net.inet.ip.forwarding=1
+```
+
+```sh node=node-host-a title="Adăugare rută statică de dus pe host-a"
+ip route replace 10.10.2.0/24 via 10.10.1.1
+ip route get 10.10.2.20
+```
+
+```sh node=node-host-b title="Adăugare rută simetrică de întoarcere pe host-b și serviciu :8080"
+ip route replace 10.10.1.0/24 via 10.10.2.1
+sh -c 'printf "HTTP/1.1 200 OK\r\nContent-Length: 23\r\n\r\nROUTED_ACROSS_SUBNETS!\n" | nc -l -p 8080 &'
+```
+
+### Pasul 3: Captură pe ambele fire și testul `TTL=1`
+Pornește **Record `.pcap`** simultan pe `link-lan1` și `link-lan2`, apoi generează un pachet cu `TTL = 1` urmat de o cerere HTTP:
+
+```sh node=node-host-a title="Test expirare TTL=1 și cerere HTTP rutată"
+ping -c 1 -t 1 10.10.2.20 || true
+sh -c 'printf "GET /check HTTP/1.1\r\nHost: 10.10.2.20\r\n\r\n" | nc -w 1 10.10.2.20 8080'
+```
+
+---
+
+## Ce să urmărești în Wireshark și `tcpflowy`
+- **Filtre Wireshark recomandate**: `icmp.type == 11` (`Time Exceeded in Transit`) și `ip.addr == 10.10.2.20`.
+- **Comparația celor două fire (`link-lan1` vs. `link-lan2`)**:
+  - `IP Sursă` (`10.10.1.10`) și `IP Destinație` (`10.10.2.20`) rămân **neschimbate** cap-la-cap.
+  - Adresele `MAC Sursă` / `MAC Destinație` se rescriu complet la trecerea prin `rtr-1`, **`IPv4 TTL` scade de la `64` la `63`**, iar suma de control IPv4 se recalculează!

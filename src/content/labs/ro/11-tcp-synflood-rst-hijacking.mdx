@@ -1,0 +1,87 @@
+---
+title: "Reziliența cozii TCP, SYN Cookies și OpenBSD pf synproxy state"
+subtitle: "Protejează serviciile TCP din DMZ împotriva epuizării cozii SYN_RCVD și anomaliilor de fereastră folosind OpenBSD pf synproxy state, modulate state și RFC 5961."
+labId: "11-tcp-synflood-rst-hijacking"
+number: 11
+difficulty: "Advanced"
+estimatedMinutes: 35
+---
+
+## Tabelul nodurilor și adresării interfețelor
+
+| Nod | Sistem de operare / Echipament | Interfețe | Adresă MAC | IPv4 / Rol în topologie |
+| :--- | :--- | :--- | :--- | :--- |
+| `legit-client` (`node-legit-client`) | Alpine Linux | `eth0` | `52:54:00:b0:01:10` | `198.51.100.10/24` (Client WAN) |
+| `attacker-tcp` (`node-attacker-tcp`) | Debian Linux | `eth0` | `52:54:00:b0:01:66` | `198.51.100.66/24` (Nod diagnostic TCP) |
+| `sw-wan` (`node-sw-wan`) | Switch L2 | `p1..p4` | `02:e1:11:00:01:01..04` | Segment WAN `198.51.100.0/24` |
+| `pf-fw` (`node-pf-fw`) | OpenBSD (`synproxy`) | `vio0` / `vio1` | `..:01:01` / `..:20:01` | `198.51.100.1/24` ↔ `10.110.20.1/24` |
+| `dmz-srv` (`node-dmz-srv`) | Alpine Linux | `eth0` | `52:54:00:b0:20:80` | `10.110.20.80/24` (Serviciu DMZ `:8080`) |
+
+---
+
+## Ghid practic pas cu pas în consolă
+
+### Pasul 1: Configurarea segmentului WAN, a `pf-fw` și a `dmz-srv`
+
+```sh node=node-pf-fw title="Configurare interfețe și rutare pe OpenBSD pf-fw"
+ifconfig vio0 inet 198.51.100.1 netmask 255.255.255.0 up
+ifconfig vio1 inet 10.110.20.1 netmask 255.255.255.0 up
+sysctl net.inet.ip.forwarding=1
+```
+
+```sh node=node-dmz-srv title="Configurare dmz-srv (10.110.20.80/24), SYN cookies și serviciu :8080"
+ip addr flush dev eth0
+ip addr add 10.110.20.80/24 dev eth0
+ip link set eth0 up
+ip route replace default via 10.110.20.1
+sysctl -w net.ipv4.tcp_syncookies=1
+sysctl -w net.ipv4.tcp_rfc1337=1
+sh -c 'while true; do printf "HTTP/1.1 200 OK\r\nContent-Length: 19\r\n\r\nDMZ_SERVICE_ONLINE\n" | nc -l -p 8080; done' &
+```
+
+```sh node=node-legit-client title="Configurare legit-client (198.51.100.10/24)"
+ip addr flush dev eth0
+ip addr add 198.51.100.10/24 dev eth0
+ip link set eth0 up
+ip route replace default via 198.51.100.1
+```
+
+### Pasul 2: Activarea regulilor `synproxy state` + `modulate state` pe `pf-fw`
+
+```sh node=node-pf-fw title="Încărcare scut perimetral synproxy și modulare ISN pe pf-fw"
+cat << 'EOF' > /etc/pf.conf
+wan_if = "vio0"
+dmz_if = "vio1"
+dmz_srv = "10.110.20.80"
+
+set skip on lo
+set block-policy drop
+match in all scrub (no-df random-id reassemble tcp)
+
+block log all
+antispoof quick for { $wan_if, $dmz_if }
+
+pass in on $wan_if inet proto tcp from any to $dmz_srv port 8080 \
+    flags S/SA synproxy state (max-src-conn 30, max-src-conn-rate 15/5)
+pass out on $dmz_if inet proto tcp from any to $dmz_srv port 8080 \
+    flags S/SA modulate state
+pass inet proto icmp icmp-type echoreq keep state
+EOF
+pfctl -nf /etc/pf.conf && pfctl -f /etc/pf.conf && pfctl -e
+```
+
+### Pasul 3: Captură simultană pe `link-fw-wan` și `link-fw-dmz`
+
+```sh node=node-legit-client title="Cerere HTTP completă prin synproxy"
+printf "GET /health HTTP/1.1\r\nHost: 10.110.20.80:8080\r\n\r\n" | nc -w 2 10.110.20.80 8080
+```
+
+```sh node=node-pf-fw title="Inspectarea ferestrelor de secvență validate pe pf-fw"
+pfctl -ss -vv
+```
+
+---
+
+## Ce să urmărești în Wireshark și `tcpflowy`
+- **Inițierea în două etape**: Pe `link-fw-wan`, `pf-fw` răspunde imediat cu `SYN, ACK` (`win = 0`); pe `link-fw-dmz` nu apare **niciun pachet** până după validarea pachetului `ACK` al clientului!
+- **Modularea numerelor `ISN`**: Numerele de secvență pe 32 de biți de pe cele două cabluri sunt complet independente, translatate în timp real de `pf-fw`!

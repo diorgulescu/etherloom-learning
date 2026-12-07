@@ -1,0 +1,177 @@
+---
+title: "How One Public IP Serves a Whole House (SNAT, Masquerade, DNAT & Conntrack)"
+subtitle: "Inside NAPT/PAT: outbound masquerading, kernel connection-tracking state tables, inbound port forwarding (DNAT / rdr-to), why NAT is NOT a firewall, and Linux nftables vs. BSD pf."
+track: "02-engineering"
+chapterOrder: 4
+difficulty: "Intermediate"
+estimatedMinutes: 28
+linkedLabId: "03-openbsd-pf-stateful-nat"
+---
+
+import { PacketXRay, UnderTheHood, EtherloomLabCard } from '../../../../components/interactive';
+
+## 1. Fifty Private Devices Behind One Public Street Address
+
+Every home and small office on the planet lives inside a mathematical contradiction: your ISP hands your router **one single routable IPv4 address** (say `203.0.113.1`), while inside your house sit thirty phones, laptops, TVs, and virtual machines numbered in **RFC 1918 private space** (`192.168.10.10`, `192.168.10.11`, ...).
+
+If `lan-host` (`192.168.10.10`) sends an un-translated HTTP packet straight onto the public Internet addressed to `203.0.113.80`, two things go wrong immediately:
+1.Strict ISP edge routers drop packets with private RFC 1918 source addresses, or—even if the packet reaches `203.0.113.80`—
+2. Ten million homes on Earth **also** have a laptop named `192.168.10.10`! `203.0.113.80` has **no route** back to *your* `192.168.10.10` (`Network is unreachable`).
+
+To survive IPv4 address exhaustion in the mid-1990s, engineers invented **Network Address and Port Translation (`NAPT` / `PAT`, RFC 2663 & RFC 3022)**—universally called **NAT**.
+
+Picture a corporate mailroom in a skyscraper with 200 employees (`192.168.10.x`) sharing a single public street address (`203.0.113.1`):
+- Whenever Alice (`192.168.10.10`, socket `:54112`) mails a package out, the mailroom clerk crosses out her internal desk address, stamps the building's public address **plus a unique extension number (`203.0.113.1:61042`)**, and writes one row into a ledger (**the `conntrack` / `pf` state table**): `192.168.10.10:54112 ↔ 203.0.113.1:61042 ↔ 203.0.113.80:80`.
+- Even if Bob (`192.168.10.11`) happens to pick the **exact same local ephemeral port `:54112`** at the exact same millisecond to visit the same server, the clerk assigns Bob a *different* external port (`203.0.113.1:61043`)!
+- When the server replies to `203.0.113.1:61042`, the clerk looks up `:61042` in the ledger, rewrites the destination back to `192.168.10.10:54112`, and forwards it silently to Alice's desk!
+
+---
+
+## 2. Outbound `SNAT` / `Masquerade` vs. Inbound `DNAT` (`Port Forwarding`)
+
+### 2.1 Tracing Every Rewritten Byte Across Both Wires
+
+In Chapter 1.4, we learned that a pure Layer 3 router **never touches** `Source IP`, `Destination IP`, or Layer 4 TCP/UDP headers. **NAT deliberately breaks that Layer 3/Layer 4 boundary!** Trace an outbound TCP `SYN` crossing `pf-gw` in **Etherloom Lab 03**:
+
+```text
+   Private LAN (link-lan-pf)                   pf-gw (NAT State Table)                  Public WAN (link-pf-wan)
+  ┌──────────────────────────┐             ┌─────────────────────────────┐            ┌──────────────────────────┐
+  │         lan-host         │────────────▶│ vio0 (.10.1)    vio1 (.1)   │───────────▶│         wan-srv          │
+  │      192.168.10.10       │             │                             │            │       203.0.113.80       │
+  └──────────────────────────┘             └─────────────────────────────┘            └──────────────────────────┘
+   Wire A (Outbound):                        State Entry Created:                      Wire B (Outbound):
+   Src IP  : 192.168.10.10                   LAN: 192.168.10.10:54112                  Src IP  : 203.0.113.1  (REWRITTEN!)
+   Src Port: 54112              ═══════════▶ NAT: 203.0.113.1:61042       ═══════════▶ Src Port: 61042        (REWRITTEN!)
+   Dst IP  : 203.0.113.80                    WAN: 203.0.113.80:80                      Dst IP  : 203.0.113.80
+   Dst Port: 80                                                                        Dst Port: 80
+   IP & TCP Checksums: Original                                                        IP & TCP Checksums: BOTH RECOMPUTED!
+```
+
+Look closely at what the kernel must mutate on every single packet of that connection:
+1. **Outbound (`SNAT` / `Masquerading`)**:
+   - Rewrites **`IPv4 Source IP`** (`192.168.10.10 → 203.0.113.1`) and **`TCP/UDP Source Port`** (`54112 → 61042`). *(Wait—what if you run `ping`, which uses **ICMP** and has no TCP/UDP ports?! Cleverly, NAT engines treat the 16-bit **ICMP Echo `Identifier` (`id`)** field as the "port" so ten LAN hosts can `ping 1.1.1.1` simultaneously without mixing up replies!)*
+   - What is the difference between **`SNAT`** and **`Masquerade`**? Static `SNAT` (`snat to 203.0.113.1`) hardcodes a fixed public IP (ideal for data centers with static WAN blocks), whereas **`Masquerade`** (`masquerade` in `nftables` / parentheses `nat-to ($wan_if:0)` in OpenBSD `pf`) dynamically reads whatever IP DHCP or PPPoE currently assigned to the WAN interface!
+2. **Double Checksum Recomputation**:
+   - Click the **`TCP Checksum`** field in `<PacketXRay />` below! Remember that TCP and UDP calculate their 16-bit checksum across a **Layer 3 Pseudo-Header** containing `Source IP` and `Destination IP` *plus* the TCP header and payload. Because NAT alters `Source IP` and `Source Port`, if the NAT gateway only updated the IPv4 Header Checksum and forgot the TCP Checksum, `wan-srv` would silently drop every translated segment as corrupted!
+
+<PacketXRay protocol="tcp" defaultField="tcp_csum" />
+
+3. **Inbound Port Forwarding (`DNAT` / `rdr-to`)**:
+   - Why does `DNAT` have to run **before** the kernel routing decision (`prerouting` hook in Linux / ingress in `pf`), whereas `SNAT` runs **after** routing (`postrouting` / egress)?
+   - Because when an external client connects to `203.0.113.1:8080`, `203.0.113.1` is **the router's own IP**! If `DNAT` didn't rewrite `Destination IP:Port` to `192.168.10.10:8080` *before* routing, the router's kernel would deliver the packet to its own local socket table (and reply `RST` because nothing is listening locally on `:8080`) instead of forwarding it onto `vio0`/`eth0`!
+
+---
+
+## 3. Crucial Engineering Truth: Why NAT Is NOT a Security Firewall!
+
+You will often hear casual home-router guides claim: *"NAT protects your LAN like a firewall because outsiders can't initiate connections in."* **Treat that myth as hazardous in production engineering**, for three concrete wire-verifiable reasons:
+
+1. **Direct Private Routing Bypasses Pure NAT Completely**:
+   - Outbound `SNAT`/`masquerade` only translates packets leaving `wan_if`. Suppose `pf-gw` has `ip.forwarding=1` and a NAT rule, **without** a `block all` firewall policy. Anyone sitting on your WAN L2 segment (`203.0.113.0/24`—such as an adjacent cable-modem neighbor, ISP technician, or compromised DMZ host!) can simply run `ip route add 192.168.10.0/24 via 203.0.113.1` and connect **directly** to `192.168.10.10:22`! The router routes the packet straight onto your private LAN without NAT ever touching it!
+2. **Endpoint-Independent UDP Mappings**:
+   - Depending on RFC 4787 NAT mapping behavior, once an internal device sends a UDP packet to `Server X` from mapped port `:61042`, an **Endpoint-Independent NAT** allows *any* IP on the Internet that guesses `:61042` to send UDP datagrams inward unless **stateful packet filtering** (`Address- and Port-Dependent Filtering`) restricts replies strictly to `Server X:Port Y`!
+3. **IPv6 Restores End-to-End Routing (Zero NAT)**:
+   - On Dual-Stack IPv6 networks, every laptop gets a globally routable `2000::/3` address—there is no NAT obscurity to hide behind! Security comes **exclusively** from an explicit **Default-Deny Stateful Firewall** (`block all` + `pass out keep state` in `pf`; `policy drop` + `ct state established,related accept` in `nftables`). **NAT solves address scarcity; stateful firewall rules enforce security.**
+
+<UnderTheHood title="Inside Kernel NAT State Tables: Linux nf_conntrack Dual Tuples vs. OpenBSD pf_state_key" tag="Kernel State Engines">
+How does a router reverse-translate `1,000,000` packets per second on return without scanning a slow table?
+
+Both Linux and OpenBSD index every NATted connection under **two linked keys** in `O(1)` / `O(log N)` memory:
+- **Linux (`net/netfilter/nf_conntrack_core.c`)**: Allocates one `struct nf_conn` containing `tuplehash[IP_CT_DIR_ORIGINAL]` (`192.168.10.10:54112 → 203.0.113.80:80`) and `tuplehash[IP_CT_DIR_REPLY]` (`203.0.113.80:80 → 203.0.113.1:61042`) inserted into a global RCU hash table! When the server's `SYN,ACK` arrives at `203.0.113.1:61042`, hashing its 5-tuple hits `IP_CT_DIR_REPLY` directly, immediately revealing the original LAN destination `192.168.10.10:54112`!
+- **OpenBSD `pf` (`sys/net/pf.c`)**: Separates each state's keys into **`skw` (`wire` key — what appears on the external cable)** and **`sks` (`stack` key — what the internal network sees)** inside red-black trees, visible live when you run `pfctl -ss` (`192.168.10.10:54112 (203.0.113.1:61042) -> 203.0.113.80:80`).
+</UnderTheHood>
+
+<UnderTheHood title="Why Peer-to-Peer Apps Struggle Behind NAT: Symmetric NAT, STUN (RFC 5389) & Hairpinning" tag="NAT Traversal">
+Why do WireGuard, WebRTC video calls, and multiplayer games need **STUN (`Session Traversal Utilities for NAT`)**?
+- **Endpoint-Independent NAT**: Uses the *same* external port `203.0.113.1:61042` whether `lan-host:51820` talks to a public STUN server or to Peer B—so STUN tells `lan-host` its public `IP:Port`, both peers exchange endpoints and send simultaneous UDP packets (**UDP Hole Punching**), and direct encrypted traffic flows!
+- **Symmetric NAT**: Allocates a *brand-new random external port* for every distinct destination `IP:Port`, breaking STUN predictions and forcing fallback to a relay server (**TURN** / Tailscale **DERP**)!
+</UnderTheHood>
+
+---
+
+## 4. Side-by-Side Multi-OS CLI: Linux `nftables` vs. OpenBSD / FreeBSD `pf` & NetBSD `npf`
+
+In modern Linux (Debian 12+, Alpine, OpenWrt `fw4`), **`nftables` (`nft`)** has cleanly replaced legacy `iptables`. Compare idiomatic outbound Masquerade + inbound `:8080` Port Forwarding across **Linux `nftables`**, **OpenBSD `pf`**, **FreeBSD `pf`**, and **NetBSD `npf`**:
+
+### 4.1 Linux (`nftables` — `/etc/nftables.conf`)
+
+```sh os="Linux (nftables)" title="Outbound Masquerade + Inbound TCP :8080 DNAT + Default-Deny Filter in nftables"
+cat << 'EOF' > /etc/nftables.conf
+flush ruleset
+
+table inet edge {
+  chain prerouting {
+    type nat hook prerouting priority dstnat; policy accept;
+    # Inbound DNAT (Port Forwarding): WAN :8080 -> 192.168.10.10:8080
+    iifname "eth1" tcp dport 8080 dnat ip to 192.168.10.10:8080
+  }
+
+  chain forward {
+    type filter hook forward priority filter; policy drop;
+    ct state { established, related } accept
+    iifname "eth0" oifname "eth1" accept
+    iifname "eth1" ip daddr 192.168.10.10 tcp dport 8080 accept
+  }
+
+  chain postrouting {
+    type nat hook postrouting priority srcnat; policy accept;
+    # Outbound Masquerading on dynamic WAN interface eth1
+    oifname "eth1" ip saddr 192.168.10.0/24 masquerade
+  }
+}
+EOF
+nft -f /etc/nftables.conf
+# Inspect live NAT connection tracking table (apk add conntrack-tools)
+conntrack -L
+```
+
+### 4.2 OpenBSD `pf` vs. FreeBSD `pf` vs. NetBSD `npf`
+
+*(Important BSD detail: OpenBSD modernized `pf` syntax in OpenBSD 4.7 to inline `nat-to` / `rdr-to` modifiers, whereas FreeBSD `pf` retains OpenBSD 4.5 separate `nat on` / `rdr on` statements—knowing this difference saves hours when moving between OpenBSD and FreeBSD/OPNsense/pfSense!)*
+
+```sh os="OpenBSD pf (/etc/pf.conf)" title="Modern OpenBSD pf inline nat-to & rdr-to syntax (Lab 03)"
+lan_if = "vio0"
+wan_if = "vio1"
+
+set skip on lo
+set block-policy return
+block log all
+
+# Outbound Masquerade: ($wan_if:0) tracks dynamic WAN IP automatically
+match out on $wan_if inet from ($lan_if:network) to any nat-to ($wan_if:0)
+pass in on $lan_if inet proto { tcp, udp, icmp } from ($lan_if:network) to any
+pass out on $wan_if inet proto { tcp, udp, icmp } from ($wan_if) to any
+
+# Inbound Port Forwarding: WAN :8080 -> 192.168.10.10:8080
+pass in on $wan_if inet proto tcp from any to ($wan_if) port 8080 rdr-to 192.168.10.10 port 8080
+pass out on $lan_if inet proto tcp from any to 192.168.10.10 port 8080
+```
+
+```sh os="FreeBSD pf & NetBSD npf" title="Equivalent NAT + Port Forward rules on FreeBSD (vtnet*) and NetBSD (npf.conf)"
+# --- FreeBSD /etc/pf.conf (classic separate nat/rdr section BEFORE filter rules!) ---
+# nat on vtnet1 inet from (vtnet0:network) to any -> (vtnet1:0)
+# rdr on vtnet1 inet proto tcp from any to (vtnet1) port 8080 -> 192.168.10.10 port 8080
+# Inspect state table on BOTH OpenBSD and FreeBSD:
+pfctl -ss
+
+# --- NetBSD /etc/npf.conf ---
+# map $ext_if dynamic 192.168.10.0/24 -> $ext_v4
+# map $ext_if dynamic 192.168.10.10 port 8080 <- $ext_v4 port 8080
+# Inspect states on NetBSD: npfctl list
+```
+
+---
+
+## 5. Hands-On Etherloom Wire Exercise: Dual-Wire NAT Proof in `tcpflowy`
+
+Open **Lab 03** inside Etherloom to capture **both sides of `pf-gw` simultaneously** and prove address/port translation visually:
+
+<EtherloomLabCard labId="lab-03-openbsd-pf-nat" />
+
+### Verify It Yourself on the Wire
+
+1. **Arm Both Wires**: Configure `lan-host` (`192.168.10.10`), OpenBSD `pf-gw` (`192.168.10.1` + `203.0.113.1`), and `wan-srv` (`203.0.113.80`—with **no route** to `192.168.10.0/24`!). Click **Record `.pcap`** on **`link-lan-pf`** AND **`link-pf-wan`**.
+2. **Test Outbound Masquerade & Inbound `rdr-to`**: Run an HTTP request from `lan-host` to `203.0.113.80:80`, then from `wan-srv` test both unauthorized port `:9999` and forwarded port `:8080` on `203.0.113.1`.
+3. **Compare State Table & `tcpflowy` Ladders**:
+   - Run `pfctl -ss` on `pf-gw` to read the dual-tuple state (`192.168.10.10:54112 (203.0.113.1:61042) -> 203.0.113.80:80`).
+   - Dissect both `.pcap` files in **`tcpflowy`**: confirm `link-pf-wan` never exposes `192.168.10.10`, `:8080` translates cleanly inward, and `:9999` is terminated at `vio1` with `RESET (RST)` before a single byte touches `link-lan-pf`!

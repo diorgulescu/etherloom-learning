@@ -1,0 +1,170 @@
+---
+title: "În interiorul sistemului viu — Procese, semnale și citirea jurnalelor (logs)"
+subtitle: "Cum prind viață programele în memoria RAM prin fork() și exec(), de ce codul 0 înseamnă succes, cum citești ps aux și top, cum controlezi procesele în fundal, semnalele SIGTERM vs SIGKILL și jurnalele live cu tail -f."
+track: "00-unix-and-terminal"
+chapterOrder: 5
+difficulty: "Beginner"
+estimatedMinutes: 23
+linkedLabId: "lab-00-unix-terminal-sandbox"
+---
+
+import { UnderTheHood, EtherloomLabCard } from '../../../../components/interactive';
+
+## 1. Fișiere inerte pe disc față de procese vii în memoria RAM
+
+Pe SSD, un fișier precum `/bin/ls` sau `/usr/sbin/sshd` este complet inert — o simplă înșiruire de octeți așezată pe disc, exact ca o rețetă tipărită într-o carte de bucate. În clipa în care îi ceri kernelului să ruleze acel fișier, el devine un **proces**: o instanță vie de execuție în memoria RAM, având propriul spațiu izolat de memorie virtuală, propriii descriptori de fișier deschiși (`0`, `1`, `2`, plus eventuale `socket`-uri de rețea), identitatea sa de securitate (`UID`/`GID`), variabile de mediu și un număr unic de identificare numit **Process ID (`PID`)**.
+
+Dacă trei ingineri se conectează simultan prin SSH la același router FreeBSD, pe disc există în continuare **un singur** fișier `/usr/sbin/sshd` — dar în memoria RAM rulează **patru** procese `sshd` independente, fiecare cu propriul său `PID`!
+
+### Arborele proceselor pornit din `PID 1`, codul de ieșire (`$?`) și `PATH`
+
+În UNIX, niciun proces nu apare din senin: fiecare proces are un părinte (**Parent Process ID — `PPID`**), urcând din ramură în ramură până la strămoșul comun **`PID 1`** — primul proces din spațiul utilizatorului lansat de kernel la finalul pornirii:
+
+```text
+  Pornire Kernel ──► PID 1: init / OpenRC (Alpine) / systemd (Debian) / BSD init + /etc/rc
+                      ├──► PID 312: syslogd         (Daemon pentru colectarea jurnalelor)
+                      ├──► PID 448: sshd            (Ascultă conexiuni SSH pe portul TCP :22)
+                      └──► PID 510: login ──► PID 518: -sh (Shell-ul tău interactiv!)
+                                                └──► PID 842: ping 10.0.0.20 (PPID = 518)
+```
+
+Observă serviciile ale căror nume se termină în litera **`d`** (`syslogd`, `sshd`, `bgpd`, `ntpd`): în terminologia UNIX, un serviciu care rulează permanent în fundal, detașat de orice terminal interactiv, poartă numele de **`daemon`** (echivalentul direct al serviciilor din `services.msc` pe Windows).
+
+<UnderTheHood title="Cum se naște orice proces în UNIX: fork() + execve() și de ce codul 0 înseamnă succes!">
+  Cum lansează concret `shell`-ul tău (`PID 518`) comanda `ping` (`PID 842`)? Printr-un balet în doi pași de o simplitate remarcabilă:
+  1. **`fork()`**: `Shell`-ul îi cere kernelului **să îl cloneze**, dând naștere procesului copil `PID 842` (`PPID = 518`) prin tabele de memorie `Copy-on-Write` ultra-rapide. Între `fork()` și `execve()`, copilul moștenește directorul curent (`pwd`), variabilele de mediu și descriptorii deschiși — fiind exact momentul în care `shell`-ul recablează `fd 0` / `fd 1` dacă ai cerut o redirecționare sau un `pipe`!
+  2. **`execve("/bin/ping", ...)`**: Procesul copil `PID 842` își înlocuiește codul din memorie cu programul `/bin/ping`, păstrându-și însă `PID`-ul (`842`) și fluxurile deja pregătite!
+  3. **`exit(stare)` și `waitpid()`**: Când `ping` se încheie, el returnează părintelui un număr întreg între **`0` și `255`** numit **cod de ieșire (*exit code*)**, salvat automat de `shell` în variabila specială **`$?`**. De ce înseamnă **`0` succes deplin**, iar orice alt număr (`1..255`) indică o eroare? Deoarece există **un singur mod** în care o operațiune reușește fără probleme (`0` erori!), dar zeci de motive diferite pentru care poate eșua (`1` = eroare generală / nicio potrivire în `grep`, `2` = opțiuni greșite, `127` = comandă inexistentă, `130` = oprire voluntară cu `Ctrl+C`!).
+</UnderTheHood>
+
+### Variabilele de mediu și secretul prin care `shell`-ul găsește comenzile (`PATH`)
+
+Fiecare proces moștenește și o listă de perechi `CHEIE=VALOARE` numite **variabile de mediu**. De unde știe `shell`-ul că atunci când tastezi `ls` trebuie să execute `/bin/ls`, fără să îi scrii calea completă? Caută pe rând, de la stânga la dreapta, în toate directoarele separate prin `:` din variabila **`$PATH`**!
+
+```sh node=node-alpine-box title="Inspectează PID, codul de ieșire ($?) și variabila $PATH"
+# 1. Afișează PID-ul shell-ului curent ($$) și observă cum $? reflectă succesul (0) vs eroarea:
+echo "PID-ul shell-ului curent este: $$"
+ls /etc/hosts >/dev/null
+echo "Codul de iesire dupa o comanda reusita: $?"
+
+ls /director-inexistent 2>/dev/null
+echo "Codul de iesire dupa o eroare: $?"
+
+# 2. Afișează directoarele din PATH și află de unde este încărcată fiecare comandă:
+echo "$PATH"
+command -v ls ip vi
+
+# 3. Exportă o variabilă de mediu astfel încât procesele copil să o moștenească:
+export STUDENT_LAB="alex"
+sh -c 'echo "Procesul copil a primit STUDENT_LAB=$STUDENT_LAB"'
+```
+
+---
+
+## 2. Observarea și controlul proceselor: `ps aux`, `top` și lucrul în fundal
+
+Când un sistem răspunde greu, când un port TCP este deja ocupat sau când o comandă pare înghețată, în Windows deschizi Task Manager, iar pe macOS deschizi Activity Monitor. În orice terminal UNIX — inclusiv pe o simplă consolă serială — ai două radiografii instantanee: **`ps` (*process status*)** și **`top`** (sau varianta interactivă colorată **`htop`**).
+
+### Cum citești `ps aux` și `top` ca un profesionist
+
+Combinația clasică BSD **`ps aux`** (`a` = procesele tuturor utilizatorilor, `u` = format detaliat cu utilizator și consum de resurse, `x` = include și `daemon`-ii fără terminal atașat!) funcționează pe **Alpine, Debian, FreeBSD, OpenBSD, NetBSD și macOS**:
+
+```sh node=node-freebsd-box title="Fotografiază toate procesele active pe FreeBSD"
+ps aux | head -n 12
+```
+
+Iată semnificația exactă a coloanelor din `ps aux` și `top` (din `top` ieși oricând apăsând **`q`**!):
+
+- **`USER` și `PID`**: Contul sub care rulează procesul și numărul său unic de identificare.
+- **`%CPU` și `load average` (`0.15, 0.08, 0.04`)**: Cele trei valori din dreapta sus în `top` (sau în comanda `uptime`) măsoară cererea medie de procesare pe ultimele **1, 5 și 15 minute**. Pe o mașină virtuală cu `1 vCPU`, `1.00` înseamnă nucleu ocupat 100% fără coadă de așteptare; pe un sistem cu `4 nuclee`, pragul echivalent este `4.00`.
+- **`VSZ` (`VIRT`) față de `RSS` (`RES`)**: Mulți începători se sperie văzând cifre mari la `VSZ`! **`VSZ`** (*Virtual Size*) reprezintă doar spațiul de adrese rezervat teoretic (incluzând bibliotecile partajate). **`RSS` (*Resident Set Size*)** este **memoria RAM fizică reală** ocupată efectiv în acel moment!
+- **Coloana `STAT` (Litera stării procesului)**:
+  - **`R` (*Running / Runnable*)**: Execută instrucțiuni pe procesor chiar în acea milisecundă.
+  - **`S` / `I` (*Sleep / Idle*)**: Așteaptă liniștit o tastă, un cronometru sau sosirea unui pachet de rețea (`99%` din `daemon`-i stau în starea `S`, consumând `0.0%` CPU!).
+  - **`D` (*Disk Sleep*)**: Așteaptă în interiorul kernelului finalizarea unei operații I/O pe disc.
+  - **`T` (*Stopped*)**: Pus temporar pe pauză (de exemplu prin apăsarea combinației `Ctrl+Z`!).
+  - **`Z` (*Zombie*)**: Un proces care **s-a terminat deja** (ocupă `0` octeți de RAM!), dar a cărui intrare minusculă cu codul de ieșire mai așteaptă în tabel până când procesul părinte îl citește cu `wait()`.
+
+### Procese în prim-plan vs. procese în fundal (`&`, `Ctrl+Z`, `jobs`, `bg`, `fg`, `tmux`)
+
+Ai o singură consolă deschisă, dar vrei să lași un server de test (`nc -lk 8080`) pornit **și** să continui să tastezi alte comenzi în același `shell`. Mecanismul **job control** rezolvă totul în trei secunde:
+
+- **Adaugă `&` la finalul comenzii** (`sleep 120 &`) pentru a o lansa direct ca **proces în fundal**, primind pe loc `prompt`-ul înapoi și numărul `[1] <PID>`.
+- **Ai pornit deja o comandă lungă fără `&`?** Apasă **`Ctrl+Z`** pentru a o **suspenda (îngheța)** temporar, apoi scrie **`bg`** ca să își continue execuția în fundal — sau **`fg`** ca să o readuci în prim-plan!
+- **`jobs`**: Afișează toate procesele din fundal pornite din sesiunea curentă de `shell`.
+- **Protecția la închiderea conexiunii SSH**: Pentru sarcini lungi pe servere la distanță, folosește **`nohup comandă &`** sau deschide **`tmux`** (*terminal multiplexer*, inclus chiar în sistemul de bază pe **OpenBSD**!), care îți păstrează ferestrele și procesele vii chiar dacă închizi laptopul și te reconectezi a doua zi!
+
+---
+
+## 3. Semnalele POSIX: De ce comanda `kill` înseamnă de fapt *„Trimite un mesaj”*
+
+Numele comenzii **`kill`** pare dramatic doar din motive istorice: în anii 1970 la Bell Labs, apelul de sistem `kill(pid, semnal)` a fost denumirea scurtă aleasă pentru **trimiterea oricărei notificări asincrone — numite semnal (`signal`) — către un proces**.
+
+În realitate, majoritatea semnalelor sunt mesaje civilizate de cooperare! Stăpânește aceste **patru semnale fundamentale** și vei gestiona orice serviciu fără să corupi niciodată date:
+
+| Semnal | Număr | Cum îl trimiți | Ce face efectiv procesul sau kernelul |
+| :--- | :---: | :--- | :--- |
+| **`SIGHUP`** (*Hangup*) | **`1`** | `kill -HUP <PID>` | Îi cere unui `daemon` (`sshd`, `syslogd`, `bgpd`, `nginx`) **să își recitească fișierul de configurare din `/etc`** din mers, cu **zero întreruperi**! |
+| **`SIGINT`** (*Interrupt*) | **`2`** | Combinația **`Ctrl+C`** | Întrerupere politicoasă de la tastatură: `ping` sau `tcpdump` afișează statisticile finale și se închide curat. |
+| **`SIGTERM`** (*Terminate*) | **`15`** | **`kill <PID>`** *(Implicit!)* | **Cerere politicoasă de oprire!** Lasă programul să salveze bufferele pe disc, să închidă conexiunile TCP (`FIN`) și să șteargă fișierele temporare. |
+| **`SIGKILL`** (*Sure Kill*) | **`9`** | `kill -9 <PID>` | **Evacuare forțată direct din kernel!** Procesul **nu poate intercepta sau ignora semnalul `9`** — kernelul îi distruge instantaneu memoria fără nicio salvare. |
+
+**Regula de aur în administrarea sistemelor**: Folosește întotdeauna mai întâi simplul **`kill <PID>` (`SIGTERM 15`)**, așteaptă două secunde și apelează la **`kill -9 <PID>` (`SIGKILL 9`) DOAR** în cazurile rare în care procesul este complet blocat și ignoră `SIGTERM`!
+
+```sh node=node-alpine-box title="Exersează lansarea în fundal (&), găsirea PID-ului și oprirea curată cu SIGTERM"
+# 1. Pornește un proces inofensiv de 300 de secunde în fundal cu '&':
+sleep 300 &
+jobs
+
+# 2. Găsește-i PID-ul exact în tabelul proceselor:
+ps aux | grep "[s]leep 300"
+
+# 3. Trimite semnalul politicos implicit SIGTERM (15) folosind $! (PID-ul ultimului job în fundal):
+kill "$!"
+sleep 1
+jobs
+```
+
+*(Truc clasic UNIX pe linia 2: scriind `grep "[s]leep"`, expresia găsește procesul `sleep 300`, dar evită ca `grep` să se găsească pe sine însuși în lista `ps aux`!)*
+
+---
+
+## 4. Muncă de detectiv: Citirea jurnalelor (`dmesg`, `/var/log/`, `tail -f` și `journalctl`)
+
+Când o interfață de rețea nu pornește, când o autentificare SSH este respinsă sau când un firewall blochează un pachet, modificarea setărilor „la ghici” irosește ore întregi. Inginerii buni nu ghicesc niciodată — ei deschid **jurnalele de sistem (`logs`)** și citesc cauza exactă raportată de kernel sau de `daemon`!
+
+### 1. Buffer-ul inelar al kernelului (`dmesg`)
+
+Chiar din prima milisecundă de la pornire — înainte ca discurile și serviciile de jurnalizare să fie montate — kernelul înregistrează fiecare procesor, disc virtual (`vda` / `vtbd0`), placă de rețea (`eth0` / `vtnet0` / `vio0`) și conectare de cablu într-un buffer circular din RAM pe care îl citești cu **`dmesg`**:
+
+```sh node=node-freebsd-box title="Verifică detectarea plăcilor de rețea și a memoriei în dmesg"
+dmesg | grep -iE "vtnet|eth|ether|memory" | head -n 15
+```
+
+### 2. Fișiere text clasice în `/var/log/` (`syslogd`) față de `journalctl` (`systemd`)
+
+După pornirea completă a sistemului, vei întâlni două modele de jurnalizare:
+
+- **`syslogd` în format text simplu (`FreeBSD`, `OpenBSD`, `NetBSD`, `Alpine Linux`, `OpenWrt`)**: Evenimentele sunt scrise direct în fișiere text curate în **`/var/log/`**, gata de analizat cu `less`, `grep`, `awk` și **`tail -f`**:
+  - `/var/log/messages`: Jurnalul general al sistemului, kernelului și serviciilor.
+  - `/var/log/auth.log` (sau `/var/log/authlog` pe OpenBSD): Fiecare conectare SSH, parolă greșită și comandă `sudo` / `doas`!
+  - `/var/log/daemon`: Mesajele serviciilor de rutare (`bgpd`) și rețea.
+  - `/var/log/pflog`: Jurnalul de pachete în format binar `pcap` scris de OpenBSD `pf` — citibil direct cu `tcpdump -nettr /var/log/pflog`!
+- **`systemd-journald` (`Debian`, `Ubuntu`)**: Păstrează jurnale indexate interogate prin comanda **`journalctl`**:
+  - `journalctl -xe`: Afișează ultimele erori de sistem cu detalii explicative.
+  - `journalctl -u ssh -f`: Urmărește în timp real (`-f`) exclusiv mesajele serviciului `ssh`.
+  - `journalctl -k`: Afișează mesajele kernelului (echivalent cu `dmesg`).
+
+### Tehnica celor două ferestre: Urmărirea în timp real cu `tail -f`
+
+Ori de câte ori depanezi o conexiune sau un serviciu în Etherloom, lasă într-o fereastră deschisă comanda **`tail -f /var/log/messages`**. Opțiunea `-f` (*follow*) menține jurnalul deschis și afișează instantaneu fiecare rând nou chiar în secunda în care se produce evenimentul (`Ctrl+C` oprește urmărirea în siguranță):
+
+```sh node=node-freebsd-box title="Trimite un eveniment de test în syslog cu 'logger' și verifică /var/log/messages"
+# Scrie o linie marcată temporal în jurnalul sistemului și afișează ultimele 5 rânduri:
+logger -t lab00 "Test live de jurnalizare din shell-ul FreeBSD!"
+tail -n 5 /var/log/messages
+```
+
+<EtherloomLabCard labId="lab-00-unix-terminal-sandbox" />
+
+Stăpânești acum fișierele, editoarele, fluxurile, `pipe`-urile, procesele, semnalele și jurnalele! În **Capitolul 06** — finalul Modulului 00 — ducem toate aceste instrumente direct pe firul de rețea: inspectăm interfețele și tabelele de rutare, vedem cine ascultă pe fiecare port (`ss` vs. `sockstat` vs. `fstat`), testăm conexiuni TCP brute cu Netcat (`nc`) și capturăm pachete cu `tcpdump`, construind puntea directă către **Modulul 01**!

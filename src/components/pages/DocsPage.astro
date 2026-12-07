@@ -1,0 +1,135 @@
+---
+import { getCollection, render } from 'astro:content';
+import BaseLayout from '../../layouts/BaseLayout.astro';
+import { mdxInteractiveComponents } from '../interactive';
+import { localePath, type Locale } from '../../i18n/routes';
+
+interface Props {
+  docSlug?: string;
+  lang: Locale;
+}
+
+const { docSlug = '01-getting-started-macos', lang } = Astro.props;
+const isRo = lang === 'ro';
+
+const allDocs = await getCollection('docs');
+const localeDocs = allDocs
+  .filter((d) => d.id.startsWith(`${lang}/`))
+  .sort((a, b) => a.data.order - b.data.order);
+
+const getDocSlug = (id: string) =>
+  id.replace(new RegExp(`^${lang}/`), '').replace(/\.(md|mdx)$/, '');
+
+const activeIdx = Math.max(
+  0,
+  localeDocs.findIndex((d) => getDocSlug(d.id) === docSlug)
+);
+const activeDoc = localeDocs[activeIdx];
+const prevDoc = activeIdx > 0 ? localeDocs[activeIdx - 1] : null;
+const nextDoc = activeIdx < localeDocs.length - 1 ? localeDocs[activeIdx + 1] : null;
+
+const rendered = activeDoc ? await render(activeDoc) : null;
+const Content = rendered?.Content;
+---
+
+<BaseLayout
+  title={activeDoc ? activeDoc.data.title : isRo ? 'Documentație Etherloom' : 'Etherloom App Docs'}
+  description={activeDoc?.data.subtitle}
+  lang={lang}
+>
+  <div class="mx-auto max-w-6xl px-4 py-10 sm:px-6 lg:px-8">
+    <div class="grid grid-cols-1 gap-8 lg:grid-cols-[16.5rem_minmax(0,1fr)]">
+      <aside data-pagefind-ignore>
+        <div class="sticky top-24 rounded-xl border border-loom-border bg-loom-card p-3.5">
+          <div class="font-mono text-[11px] font-bold uppercase tracking-wider text-loom-muted">
+            {isRo ? 'MANUAL UTILIZARE MACOS' : 'MACOS STUDIO MANUAL'}
+          </div>
+          <ul class="mt-2.5 space-y-1 text-xs">
+            {
+              localeDocs.map((d) => {
+                const s = getDocSlug(d.id);
+                const active = activeDoc?.id === d.id;
+                const href = localePath(`/docs/${s}`, lang);
+                return (
+                  <li>
+                    <a
+                      href={href}
+                      class:list={[
+                        'block rounded-lg px-2.5 py-2 font-medium transition-colors',
+                        active
+                          ? 'bg-cyan-500/15 font-bold text-loom-cyan'
+                          : 'text-loom-muted hover:bg-loom-panel hover:text-loom-ink',
+                      ]}
+                    >
+                      <span class="mr-1.5 font-mono text-[11px] opacity-70">
+                        0{d.data.order}.
+                      </span>
+                      {d.data.title}
+                    </a>
+                  </li>
+                );
+              })
+            }
+          </ul>
+        </div>
+      </aside>
+
+      <main>
+        {
+          activeDoc && Content && (
+            <article data-pagefind-body class="mx-auto max-w-3xl">
+              <div class="mb-6 border-b border-loom-border pb-5">
+                <div class="font-mono text-xs font-bold uppercase tracking-wider text-loom-cyan">
+                  {isRo ? `GHIDUL UTILIZATORULUI • PARTEA 0${activeDoc.data.order}` : `USER DOCUMENTATION • GUIDE 0${activeDoc.data.order}`}
+                </div>
+                <h1 class="mt-2 font-display text-3xl font-bold text-loom-ink sm:text-4xl">
+                  {activeDoc.data.title}
+                </h1>
+                <p class="mt-2 text-base text-loom-muted">{activeDoc.data.subtitle}</p>
+              </div>
+
+              <div class="loom-prose">
+                <Content components={mdxInteractiveComponents} />
+              </div>
+
+              <nav
+                data-pagefind-ignore
+                class="mt-12 grid grid-cols-1 gap-4 border-t border-loom-border pt-6 sm:grid-cols-2"
+                aria-label={isRo ? 'Navigare documentație' : 'Documentation navigation'}
+              >
+                {prevDoc ? (
+                  <a
+                    href={localePath(`/docs/${getDocSlug(prevDoc.id)}`, lang)}
+                    class="rounded-xl border border-loom-border bg-loom-card p-4 transition-colors hover:border-cyan-400/50"
+                  >
+                    <div class="font-mono text-[11px] text-loom-muted">
+                      ← {isRo ? 'Ghidul anterior' : 'Previous Guide'}
+                    </div>
+                    <div class="mt-1 font-display text-sm font-bold text-loom-ink">
+                      {prevDoc.data.title}
+                    </div>
+                  </a>
+                ) : (
+                  <div />
+                )}
+                {nextDoc && (
+                  <a
+                    href={localePath(`/docs/${getDocSlug(nextDoc.id)}`, lang)}
+                    class="rounded-xl border border-loom-border bg-loom-card p-4 text-right transition-colors hover:border-cyan-400/50"
+                  >
+                    <div class="font-mono text-[11px] text-loom-muted">
+                      {isRo ? 'Ghidul următor' : 'Next Guide'} →
+                    </div>
+                    <div class="mt-1 font-display text-sm font-bold text-loom-ink">
+                      {nextDoc.data.title}
+                    </div>
+                  </a>
+                )}
+              </nav>
+            </article>
+          )
+        }
+      </main>
+    </div>
+  </div>
+</BaseLayout>

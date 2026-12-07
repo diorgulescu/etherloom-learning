@@ -1,0 +1,211 @@
+---
+title: "Signals, Ethernet II Frames, and MAC Addresses"
+subtitle: "How silent copper, fiber, and virtual sockets turn raw voltage transitions into 14-byte Ethernet II headers, 48-bit MAC addresses, and self-checking wire frames."
+track: "01-foundations"
+chapterOrder: 1
+difficulty: "Beginner"
+estimatedMinutes: 22
+linkedLabId: "01-ethernet-hubs-switches-arp"
+---
+
+import { PacketXRay, UnderTheHood, EtherloomLabCard } from '../../../../components/interactive';
+
+## 1. The Flashlight Problem: Why Raw Bits Are Not Enough
+
+Imagine you and a colleague sit in two soundproof rooms joined only by a narrow glass tube. Each of you holds a flashlight. You agree on a simple rule: **light on** for one millisecond means `1`, and **light off** for one millisecond means `0`. Congratulations—you have built a Layer 1 physical link.
+
+Now try sending an actual message, and watch how quickly three fundamental problems break your link:
+
+1. **Clock Drift & Silence vs. Zeros**: If the tube stays dark for eight milliseconds, did your colleague just transmit the byte `00000000`, or did they walk away to grab coffee? Worse, if your stopwatch runs `0.5%` faster than theirs, after two hundred flashes you will sample in the middle of the wrong millisecond and misread every remaining bit.
+2. **Addressing on a Shared Wire**: Suppose three more engineers join the tube with beam-splitters. When a burst of flashes arrives, how does each person know whether the message is meant for **Alice**, for **Bob**, or for **everyone in the building**?
+3. **Silent Corruption**: What if a fluorescent lamp flickers nearby and flips a single `0` into a `1` inside a bank transfer or SSH key exchange? Without an integrity check at the end of the burst, the receiver will hand corrupted garbage up to the application.
+
+Every local network—from 1980s thick yellow coaxial cables to 100-Gigabit data-center fiber and **Etherloom's** virtual wires—solves all three problems with the same foundational unit of Layer 2 networking: **framing**. Instead of pouring an endless, unpunctuated stream of bits onto the medium, network interface cards (**NICs**) package data into discrete, self-contained envelopes called **Ethernet II frames**.
+
+In this first chapter, you will open that envelope down to individual bits, learn why QEMU and your MacBook's Wi-Fi card use special bits inside their **MAC addresses**, and inspect real hexadecimal frames on an Etherloom virtual wire.
+
+---
+
+## 2. Anatomy of an Frame on the Wire
+
+Before an operating system kernel ever sees a packet, the physical transceiver (**PHY**) on a real Ethernet card wraps every frame between a front synchronization pattern and a rear checksum. Look at the complete physical-to-logical anatomy from left to right:
+
+```text
+  |<── Stripped by NIC PHY ──>|<────────────── Visible in Wireshark & PacketFabric ──────────────>|<─ PHY ─>|
+  ┌───────────────────┬───────┬──────────────────┬──────────────────┬───────────┬─────────────────┬─────────┐
+  │     Preamble      │  SFD  │ Destination MAC  │    Source MAC    │ EtherType │   L3 Payload    │   FCS   │
+  │      7 Bytes      │ 1 Byte│     6 Bytes      │     6 Bytes      │  2 Bytes  │ 46 – 1500 Bytes │ 4 Bytes │
+  │ 55 55 55 55 55 55 │  D5   │ 52:54:00:10:01:02│ 52:54:00:10:01:01│  0x0800   │ IPv4 / ARP / v6 │ CRC-32  │
+  └───────────────────┴───────┴──────────────────┴──────────────────┴───────────┴─────────────────┴─────────┘
+                              |<───── 14-Byte Ethernet II Header ──────────────>|
+```
+
+Let's trace every single field in chronological wire order—because bits hit a network card serially, starting at byte `0`.
+
+### 2.1 Preamble (`7 Bytes`) and Start Frame Delimiter (`1 Byte`)
+
+On physical copper or optical fiber, the transmitter wakes up the receiver's clock recovery circuit by sending seven bytes of alternating ones and zeros (`10101010` = `0x55`), immediately followed by the 1-byte **Start Frame Delimiter (`SFD`)**: `10101011` (`0xD5`).
+
+Notice those final two consecutive ones (`...11`) at the end of `0xD5`! For 62 consecutive bits, the receiver locked its phase-locked loop onto a steady `1-0-1-0` rhythm. The instant `1-1` arrives, the hardware state machine knows with single-bit precision: *"Synchronization is over; the very next bit on the wire is bit 0 of the Destination MAC address."* Once the NIC's hardware receiver slices out the frame, those 8 synchronization bytes have done their job and are discarded before software ever sees the buffer.
+
+### 2.2 Destination and Source MAC Addresses (`6 Bytes` Each)
+
+Bytes `0..5` carry the **Destination MAC** (who should accept this frame on the local link), and bytes `6..11` carry the **Source MAC** (who transmitted it). Notice why **Destination comes first**, before Source: early hardware switches (cut-through switches) needed to read the first 6 bytes as they streamed in and begin forwarding the frame out the destination port *before the rest of the frame had even finished arriving*!
+
+A **MAC address** (*Media Access Control*, also called an IEEE 802 hardware or Layer 2 address) is **48 bits (`6 bytes`)** long, written by convention as six colon-separated hexadecimal octets such as `52:54:00:10:01:01`.
+
+Most introductory courses tell you *"the first 3 bytes are the manufacturer's Organizationally Unique Identifier (**OUI**) and the last 3 bytes are a serial number."* That is mostly true—for example, `3c:22:fb` belongs to Apple, `00:1b:21` belongs to Intel, and `00:0c:29` belongs to VMware—**except for two critical control bits hidden inside the very first byte** that every systems and security engineer must know:
+
+```text
+  First Octet of QEMU / Etherloom MAC: 0x52 = 0101 0010 (binary)
+                                              ││││ │││└── Bit 0 (I/G): 0 = Unicast, 1 = Multicast/Broadcast
+                                              ││││ ││└─── Bit 1 (U/L): 0 = Global IEEE OUI, 1 = Locally Administered!
+```
+
+1. **Bit `0` (Least Significant Bit of Byte 0) — The `I/G` (Individual / Group) Bit**:
+   - When **`I/G = 0`** (the first hex pair is an **even** number like `52`, `00`, `3c`), the frame is **Unicast**—addressed to one specific interface.
+   - When **`I/G = 1`** (the first hex pair is **odd**, such as `01:00:5e:...` for IPv4 multicast, `33:33:...` for IPv6 Neighbor Discovery multicast, or **`ff:ff:ff:ff:ff:ff`** where all 48 bits are `1`), the frame is a **Group (Multicast or Broadcast)** frame. Every switch must flood `ff:ff:ff:ff:ff:ff` to every active port in that broadcast domain, and every NIC must pass it up to its OS kernel.
+2. **Bit `1` (Second Least Significant Bit of Byte 0) — The `U/L` (Universal / Local) Bit**:
+   - When **`U/L = 0`**, the address is **Universally Administered**—burned into silicon ROM at the factory under an IEEE-registered OUI.
+   - When **`U/L = 1`** (the second hex digit of the first byte is `2`, `6`, `A`, or `E`, as in `02:...`, `52:...`, `da:...`), the address is **Locally Administered (`LAA`)**! Look at QEMU and Etherloom's VM MAC prefix: **`52:54:00:*`**. In binary, `0x52` is `0101_0010`—bit `0` is `0` (unicast) and bit `1` is `1` (locally administered)! That is also why, if you check your iPhone or MacBook on coffee-shop Wi-Fi, macOS Private Wi-Fi Address randomization generates a MAC whose first byte ends in `2`, `6`, `a`, or `e`—guaranteeing it can never collide with a real factory-assigned NIC!
+
+### 2.3 `EtherType` (`2 Bytes` — Bytes `12..13`)
+
+Ethernet itself has no idea what an IP address, a TCP port, or a web page is. Once a frame lands on your host, how does the kernel know whether the bytes starting at offset `14` belong to the IPv4 stack, the IPv6 stack, or the ARP neighbor table?
+
+Bytes `12..13` store a 16-bit big-endian integer called the **`EtherType`**. Memorizing just four hex numbers lets you read raw packet captures fluently:
+
+| `EtherType` (Hex) | Protocol Handed Off to OS Kernel | Typical Meaning on the Wire |
+| :--- | :--- | :--- |
+| **`0x0800`** | **IPv4** (`ip_rcv` in Linux / `ipv4_input` in BSD) | Standard IPv4 packet (carrying ICMP, TCP, UDP, OSPF, CARP, etc.) |
+| **`0x0806`** | **ARP** (`arp_rcv` / `in_arpinput`) | Address Resolution Protocol mapping an IPv4 neighbor to a 48-bit MAC |
+| **`0x86DD`** | **IPv6** (`ipv6_rcv` / `ip6_input`) | 128-bit IPv6 packet (including ICMPv6 Neighbor Discovery & SLAAC) |
+| **`0x8100`** | **IEEE `802.1Q` VLAN Tag** | 4-byte VLAN trunk header inserted before the real inner `EtherType` |
+
+*(Historical quirk: values `<= 1500` / `0x05DC` in those two bytes indicate a legacy IEEE 802.3 length-framed packet such as classic Spanning Tree `BPDU`s; values `>= 1536` / `0x0600` always denote an **Ethernet II** `EtherType`.)*
+
+### 2.4 Payload, MTU (`46–1500 Bytes`), and `FCS` (`4 Bytes`)
+
+Immediately after `EtherType` comes the **Layer 3 Payload**:
+- **Maximum Transmission Unit (`MTU` = `1500` bytes)**: Standard Ethernet II caps the payload at `1,500` bytes (making a standard untagged wire frame `14 + 1500 = 1514` bytes without FCS, or `1518` bytes with FCS). Data centers and Etherloom's userspace `PacketFabric` also support **Jumbo Frames** up to `9,216` bytes when configured on both endpoints.
+- **Minimum Payload (`46` bytes)**: Classic Ethernet required every frame to be at least `64` bytes on the wire (`14B header + 46B payload + 4B FCS`) so a transmitter on a long coaxial bus would still be transmitting if a collision occurred at the far end. If an ARP packet is only `28` bytes long, physical NICs pad `18` zero bytes (`0x00`) onto the tail to reach `60` pre-FCS bytes!
+- **Frame Check Sequence (`FCS`, `4` bytes)**: A hardware **CRC-32** polynomial computed across `Dst MAC` through `Payload`. When a frame arrives over noisy copper, the receiving NIC recalculates the CRC-32; if a single bit disagrees, the NIC increments its `rx_crc_errors` counter and drops the frame in silicon before interrupting the CPU.
+
+Click through each field of an authentic Etherloom frame in the interactive **Packet X-Ray** below—watch how the bit ruler (`0..31`) aligns with the raw hexadecimal wire strip and inspect the exact Wireshark display filters:
+
+<PacketXRay protocol="ethernet" defaultField="dst_mac" />
+
+---
+
+## 3. Under the Hood: Hardware Offloads, Virtual Wires & OS Naming
+
+<UnderTheHood title="Why Wireshark Rarely Shows Preamble or FCS — and How Etherloom's UDP PacketFabric Works" tag="QEMU & Rust PacketFabric">
+When you capture traffic in Wireshark on macOS (`en0`), Linux (`eth0`), or an Etherloom virtual cable, you will notice that a 64-byte ICMP `ping` (`14B` Ethernet + `20B` IPv4 + `8B` ICMP + `56B` payload = `98` bytes) ends right after the payload—there is no 8-byte Preamble at the front and no 4-byte FCS at the back.
+
+On physical hardware, the **PHY/MAC silicon** strips the Preamble/SFD on ingress and verifies + strips the 4-byte FCS *before* transferring the frame via **DMA** into kernel ring buffers (`struct sk_buff` on Linux, `struct mbuf` on FreeBSD/OpenBSD). Conversely, on egress, the OS hands a 14-byte-headed frame to the driver and the NIC hardware appends the CRC-32 FCS on the fly as bits leave the RJ-45 jack.
+
+Inside **Etherloom**, each QEMU virtual NIC connects via an unprivileged loopback UDP socket (`-netdev socket,id=net0,udp=127.0.0.1:<fabric_port>,localaddr=127.0.0.1:<vm_port>`). Every UDP datagram carries **exactly one complete raw Ethernet II frame**—starting at byte `0` (`Dst MAC`), byte `6` (`Src MAC`), byte `12` (`EtherType`), and the L3 payload, with **no 4-byte length prefix** and **no FCS** (since loopback memory copy inside macOS's kernel cannot suffer electrical line noise). When you click **Live Wireshark** on any cable in Etherloom, `pcap_tap.rs` writes standard `LINKTYPE_ETHERNET` (`1`) records into a named POSIX FIFO pipe (`/tmp/etherloom/tap_<link>.pcap`) so Wireshark dissects every virtual cable identically to a physical hardware tap!
+</UnderTheHood>
+
+<UnderTheHood title="Why Network Interface Names Look Different on Linux, BSD, macOS, RouterOS & Plan 9" tag="Multi-OS Kernel Naming">
+When you work across Etherloom's 15-OS catalog, you will immediately notice two philosophical traditions for naming network cards:
+
+1. **Generic Role Naming (Linux & OpenWrt)**: Alpine Linux and OpenWrt name Ethernet interfaces generically—`eth0`, `eth1`, `eth2`—regardless of whether the underlying PCI hardware is paravirtualized VirtIO (`virtio-net-pci`) or Intel PRO/1000 (`e1000`). *(Debian/systemd with Predictable Network Interface Names uses PCI slot topology such as `enp0s1` unless `net.ifnames=0` is set; MikroTik RouterOS uses **1-indexed** `ether1`, `ether2`!)*
+2. **Driver-Specific Naming (BSD UNIX & macOS Heritage)**: FreeBSD, OpenBSD, and NetBSD name every interface after the **exact kernel device driver** bound to that PCI device!
+   - Switch a VM's NIC in Etherloom to **`virtio-net-pci`**: it appears as **`vtnet0`** on FreeBSD, **`vio0`** on OpenBSD, and **`vioif0`** on NetBSD.
+   - Switch that exact same VM's NIC to Intel **`e1000`**: it renames itself to **`em0`** on FreeBSD/OpenBSD and **`wm0`** on NetBSD!
+   - **Plan 9 (`9front`)** exposes interfaces as synthetic file trees under **`/net/ether0`**, while **FreeDOS** binds a Crynwr packet driver to an x86 software interrupt vector (**`PCNTPK 0x60`**).
+</UnderTheHood>
+
+---
+
+## 4. Real Multi-OS CLI Inspection: Reading Your NIC and Raw Hex Frames
+
+Let's compare how you inspect Layer 2 MAC addresses, `MTU`, and link flags across three operating systems—starting right on your Mac, then inside an **Alpine Linux** VM and an **OpenBSD** VM in Etherloom.
+
+### 4.1 On Your MacBook (`macOS` Terminal)
+
+```zsh os="macOS Host" title="Inspect Wi-Fi / Ethernet MAC, MTU, and status on macOS"
+ifconfig en0
+```
+
+```text
+en0: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500
+	ether a6:83:e7:41:09:c2
+	inet6 fe80::1ca4:92ff:fe11:8b04%en0 prefixlen 64 secured scopeid 0xe
+	inet 192.168.1.42 netmask 0xffffff00 broadcast 192.168.1.255
+	status: active
+```
+
+Look at `ether a6:83:e7:41:09:c2` above: the first byte is `0xa6` (`1010_0110₂`). Bit `0` is `0` (unicast), and bit `1` is `1` (`Locally Administered`)—proving macOS Private Wi-Fi Addressing synthesized this MAC locally! Also check `flags=8863<UP,BROADCAST,...,MULTICAST>` and `mtu 1500`.
+
+### 4.2 Inside Alpine Linux (`iproute2`) vs. OpenBSD (`ifconfig`)
+
+In modern Linux, the legacy `net-tools` `ifconfig` command was superseded by `iproute2` (`ip link` for Layer 2, `ip addr` for Layer 3). On OpenBSD and FreeBSD, `ifconfig` remains a first-class, actively maintained system utility:
+
+```sh node=node-h1 title="Inspect Layer 2 interface state on Alpine Linux (h1)"
+ip -d link show dev eth0
+```
+
+```text
+2: eth0: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc fq_codel state UP mode DEFAULT qlen 1000
+    link/ether 52:54:00:10:01:01 brd ff:ff:ff:ff:ff:ff promiscuity 0
+```
+
+Notice the subtle distinction Linux gives you between **`UP`** and **`LOWER_UP`**:
+- **`UP`** (`IFF_UP`) is the *administrative* software switch (you ran `ip link set eth0 up`).
+- **`LOWER_UP`** (`IFF_LOWER_UP`) is the *physical Layer 1 carrier signal*—if you click **Cut Cable** on `h1`'s virtual wire inside Etherloom, `UP` stays set, `LOWER_UP` vanishes (`NO-CARRIER`), and `state` flips to `DOWN`!
+
+Compare the equivalent check on **OpenBSD**:
+
+```sh node=node-pf-gw title="Inspect VirtIO NIC Layer 2 parameters on OpenBSD"
+ifconfig vio0
+```
+
+```text
+vio0: flags=8843<UP,BROADCAST,RUNNING,SIMPLEX,MULTICAST> mtu 1500
+	lladdr 52:54:00:30:10:01
+	index 1 priority 0 llprio 3
+	status: active
+```
+
+*(On OpenBSD, Layer 2 MAC addresses are labeled `lladdr`—Link-Layer Address—and you can even change a NIC's MAC live with `ifconfig vio0 lladdr 02:00:de:ad:be:ef`!)*
+
+### 4.3 Reading a Raw 14-Byte Header with `tcpdump -xx -e`
+
+Whenever Wireshark isn't handy on a remote headless server, `tcpdump -xx -e -n` prints both the decoded Layer 2 header (`-e`) and the exact wire bytes starting at byte `0` (`-xx`):
+
+```sh node=node-h1 title="Capture 1 raw Ethernet II frame in hexadecimal on Alpine h1"
+tcpdump -i eth0 -n -e -xx -c 1 icmp
+```
+
+```text
+10:14:02.418204 52:54:00:10:01:01 > 52:54:00:10:01:02, ethertype IPv4 (0x0800), length 98:
+    10.0.1.1 > 10.0.1.2: ICMP echo request, id 4120, seq 1, length 64
+	0x0000:  5254 0010 0102 5254 0010 0101 0800 4500
+	0x0010:  0054 a41f 4000 4001 6682 0a00 0101 0a00
+	0x0020:  0102 0800 4d5a 1018 0001 ...
+```
+
+Read that first line `0x0000:` from left to right—you no longer see "cryptic hex," you see structure:
+- **`5254 0010 0102`** (Bytes `0..5`): Destination MAC `52:54:00:10:01:02` (`h2`)
+- **`5254 0010 0101`** (Bytes `6..11`): Source MAC `52:54:00:10:01:01` (`h1`)
+- **`0800`** (Bytes `12..13`): `EtherType = 0x0800` (IPv4)
+- **`4500 ...`** (Byte `14` onward): IPv4 Version `4`, Header Length `5` (`20` bytes)!
+
+---
+
+## 5. Hands-On Etherloom Wire Exercise
+
+Boot **Lab 01** inside Etherloom to watch real Ethernet II frames cross virtual cables in real time:
+
+<EtherloomLabCard labId="01-ethernet-hubs-switches-arp" />
+
+### Verify It Yourself on the Wire
+
+1. **Open Lab 01** in Etherloom (**Academy → Lab 01** or download `topology.toml` above), click **Start Lab**, and bring up `h1` (`10.0.1.1/24`) and `h2` (`10.0.1.2/24`).
+2. Click the virtual cable attached to `h1` (`link-h1-hub`) and launch **Live Wireshark**.
+3. Run `ping -c 1 10.0.1.2` on `h1` and inspect the captured frames in Wireshark's bottom Hex Pane:
+   - Filter for `eth.type == 0x0806` (ARP) vs. `eth.type == 0x0800` (IPv4) and click the **Ethernet II** tree in the middle pane—watch Wireshark highlight bytes `0..13` in blue.
+   - Expand the **Destination** MAC subtree on the initial ARP frame (`ff:ff:ff:ff:ff:ff`) vs. the ICMP Echo Request (`52:54:00:10:01:02`) and locate the **`LG bit`** (Locally Administered) and **`IG bit`** (Individual/Group) flags decoded directly by Wireshark!
+4. **Break & Diagnose Experiment**: Click `link-h1-hub` on the Etherloom canvas and toggle **Cut Cable** (`Admin Down`), then re-run `ip link show eth0` inside `h1` or observe how packets stop leaving the interface—separating administrative `UP` from physical wire continuity.

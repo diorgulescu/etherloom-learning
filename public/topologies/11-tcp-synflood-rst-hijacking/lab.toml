@@ -1,0 +1,216 @@
+# Etherloom Guided Academy Lab Manifest (GPL-3.0-or-later)
+schema_version = 1
+id = "11-tcp-synflood-rst-hijacking"
+number = 11
+title = "TCP Backlog Resilience, SYN Cookies & OpenBSD pf synproxy state"
+subtitle = "Protect DMZ TCP listeners from half-open backlog saturation and sequence-window anomalies using OpenBSD pf synproxy state and RFC 5961."
+difficulty = "Advanced"
+estimated_minutes = 35
+tags = ["TCP State","SYN Cookies","OpenBSD synproxy","RFC 5961"]
+required_os_profiles = ["debian-linux","openbsd","alpine-linux"]
+
+[[steps]]
+id = "step-1"
+title = "Configure WAN Clients, OpenBSD pf-fw & DMZ Server"
+summary = "Bring up 198.51.100.0/24 WAN, 10.110.20.0/24 DMZ, and :8080 HTTP listener."
+highlight_links = ["link-legit-wan","link-fw-dmz"]
+
+[[steps]]
+id = "step-2"
+title = "Enable OpenBSD pf synproxy state & modulate state"
+summary = "Complete inbound 3-way TCP handshakes at the firewall edge before opening backend sockets."
+highlight_links = ["link-fw-wan","link-fw-dmz"]
+
+[[steps]]
+id = "step-3"
+title = "Compare WAN vs. DMZ Wires in tcpflowy"
+summary = "Prove half-open WAN connections never traverse link-fw-dmz."
+highlight_links = ["link-fw-wan","link-fw-dmz"]
+
+[[steps]]
+id = "step-4"
+title = "Verify Linux RFC 5961 Challenge ACKs & SYN Cookies"
+summary = "Inspect kernel sysctl safeguards and cryptographic transport protections."
+highlight_links = ["link-fw-dmz"]
+
+[topology]
+schema_version = 1
+name = "Lab 11 — Weaponizing TCP State: SYN Floods, RST Injection & Hijacking vs. OpenBSD pf synproxy"
+notes = "Air-gapped Track 04 Sandbox: Legit Client + TCP Attacker -> WAN Switch -> OpenBSD pf-fw -> DMZ Server"
+
+[[topology.nodes]]
+id = "node-legit-client"
+name = "legit-client"
+kind = "vm"
+guest_family = "linux"
+os_profile_id = "alpine-linux"
+arch = "aarch64"
+nic_model = "virtio-net-pci"
+firmware = "uefi"
+disk_bus = "virtio-blk"
+disk_size_gb = 4
+vcpus = 1
+memory_mb = 256
+display_mode = "vnc"
+notes = "Legitimate WAN customer (198.51.100.10/24)"
+position = { x = 60.0, y = 75.0 }
+
+[[topology.nodes.ports]]
+id = "node-legit-client-p0"
+index = 0
+label = "eth0"
+nic_model = "virtio-net-pci"
+mac = "52:54:00:b0:01:10"
+ip_label = "198.51.100.10/24"
+
+[[topology.nodes]]
+id = "node-attacker-tcp"
+name = "attacker-tcp"
+kind = "vm"
+guest_family = "linux"
+os_profile_id = "debian-linux"
+arch = "aarch64"
+nic_model = "virtio-net-pci"
+firmware = "uefi"
+disk_bus = "virtio-blk"
+disk_size_gb = 8
+vcpus = 1
+memory_mb = 512
+display_mode = "vnc"
+notes = "White-hat TCP state auditor (198.51.100.66/24)"
+position = { x = 60.0, y = 320.0 }
+
+[[topology.nodes.ports]]
+id = "node-attacker-tcp-p0"
+index = 0
+label = "eth0"
+nic_model = "virtio-net-pci"
+mac = "52:54:00:b0:01:66"
+ip_label = "198.51.100.66/24"
+
+[[topology.nodes]]
+id = "node-sw-wan"
+name = "sw-wan"
+kind = "l2_switch"
+notes = "Simulated WAN segment switch (198.51.100.0/24)"
+position = { x = 335.0, y = 195.0 }
+
+[[topology.nodes.ports]]
+id = "node-sw-wan-p0"
+index = 0
+label = "p1"
+mac = "02:e1:11:00:01:01"
+
+[[topology.nodes.ports]]
+id = "node-sw-wan-p1"
+index = 1
+label = "p2"
+mac = "02:e1:11:00:01:02"
+
+[[topology.nodes.ports]]
+id = "node-sw-wan-p2"
+index = 2
+label = "p3"
+mac = "02:e1:11:00:01:03"
+
+[[topology.nodes.ports]]
+id = "node-sw-wan-p3"
+index = 3
+label = "p4"
+mac = "02:e1:11:00:01:04"
+
+[[topology.nodes]]
+id = "node-pf-fw"
+name = "pf-fw"
+kind = "vm"
+guest_family = "openbsd"
+os_profile_id = "openbsd"
+arch = "aarch64"
+nic_model = "virtio-net-pci"
+firmware = "uefi"
+disk_bus = "virtio-blk"
+disk_size_gb = 8
+vcpus = 2
+memory_mb = 512
+display_mode = "vnc"
+notes = "OpenBSD pf synproxy & modulate-state perimeter firewall"
+position = { x = 575.0, y = 185.0 }
+
+[[topology.nodes.ports]]
+id = "node-pf-fw-p0"
+index = 0
+label = "vio0"
+nic_model = "virtio-net-pci"
+mac = "52:54:00:b0:01:01"
+ip_label = "198.51.100.1/24"
+
+[[topology.nodes.ports]]
+id = "node-pf-fw-p1"
+index = 1
+label = "vio1"
+nic_model = "virtio-net-pci"
+mac = "52:54:00:b0:20:01"
+ip_label = "10.110.20.1/24"
+
+[[topology.nodes]]
+id = "node-dmz-srv"
+name = "dmz-srv"
+kind = "vm"
+guest_family = "linux"
+os_profile_id = "alpine-linux"
+arch = "aarch64"
+nic_model = "virtio-net-pci"
+firmware = "uefi"
+disk_bus = "virtio-blk"
+disk_size_gb = 4
+vcpus = 1
+memory_mb = 256
+display_mode = "vnc"
+notes = "Protected DMZ TCP service (10.110.20.80/24 :8080 & :2323)"
+position = { x = 855.0, y = 195.0 }
+
+[[topology.nodes.ports]]
+id = "node-dmz-srv-p0"
+index = 0
+label = "eth0"
+nic_model = "virtio-net-pci"
+mac = "52:54:00:b0:20:80"
+ip_label = "10.110.20.80/24"
+
+[[topology.links]]
+id = "link-legit-wan"
+source_node = "node-legit-client"
+source_port = "node-legit-client-p0"
+target_node = "node-sw-wan"
+target_port = "node-sw-wan-p0"
+admin_up = true
+impairments = { latency_ms = 5, jitter_ms = 0, loss_percent = 0.0 }
+
+[[topology.links]]
+id = "link-attacker-wan"
+source_node = "node-attacker-tcp"
+source_port = "node-attacker-tcp-p0"
+target_node = "node-sw-wan"
+target_port = "node-sw-wan-p1"
+admin_up = true
+impairments = { latency_ms = 2, jitter_ms = 0, loss_percent = 0.0 }
+
+[[topology.links]]
+id = "link-fw-wan"
+source_node = "node-sw-wan"
+source_port = "node-sw-wan-p2"
+target_node = "node-pf-fw"
+target_port = "node-pf-fw-p0"
+admin_up = true
+impairments = { latency_ms = 0, jitter_ms = 0, loss_percent = 0.0 }
+notes = "Untrusted WAN Ingress Wire (Spoofed SYN flood lands here)"
+
+[[topology.links]]
+id = "link-fw-dmz"
+source_node = "node-pf-fw"
+source_port = "node-pf-fw-p1"
+target_node = "node-dmz-srv"
+target_port = "node-dmz-srv-p0"
+admin_up = true
+impairments = { latency_ms = 0, jitter_ms = 0, loss_percent = 0.0 }
+notes = "Protected DMZ Backend Wire (Verify 0 spoofed SYNs with synproxy!)"

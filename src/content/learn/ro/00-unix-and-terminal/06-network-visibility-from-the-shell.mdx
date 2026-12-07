@@ -1,0 +1,167 @@
+---
+title: "Cum vezi rețeaua din shell (Puntea către Modulul 01)"
+subtitle: "De ce inginerii de rețea lucrează în terminal, cum citești starea fizică a cablului în ip addr față de ifconfig, cum compari ss -tulnp (Linux) cu sockstat (FreeBSD) și fstat (OpenBSD), cum testezi porturi cu Netcat și cum capturezi fișiere .pcap cu tcpdump."
+track: "00-unix-and-terminal"
+chapterOrder: 6
+difficulty: "Beginner"
+estimatedMinutes: 25
+linkedLabId: "lab-00-unix-terminal-sandbox"
+---
+
+import { UnderTheHood, EtherloomLabCard } from '../../../../components/interactive';
+
+## 1. De ce inginerii de rețea și analiștii de securitate locuiesc în `shell`
+
+Gândește-te o clipă la începutul Capitolului 01, când dreptunghiul negru cu cursor clipitor părea o cameră fără întrerupătoare. Cinci lecții mai târziu, privește trusa de unelte pe care o stăpânești deja: te orientezi natural în `/`, descifrezi permisiunile `rwx` în trei secunde, scrii configurații curate prin `Heredoc` și `vi`/`ee`, filtrezi jurnale prin `grep | awk | sort | uniq -c`, gestionezi procese în fundal cu `SIGTERM` și urmărești evenimentele în timp real cu `tail -f`.
+
+Fiecare dintre aceste deprinderi devine aur curat în secunda în care pășești în rețelistică și în securitatea cibernetică:
+- **Routerele, switch-urile și firewall-urile nu au monitoare sau browsere**: Fie că administrezi un switch VLAN OpenWrt, un cluster OpenBSD `pf` sau un router BGP în cloud, interfața ta de lucru este o sesiune SSH sau o consolă serială.
+- **Pictogramele grafice de tip „Fără acces la Internet” ascund cauza reală**: O iconiță Wi-Fi cu semnul exclamării amestecă la grămadă cablul deconectat, lipsa unei adrese IP, o rută greșită, un server DNS căzut sau un port blocat de firewall. Din `shell`-ul UNIX poți verifica **fiecare strat separat în cinci secunde**, demonstrând cu precizie matematică *unde* s-a oprit pachetul!
+
+În acest ultim capitol al Modulului 00, punem față în față instrumentele de vizibilitate a rețelei pe **Linux (`iproute2`)** și pe **familia BSD (`FreeBSD`, `OpenBSD`, `NetBSD` — plus macOS!)**.
+
+---
+
+## 2. Inspectarea interfețelor, a semnalului pe cablu și a adreselor (`ip` vs. `ifconfig`)
+
+Înainte ca o mașină să poată trimite primul ei cadru pe fir, placa de rețea (**NIC**) are nevoie atât de **o legătură fizică/virtuală activă**, cât și de **o adresă configurată**. Observă mai întâi convenția de denumire a interfețelor pe Linux față de BSD:
+
+- **Linux (`Alpine`, `Debian`, `OpenWrt`)**: Prefix generic după rol — `eth0`, `eth1` (sau nume deterministe după magistrala PCI pe servere fizice, precum `enp0s3`), alături de `lo` (interfața internă `loopback` `127.0.0.1`).
+- **Familia BSD și macOS**: Interfețele poartă **numele exact al driverului hardware**!
+  - **FreeBSD**: `vtnet0` (`virtio-net-pci`), `em0` (Intel `e1000`), `lo0`.
+  - **OpenBSD**: `vio0` (`virtio-net-pci`), `em0` (`e1000`), `carp0`, `pflog0`, `lo0`.
+  - **NetBSD**: `vioif0` (`virtio-net-pci`), `wm0` (`e1000`), `lo0`.
+  - **macOS**: `en0` (Wi-Fi / Ethernet), `lo0`, `utun0` (tuneluri VPN).
+
+### Comparație directă: Linux `ip addr` / `ip -br link` vs. BSD `ifconfig`
+
+Pe Linux, vechea comandă `ifconfig` a fost înlocuită acum două decenii de suita modernă **`ip` (`iproute2`)**, care comunică direct cu kernelul prin protocolul Netlink (`ip link`, `ip addr`, `ip route`, `ip neigh`). Pe **FreeBSD, OpenBSD, NetBSD și macOS**, în schimb, **`ifconfig`** este întreținut și modernizat constant ca instrument oficial de bază!
+
+```sh node=node-alpine-box title="Linux (iproute2): Verifică starea legăturii, adresa MAC, MTU și IPv4"
+# Rezumat compact, câte o singură linie per interfață (-br = brief):
+ip -br link show
+ip -br addr show
+
+# Afișarea completă pentru interfața eth0:
+ip addr show dev eth0
+```
+
+```sh node=node-freebsd-box title="FreeBSD / OpenBSD / NetBSD: Verifică fanioanele interfeței, MAC-ul și cablul"
+ifconfig vtnet0
+```
+
+Uită-te cu atenție la cele patru detalii esențiale afișate de `ip addr show dev eth0` și `ifconfig vtnet0`:
+
+```text
+  Linux:   2: eth0: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 ...
+               link/ether 52:54:00:00:00:10 brd ff:ff:ff:ff:ff:ff
+               inet 10.0.0.10/24 scope global eth0
+
+  FreeBSD: vtnet0: flags=8843<UP,BROADCAST,RUNNING,SIMPLEX,MULTICAST> metric 0 mtu 1500
+               ether 52:54:00:00:00:20
+               inet 10.0.0.20 netmask 0xffffff00 broadcast 10.0.0.255
+               status: active
+```
+
+1. **Activarea software (`UP`) față de prezența semnalului pe fir (`LOWER_UP` / `status: active`)**:
+   - **`UP`** înseamnă că *sistemul de operare* a pornit interfața din software (`ip link set eth0 up` sau `ifconfig vtnet0 up`).
+   - **`LOWER_UP`** (pe Linux) și **`status: active`** (pe FreeBSD/OpenBSD/macOS — în contrast cu `NO-CARRIER` / `status: no carrier`) îți confirmă că **firul fizic sau virtual este efectiv conectat la ambele capete!** Dacă dai clic dreapta pe cablul `link-unix-wire` în Etherloom Studio și alegi **Cut Link (`admin_up = false`)**, evenimentul QMP `set_link` din QEMU schimbă instantaneu starea în `NO-CARRIER` pe Linux (dispare `LOWER_UP`) și `status: no carrier` pe FreeBSD/OpenBSD!
+2. **`mtu 1500` (*Maximum Transmission Unit*)**: Dimensiunea maximă a datelor de nivel 3 (`1.500` de octeți pe Ethernet standard) ce pot fi trimise într-un singur cadru fără fragmentare.
+3. **`link/ether` / `ether` (sau `lladdr` pe OpenBSD)**: Adresa hardware MAC de 48 de biți (`52:54:00:00:00:10` — unde `52:54:00` este prefixul administrat local specific mașinilor virtuale QEMU!).
+4. **`inet` și `inet6`**: Adresele IPv4 (`10.0.0.10/24`) și IPv6 active pe interfață.
+
+---
+
+## 3. Tabela de rutare și cache-ul de vecini: Încotro pleacă următorul pachet?
+
+După ce interfața este `UP` și are o adresă IP, kernelul consultă **două tabele** pentru fiecare pachet expediat — tabele pe care le vom diseca la nivel de octet în Modulele 01 și 02, dar pe care le poți citi deja dintr-o singură comandă:
+
+| Întrebarea pusă de kernel | Linux (`iproute2`) | FreeBSD / OpenBSD / NetBSD / macOS |
+| :--- | :--- | :--- |
+| **1. Tabela de rutare (Layer 3)**: *„Destinația IP se află pe cablul meu local sau către ce `gateway` trebuie să trimit pachetul?”* | `ip route show` *(și `ip route get 8.8.8.8`!)* | `netstat -rn -f inet` *(și `route -n get 8.8.8.8`!)* |
+| **2. Tabela de vecini / Cache-ul ARP (Layer 2)**: *„Ce adresă MAC de 48 de biți corespunde acelui vecin IPv4 local?”* | `ip neigh show` | `arp -an` |
+
+Reține cele două comenzi de interogare directă — **`ip route get <IP>`** pe Linux și **`route -n get <IP>`** pe BSD și macOS! În loc să parcurgi din ochi douăzeci de reguli de rutare, întrebi direct kernelul: *„Arată-mi exact interfața de ieșire, IP-ul sursă și routerul următor pe care le vei alege pentru `<IP>`.”*
+
+---
+
+## 4. Cine ascultă pe fiecare port? (`ss` vs. `sockstat` vs. `netstat` / `fstat`)
+
+Să presupunem că ai pornit un serviciu web ori un proces Netcat în fundal, sau vrei să verifici din motive de securitate ce porturi sunt deschise pe o mașină. Cum listezi toate **`socket`-urile TCP și UDP** active și cum le asociezi direct cu **`PID`-ul și numele procesului** învățate în Capitolul 05?
+
+Aici **Linux**, **FreeBSD** și **OpenBSD/NetBSD** oferă fiecare câte un instrument nativ remarcabil:
+
+### 1. Linux (`Alpine`, `Debian`): `ss -tulnp`
+
+`ss` (*socket statistics*) interoghează rapid kernelul Linux. Fiecare literă din celebra combinație **`ss -tulnp`** are o logică transparentă:
+- **`-t`**: Afișează `socket`-urile **T**CP.
+- **`-u`**: Afișează `socket`-urile **U**DP.
+- **`-l`**: Afișează porturile aflate în ascultare (**L**istening), care așteaptă conexiuni noi (dacă omiți `-l` și rulezi `ss -tanp`, vezi și **conexiunile active stabilite**!).
+- **`-n`**: Afișare **N**umerică instantanee (`:80`, `:22`, fără întârzieri cauzate de interogări DNS inverse).
+- **`-p`**: Afișează **P**rocesul și **`PID`-ul** care deține acel port deschis!
+
+```sh node=node-alpine-box title="Linux: Află ce proces și PID ascultă pe fiecare port TCP/UDP cu ss -tulnp"
+ss -tulnp
+```
+
+### 2. FreeBSD: `sockstat -4 -6 -l` și `sockstat -c`
+
+Dacă întrebi administratorii UNIX cu state vechi care este cea mai lizibilă comandă de inspecție a porturilor, majoritatea vor indica fără ezitare **`sockstat`** din **FreeBSD**! Coloanele sale (`USER`, `COMMAND`, `PID`, `FD`, `PROTO`, `LOCAL ADDRESS`, `FOREIGN ADDRESS`) sunt aliniate impecabil:
+
+```sh node=node-freebsd-box title="FreeBSD: Listează porturile deschise (-l) și conexiunile active (-c)"
+# Toate porturile IPv4 (-4) și IPv6 (-6) aflate în ascultare, cu USER, COMMAND și PID:
+sockstat -4 -6 -l
+
+# Toate conexiunile active conectate în acest moment:
+sockstat -c
+```
+
+### 3. OpenBSD și NetBSD: `netstat -na -f inet` + `fstat`
+
+Deoarece OpenBSD separă strict statisticile generale ale stivei de rețea de inspecția descriptorilor per proces, inginerii folosesc două unelte complementare din sistemul de bază:
+- **`netstat -na -f inet`**: Afișează numeric toate porturile în `LISTEN` și conexiunile IPv4 active (`*:22`, `10.0.0.20.8080`).
+- **`fstat | grep internet`** (pe OpenBSD și NetBSD): Leagă fiecare `socket` de rețea direct de **`USER`**, **`CMD`** și **`PID`**!
+
+<UnderTheHood title="Cum interpretezi cele 4 stări TCP uzuale din ss și netstat">
+  Chiar înainte să disecăm antetele TCP pe biți în Modulul 02, recunoașterea a patru stări în `ss -tan` sau `netstat -na` îți oferă un diagnostic instantaneu:
+  - **`LISTEN`**: Un server (`sshd`, `nginx`, `nc -l`) a deschis portul și așteaptă liniștit clienți.
+  - **`SYN-SENT` / `SYN-RECV`**: Inițierea conexiunii este **blocată la jumătate**! Dacă vezi `SYN-SENT` încremenit pe client, aproape sigur un firewall (`block drop`) sau o rută lipsă a înghițit pachetul pe drum!
+  - **`ESTAB` (`ESTABLISHED`)**: Cei trei pași de inițiere s-au încheiat cu succes; datele circulă liber în ambele sensuri.
+  - **`TIME-WAIT`**: Perioadă normală și sănătoasă de așteptare (de regulă 60s) după închiderea curată a unei conexiuni, pentru ca eventualele pachete întârziate pe Internet să nu încurce o sesiune viitoare.
+</UnderTheHood>
+
+---
+
+## 5. Testare activă (`ping`, Netcat `nc`, `curl -v`) și captură din terminal (`tcpdump`)
+
+Tabelele locale îți arată ce *crede* mașina ta; **sondele active și captura de pachete** demonstrează ce traversează efectiv firul virtual!
+
+1. **`ping -c 3 <IP>` (Accesibilitate ICMP Layer 3 și timp dus-întors)**: Trimite trei cereri ICMP Echo și măsoară latența dus-întors (`time=0.42 ms`). *(Atenție: spre deosebire de Windows, pe sistemele UNIX `ping <IP>` rulează la nesfârșit până apeși `Ctrl+C`, dacă nu îi dai opțiunea `-c 3`!)*
+2. **Netcat (`nc`) — Briceagul elvețian pentru TCP și UDP**: Nu ai nevoie de un browser ca să verifici dacă un port TCP este deschis sau dacă un cablu virtual transportă date:
+   - **Verificare rapidă de port (`nc -vz 10.0.0.20 8080`)**: Testează conectarea TCP (`-z` fără transfer de date, `-v` detaliat) și îți spune clar dacă portul este deschis (`succeeded!`), respins activ (`Connection refused` / `TCP RST`) sau filtrat silențios (`timeout`).
+   - **Tunel instantaneu de text între două mașini**: Rulează `nc -l 8080` pe `freebsd-box` și `echo "Salut prin fir!" | nc 10.0.0.20 8080` pe `alpine-box` — trimițând fluxul `stdout` din Capitolul 04 direct printr-o conexiune TCP reală!
+3. **`curl -v http://...` (Radiografia dialogului HTTP)**: Opțiunea `-v` (*verbose*) afișează rezoluția DNS, conectarea TCP, antetele cererii trimise (`> GET / HTTP/1.1`) și răspunsul serverului (`< HTTP/1.1 200 OK`) direct în terminal.
+4. **`tcpdump` — Puterea Wireshark direct în orice consolă!**: Când lucrezi prin SSH pe un firewall OpenBSD sau pe un nod Linux fără interfață grafică, **`tcpdump`** îți afișează cadrele în timp real — sau le salvează într-un fișier standard `.pcap` (`-w`) pe care îl poți deschide ulterior în **Wireshark** ori în disectorul **`tcpflowy`** din Etherloom! Folosește mereu opțiunile **`-ni`**:
+   - **`-n`**: Nu pierde timp cu interogări DNS inverse (afișează direct `10.0.0.10.8080`, fără trafic DNS parazit în captură!).
+   - **`-i <interfață>`**: Interfața ascultată (`eth0`, `vtnet0`, `vio0`).
+   - **`-c 5`**: Se oprește singur după `5` pachete capturate (sau apeși oricând `Ctrl+C`).
+
+```sh node=node-freebsd-box title="Capturează pachete live în consolă (sau salvează un fișier .pcap pentru Wireshark)"
+# Afișează următoarele 4 cadre ICMP sau TCP pe portul 8080 (-n = numeric, -e = arată și adresele MAC!):
+tcpdump -nei vtnet0 -c 4 'icmp or tcp port 8080'
+
+# Sau înregistrează octeții bruți de pe fir într-un fișier .pcap pentru analiză vizuală:
+# tcpdump -ni vtnet0 -w /tmp/lab00.pcap
+```
+
+---
+
+## 6. Pune totul în practică în `Lab 00` — și pășește în Modulul 01!
+
+Oprește-te o secundă și privește drumul parcurs de la începutul Modulului 00. Fereastra neagră nu mai are niciun secret intimidant: înțelegi relația dintre terminal, `shell` și kernel, te miști firesc prin `/` pe Linux și BSD, stăpânești permisiunile și editoarele `ee`/`nano`/`vi`, construiești înlănțuiri de fluxuri prin `|`, controlezi procesele și jurnalele și știi să inspectezi orice port și pachet direct din linia de comandă.
+
+Deschide acum **Lab 00 (`Laborator UNIX fără stres: Alpine Linux ↔ FreeBSD față în față`)** pentru a exersa practic toate aceste comenzi între două sisteme de operare reale conectate printr-un fir virtual în Etherloom:
+
+<EtherloomLabCard labId="lab-00-unix-terminal-sandbox" />
+
+După ce ai trimis primul tău mesaj Netcat pe firul `link-unix-wire` în Lab 00, apasă pe **Capitolul următor →** de mai jos pentru a intra în **Modulul 01 — Principii fundamentale: Cum comunică rețelele în realitate (`01-bits-frames-and-wires`)**, unde vom deschide sub microscop chiar acele cadre Ethernet II pe care tocmai le-ai transmis!

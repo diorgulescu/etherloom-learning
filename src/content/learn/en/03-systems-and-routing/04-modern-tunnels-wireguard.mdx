@@ -1,0 +1,206 @@
+---
+title: "Cryptography on the Wire — Point-to-Point & Site-to-Site WireGuard"
+subtitle: "Why legacy VPNs drowned in cipher negotiation, how Cryptokey Routing binds IP prefixes to Curve25519 keys, the 1-RTT Noise_IKpsk2 UDP handshake, exact 1420-byte MTU & MSS clamping math, and building a Linux-to-OpenBSD encrypted bridge."
+track: "03-systems-and-routing"
+chapterOrder: 4
+difficulty: "Intermediate"
+estimatedMinutes: 28
+linkedLabId: "02-ip-subnetting-static-routing"
+---
+
+import { PacketXRay, UnderTheHood, EtherloomLabCard } from '../../../../components/interactive';
+
+## 1. Why Legacy VPNs Turned Into `400,000`-Line Museums
+
+Suppose you manage two engineering offices—**Site A (`10.10.1.0/24`)** in Bucharest running Linux and **Site B (`10.10.2.0/24`)** in Frankfurt running OpenBSD—connected across the untrusted public Internet. You want workstations in `10.10.1.0/24` to reach servers in `10.10.2.0/24` privately, with strong encryption and cryptographic proof that nobody on the transit path read or tampered with a single bit.
+
+For twenty years, network engineers had only two painful answers:
+1. **IPsec (`IKEv1` / `IKEv2` + `ESP`)**: A sprawling committee specification spanning dozens of RFCs where two peers spend multiple round trips negotiating *which* cipher, *which* hash, *which* Diffie-Hellman group, and *which* ASN.1 X.509 certificate chain to use (`Phase 1` + `Phase 2`). Worse, classic Linux XFRM and BSD IPsec policies intercepted packets invisibly *inside* the routing stack without a simple virtual interface—leading to infamous midnight debugging sessions over *"No Proposal Chosen"* or vanished NAT packets!
+2. **OpenVPN**: Simpler to route (`tun0` virtual interface), but built around a `100,000+`-line userspace daemon linked against all of OpenSSL/TLS—copying every single packet out of kernel space into userspace to encrypt, and back into kernel space to transmit!
+
+In 2015, cryptographer and kernel engineer **Jason A. Donenfeld** asked a radical question: *What if a VPN worked just like `~/.ssh/authorized_keys` paired with an ordinary virtual network card (`wg0`), implemented in under `4,000` lines of clean kernel code?*
+
+**WireGuard** threw away cipher negotiation, X.509 certificate authorities, and connection-state daemons in favor of three core ideas:
+1. **One Opinionated Modern Crypto Suite**: Zero negotiation—every WireGuard peer speaks **`Curve25519`** (ECDH key exchange), **`ChaCha20-Poly1305`** (authenticated AEAD encryption), **`BLAKE2s`** (hashing), **`SipHash-2-4`** (hashtable keys), and **`HKDF`**. There is nothing for an attacker to downgrade!
+2. **Just a Layer 3 Interface (`wg0`)**: You create `wg0`, hand it a 32-byte private key, and route traffic into it with standard `ip route` or `ifconfig`—whether on **Linux** (`net/wireguard`), **OpenBSD** (native clean-room kernel **`wg(4)`** since OpenBSD 6.8!), or **FreeBSD** (`if_wg`).
+3. **Cryptokey Routing**: Every peer entry on `wg0` binds a **32-byte `Curve25519` Public Key** directly to a list of **`AllowedIPs`**, unifying your routing table and your cryptographic firewall ACL into one tiny lookup table!
+
+### What You Will Prove on the Wire
+- How **Cryptokey Routing (`AllowedIPs`)** works in *both* directions: outbound longest-prefix route selection **and** inbound cryptographic source-IP anti-spoofing.
+- The exact wire anatomy of WireGuard's **1-RTT `Noise_IKpsk2` handshake** (`148B` Initiation → `92B` Response) and `ChaCha20-Poly1305` `Type 4` transport packets over **`UDP/51820`**.
+- Why WireGuard's default MTU is **`1420` bytes** (`1500 − 40 − 8 − 32`), how to prove it with `DF=1` pings, and how **`TCP MSS` clamping (`1380`)** prevents mysterious hung TLS/Git transfers.
+- How to wire an interoperable **Linux ↔ OpenBSD Site-to-Site encrypted bridge** inside Etherloom and verify in Wireshark that inner `10.10.x.x` headers completely disappear on the transit link.
+
+---
+
+## 2. Protocol Mechanics: Cryptokey Routing, 1-RTT Handshake & `1420` MTU Math
+
+### 2.1 Cryptokey Routing: Why `AllowedIPs` Is Simultaneous Routing + Firewalling
+
+Trace what happens when **`host-a` (`10.10.1.10`)** pings **`host-b` (`10.10.2.20`)** across a Site-to-Site WireGuard bridge connecting **Linux `gw-a`** (`203.0.113.10`) and **OpenBSD `gw-b`** (`198.51.100.20`):
+
+```text
+   Site A LAN (10.10.1.0/24)     gw-a (Linux wg0)       Untrusted WAN (UDP/51820)      gw-b (OpenBSD wg0)     Site B LAN (10.10.2.0/24)
+  ┌────────────┐               ┌──────────────────┐                                  ┌──────────────────┐               ┌────────────┐
+  │   host-a   │──Cleartext───▶│ eth0: 10.10.1.1  │═══ ChaCha20-Poly1305 Ciphertext ═▶│ vio1:198.51...20 │──Cleartext───▶│   host-b   │
+  │10.10.1.10  │  Src: .1.10   │ wg0 : 10.99.0.1  │    Outer: 203.0.113.10:51820     │ wg0 : 10.99.0.2  │  Src: .1.10   │10.10.2.20  │
+  └────────────┘  Dst: .2.20   │ eth1: 203.0...10 │        -> 198.51.100.20:51820    │ vio0: 10.10.2.1  │  Dst: .2.20   └────────────┘
+                               └──────────────────┘    [Inner IP+ICMP 100% Opaque!]  └──────────────────┘
+                               Peer B PubKey: K_pub_B                                Peer A PubKey: K_pub_A
+                               AllowedIPs: 10.10.2.0/24,                             AllowedIPs: 10.10.1.0/24,
+                                           10.99.0.2/32                                          10.99.0.1/32
+```
+
+Inside `wg0`, **Cryptokey Routing** enforces a strict two-way contract:
+1. **Outbound (`tx` on `gw-a:wg0`)**:
+   - The Linux kernel routing table sees `10.10.2.0/24 dev wg0` and hands the cleartext IPv4 packet (`10.10.1.10 → 10.10.2.20`) to the `wg0` driver.
+   - `wg0` searches its Cryptokey Routing trie for `10.10.2.20`, matches `10.10.2.0/24 → Peer K_pub_B`, encrypts the entire inner IP packet with Peer B's current `ChaCha20-Poly1305` session key, wraps it in an outer **`UDP` (`203.0.113.10:51820 → 198.51.100.20:51820`)** datagram, and transmits it onto the WAN!
+2. **Inbound (`rx` on `gw-b:wg0` — Cryptographic Anti-Spoofing)**:
+   - `gw-b` receives the outer `UDP/51820` packet, looks up the 32-bit `Receiver Index`, verifies the **16-byte `Poly1305` authentication tag** (rejecting any bit-flip or forgery before touching the inner payload!), and decrypts the inner IPv4 packet using `K_pub_A`'s session key.
+   - **Crucial second check**: Before `gw-b` accepts the decrypted packet (`Src = 10.10.1.10`), it asks its Cryptokey Routing table: *"Would an outbound packet to `10.10.1.10` select `K_pub_A`?"* Yes (`10.10.1.0/24` belongs to `K_pub_A`)! If a compromised Peer C (`AllowedIPs = 10.10.3.0/24`) tried to send an encrypted packet claiming `Src IP = 10.10.1.10`, `wg0` would **drop it immediately**!
+
+### 2.2 Demand-Driven 1-RTT Handshake (`Noise_IKpsk2`) & Roaming
+
+If you configure `wg0` on both routers and immediately capture the WAN wire **before sending any pings**, what do you see? **Zero packets!**
+
+Unlike OpenVPN or BGP, WireGuard has no permanent "connected/disconnected" TCP state. Session keys are negotiated **on demand** the instant `wg0` has an inner packet to send and no fresh key (`< 180 seconds` old):
+
+| WireGuard Msg Type | Exact UDP Payload Size | Direction & Wire Function |
+| :--- | :--- | :--- |
+| **`Type 1` (`Initiation`)** | **`148 bytes`** | Initiator sends new ephemeral Curve25519 public key + AEAD-encrypted static identity + 12-byte `TAI64N` monotonic timestamp + `mac1`/`mac2`. |
+| **`Type 2` (`Response`)** | **`92 bytes`** | Responder replies in **1 RTT** with its ephemeral Curve25519 key + empty encrypted authentication proof. Both sides now derive directional `ChaCha20-Poly1305` transport keys via `HKDF`! |
+| **`Type 3` (`Cookie Reply`)** | **`64 bytes`** | Sent *only* when CPU is under DoS flood, asking legitimate peers to prove IP ownership via `mac2` before running Curve25519 math. |
+| **`Type 4` (`Transport Data`)** | **`32 bytes` + inner IP** | `4B Type(4)` + `4B Receiver Index` + `8B 64-bit Nonce Counter` + `Encrypted Inner IPv4/IPv6 Packet` + `16B Poly1305 Tag`. |
+
+And notice how **seamless roaming** falls out for free: whenever `gw-b` successfully authenticates a `Type 1` or `Type 4` packet from `K_pub_A`, `gw-b` updates `K_pub_A`'s outer `Endpoint` (`IP:Port`) in RAM! That is why you can close your laptop on office Wi-Fi, walk outside onto 5G cellular NAT, and keep your WireGuard SSH session alive without a hiccup!
+
+### 2.3 Exact Tunnel MTU Math (`1420` Bytes) & `TCP MSS` Clamping
+
+Every engineer eventually hits the classic tunnel bug: *"My `ping` across `wg0` works at `0.4 ms`, `ssh` prints the login banner, and then running `htop` or `git clone` freezes solid!"*
+
+Click **`Total Length`** (`ipv4_totlen`) and **`Flags + Frag Offset`** (`ipv4_flags_frag`, `DF = 1`) in `<PacketXRay />` below and do the exact byte subtraction:
+
+<PacketXRay protocol="ipv4" defaultField="ipv4_totlen" />
+
+When an encapsulated `Type 4` packet leaves your physical WAN Ethernet port (`eth1` / `vio1`, standard **MTU = `1500` bytes**), the outer frame must carry **all** of these headers inside those `1500` bytes:
+
+```text
+  Physical WAN Ethernet Payload Limit              1500 bytes
+  − Outer IP Header (20B for IPv4; 40B for IPv6)  −  40 bytes  (worst-case dual-stack!)
+  − Outer UDP Header (SrcPort, DstPort, Len, CSum)−   8 bytes
+  − WireGuard Type 4 Header (Type+Idx+Counter=16B)−  16 bytes
+  − WireGuard Poly1305 Auth Tag (16B)             −  16 bytes
+  ───────────────────────────────────────────────────────────
+  Default Safe WireGuard Interface MTU (wg0)     = 1420 bytes! (1440 on pure IPv4 WAN)
+  Safe Inner IPv4 TCP MSS (1420 − 20B IP − 20B TCP)= 1380 bytes! (1360 for inner IPv6)
+```
+
+Look at what goes wrong when `host-a` (`eth0` MTU = `1500`) opens a TCP connection to `host-b` (`eth0` MTU = `1500`):
+1. During `SYN` / `SYN,ACK`, both hosts innocently advertise **`MSS = 1460`** (`1500 − 40`) because neither workstation knows a `1420`-byte WireGuard tunnel sits in the middle!
+2. Tiny SSH keystrokes (`80` bytes) sail across `wg0` effortlessly. The instant `host-b` sends a full `1500`-byte (`1460` payload) TLS certificate or `git` packfile with **`DF = 1` (*Don't Fragment*)**, `gw-b` tries to stuff it into `1420`-byte `wg0`!
+3. Properly, `gw-b` returns **ICMP Type 3 Code 4 (`Fragmentation Needed, next-hop MTU = 1420`)** so `host-b` lowers its Path MTU. **However**, if an overzealous firewall blocks ICMP—or you want zero extra RTT delay—you add a **1-line `TCP MSS` clamp** on the tunnel gateway (`max-mss 1380` in `pf` / `maxseg size set rt mtu` in `nftables`), rewriting the `MSS` option inside transit `SYN` packets down to `1380` on the fly!
+
+---
+
+## 3. Stealth by Silence & Forward Secrecy Internals
+
+<UnderTheHood title="Stealth by Silence: Why WireGuard Never Replies to Unauthenticated UDP Probes & Rotates Keys Every 180s" tag="Noise_IKpsk2 & Kernel wg(4)">
+If you scan an OpenVPN or IPsec server with `nmap -sU`, the server answers unauthenticated probes with TLS/IKE handshakes—advertising its existence to every scanner on Shodan.
+
+Run `nmap -sU -p 51820` against a **WireGuard** endpoint, and `nmap` cannot tell whether a daemon is listening at all! Why?
+1. **`mac1` Public-Key Proof of Knowledge**: The last `32` bytes of every `Type 1` (`148B`) Initiation contain `mac1 = BLAKE2s(HASH("mac1----" || Server_Static_PubKey), Initiation_Bytes)`. Unless the sender **already knows your 32-byte Curve25519 public key**, `mac1` fails in microseconds and the kernel drops the UDP datagram in **complete silence**—sending zero UDP replies and zero ICMP errors!
+2. **Stateless Anti-Replay via `TAI64N`**: To stop an eavesdropper from recording a valid `148B` `Type 1` packet and replaying it later to burn CPU, the initiator encrypts a 12-byte nanosecond-resolution **`TAI64N` monotonic timestamp** inside `Type 1`. The responder simply stores *one* 12-byte `greatest_timestamp` per configured peer and drops any `Type 1` with `timestamp <= greatest_timestamp`!
+3. **Automatic Ephemeral Key Rotation (`Perfect Forward Secrecy`)**: Even though your static `wgkey` lives in `/etc/hostname.wg0`, transport data is **never** encrypted directly with static keys! Every **`120–180` seconds** (`REKEY_AFTER_TIME`)—or `2⁶⁰` messages—WireGuard transparently runs a fresh ephemeral Curve25519 exchange and zeroes the old session keys from kernel RAM!
+</UnderTheHood>
+
+---
+
+## 4. Multi-OS Site-to-Site CLI: Linux (`wg0`) ↔ OpenBSD Native `wg(4)`
+
+Let's connect **Site A (`gw-linux`, `10.10.1.0/24`, WAN `203.0.113.10`)** and **Site B (`gw-openbsd`, `10.10.2.0/24`, WAN `198.51.100.20`)** using native kernel WireGuard on both OS families!
+
+### 4.1 Generate Keys & Configure Site A on Linux (`iproute2` + `wg` + `nftables` MSS Clamp)
+
+```sh os="Linux (Site A Gateway — Debian / Alpine)" title="Generate Curve25519 keys & bring up Site-to-Site wg0 on Linux"
+# 1. Generate 32-byte private + public keypair (077 umask protects privatekey!)
+umask 077
+wg genkey | tee /etc/wireguard/site-a.key | wg pubkey > /etc/wireguard/site-a.pub
+cat /etc/wireguard/site-a.pub
+# Example Site A PubKey: 7nK8vQp2...=  (copy to OpenBSD wgpeer!)
+
+# 2. Create kernel wg0 interface, assign /30 tunnel IP & 1420 MTU
+ip link add dev wg0 type wireguard
+ip addr add 10.99.0.1/30 dev wg0
+ip link set mtu 1420 dev wg0
+
+# 3. Load key + OpenBSD peer's PubKey, WAN endpoint, and Cryptokey AllowedIPs
+wg set wg0 \
+    listen-port 51820 \
+    private-key /etc/wireguard/site-a.key \
+    peer "<OPENBSD_SITE_B_PUBKEY_BASE64>" \
+    endpoint 198.51.100.20:51820 \
+    allowed-ips 10.99.0.2/32,10.10.2.0/24 \
+    persistent-keepalive 25
+
+ip link set up dev wg0
+ip route replace 10.10.2.0/24 dev wg0
+sysctl -w net.ipv4.ip_forward=1
+
+# 4. Automatic TCP MSS clamping to path MTU (1380B) in nftables
+nft add table inet mangle
+nft 'add chain inet mangle forward { type filter hook forward priority mangle; tcp flags syn / syn,rst tcp option maxseg size set rt mtu; }'
+
+# Inspect live handshake timer, endpoint roaming, and byte counters:
+wg show wg0
+```
+
+### 4.2 Configure Site B on OpenBSD (`wg(4)` Built Directly Into Base `ifconfig`!)
+
+One of OpenBSD's cleanest superpowers is that **`wg(4)` is compiled directly into the base kernel and `ifconfig`**—you don't even need to install `wireguard-tools`! Generate a standard 32-byte Base64 key with base `openssl`, configure `wg0`, and add `max-mss 1380` in `/etc/pf.conf`:
+
+```sh os="OpenBSD (Site B Gateway — Base Kernel wg0)" title="Configure native kernel wg0 + pf MSS clamping on OpenBSD"
+# 1. Generate a 32-byte private key in Base64 using base OpenSSL
+WG_PRIV=$(openssl rand -base64 32)
+
+# 2. Create wg0, set port 51820 + key, and attach Site A peer + AllowedIPs (wgaip)
+ifconfig wg0 create wgport 51820 wgkey "$WG_PRIV"
+ifconfig wg0 inet 10.99.0.2/30 mtu 1420 up
+
+# Read OpenBSD's derived Curve25519 Public Key (`wgpubkey`) to paste onto Linux!
+ifconfig wg0 | grep wgpubkey
+
+# Register Linux Site A as peer with Cryptokey Routing (`wgaip`)
+ifconfig wg0 wgpeer "<LINUX_SITE_A_PUBKEY_BASE64>" \
+    wgendpoint 203.0.113.10 51820 \
+    wgaip 10.99.0.1/32 \
+    wgaip 10.10.1.0/24 \
+    wgpka 25
+
+# Route Site A's LAN into wg0 & enable forwarding
+route add 10.10.1.0/24 10.99.0.1
+sysctl net.inet.ip.forwarding=1
+
+# In /etc/pf.conf: allow outer UDP/51820 on WAN + clamp inner TCP MSS to 1380 on wg0!
+# pass in on vio1 inet proto udp from any to (vio1) port 51820
+# match on wg0 scrub (max-mss 1380)
+# pass on wg0 inet from { 10.10.1.0/24, 10.10.2.0/24 } to { 10.10.1.0/24, 10.10.2.0/24 }
+```
+
+*(On **FreeBSD 14+**, `kmod` `if_wg` works either via `wg-quick up wg0` from the `wireguard-tools` package or directly via `ifconfig wg0 create` + `wg set`!)*
+
+---
+
+## 5. Hands-On Etherloom Wire Exercise: Prove Ciphertext Opacity & `1420` MTU
+
+<EtherloomLabCard labId="02-ip-subnetting-static-routing" />
+
+### Verify It Yourself on the Wire
+1. **Upgrade a Cleartext Transit Link into an Encrypted Tunnel**: Open **Lab 02** (or drop a Debian VM, an OpenBSD VM, and two Alpine LAN hosts onto a new Etherloom canvas) so `10.10.1.0/24` and `10.10.2.0/24` connect through `wg0` over an intermediate transit wire.
+2. **Capture the 1-RTT Handshake on Demand**: Start **Live Wireshark** (`udp.port == 51820`) on the WAN transit wire *before* sending traffic (`persistent-keepalive 0`). Notice **zero packets**! Now run `ping -c 1 10.10.2.20` from `host-a`:
+   - Frame `#1`: `UDP` payload **`148 bytes`** (`Type 1` Handshake Initiation).
+   - Frame `#2`: `UDP` payload **`92 bytes`** (`Type 2` Handshake Response).
+   - Frames `#3` & `#4`: `UDP` payload **`116 bytes`** (`32B` WireGuard `Type 4` header/tag + `84B` encrypted inner ICMP Echo/Reply!). Expand the hex pane: neither `10.10.1.10` (`0a 0a 01 0a`) nor `10.10.2.20` (`0a 0a 02 14`) appears anywhere on the transit wire!
+3. **Prove Exact `1420`-Byte MTU Geometry**: From `host-a` (or directly on `gw-linux`), run:
+   - `ping -M do -s 1392 -c 1 10.99.0.2` (`1392` payload + `8` ICMP + `20` IPv4 = **`1420` bytes** → **succeeds!**)
+   - `ping -M do -s 1393 -c 1 10.99.0.2` (`1421` bytes → **fails immediately** with `Frag needed and DF set (mtu = 1420)`!)
+4. **Break & Diagnose (Prove Cryptokey Anti-Spoofing!)**: Add secondary IP `10.10.99.5/24` onto `host-a` and try `ping -I 10.10.99.5 -c 1 10.10.2.20` without adding `10.10.99.0/24` to `AllowedIPs` (`wgaip`) on OpenBSD. Watch Wireshark: even if `gw-a` sends the encrypted frame, OpenBSD `wg0` drops the decrypted packet immediately because `10.10.99.5` violates `K_pub_A`'s `AllowedIPs`!

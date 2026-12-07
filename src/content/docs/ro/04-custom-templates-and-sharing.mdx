@@ -1,0 +1,77 @@
+---
+title: "Șabloane ISO personalizate, consola dublă, virtio-9p și crearea de laboratoare"
+subtitle: "Instalează imagini ISO proprii prin Guided Template Setup, folosește consola dublă detașabilă + asistentul mouse cu 3 butoane pentru Plan 9, partajează fișiere prin virtio-9p și creează laboratoare noi."
+order: 4
+---
+
+import { UnderTheHood } from '../../../components/interactive';
+
+## 1. Instalarea șabloanelor personalizate (`Guided Template Setup`)
+
+Pe lângă imaginile gata pregătite (`Alpine`, `Debian`, `FreeBSD`, `NetBSD`, `OpenWrt`, `MikroTik CHR`, `9front`, `FreeDOS`), Etherloom îți permite să construiești șabloane de bază `Copy-on-Write` direct din **kituri oficiale de instalare ISO / IMG** (`OpenBSD install76.img`, `VyOS`, `pfSense CE` sau imagini `.iso` proprii):
+
+1. Deschide **`OS Library`** → selectează **OpenBSD** (sau **VyOS** / **Import Local ISO**) → apasă **Launch Guided Template Setup**.
+2. Etherloom creează un disc virtual nou în `.staging/`, atașează imaginea de instalare, pornește mașina virtuală cu accelerație `HVF` / `MTTCG` și deschide automat consola interactivă.
+3. Parcurge instalarea standard pe discul țintă (`sd0` / `vda`) și oprește mașina curat cu `halt -p` / `poweroff`.
+4. **Promovare automată ca șablon Golden**: În momentul opririi procesului QEMU (`FinalizeTemplateOnExit`), Etherloom detașează kitul ISO, mută discul instalat în `templates/<slug>-<arch>-base.qcow2` și îi setează automat permisiunile **`0444` (doar-citire)**, gata pentru clonare instantanee în zeci de noduri!
+
+---
+
+## 2. Consola dublă detașabilă și Activity Monitor (`⌘⇧M`)
+
+Dublu-clic pe orice nod activ deschide consola sa în **panoul inferior (`Bottom Dock`)** — care poate fi desprins și într-o fereastră flotantă redimensionabilă liber:
+
+- **Terminalul serial fără latență (`@xterm/xterm`)**: Conectat prin socket Unix (`/tmp/etherloom/serial_<id>.sock`) direct la portul serial `ttyS0` / `ttyAMA0` / `com0` — ideal pentru lipirea configurațiilor `pf.conf` / `RouterOS` sau pentru butoanele **Send to Serial** din laboratoare.
+- **Ecranul grafic UEFI `ramfb` / VGA (`@novnc/novnc`)**: Conectat printr-o punte WebSocket securizată pe `127.0.0.1` la placa video virtuală — indispensabil pentru **Plan 9 (`9front` `rio`/`acme`)**, **Haiku OS**, **FreeDOS** și meniurile UEFI.
+  - **Asistentul pentru mouse cu 3 butoane pe trackpad-ul MacBook**: Interfața grafică `rio` din Plan 9 folosește intens **clic-mijloc (`Btn 2`)** și **clic-dreapta (`Btn 3`)**. Bara de sus a ecranului VNC include selectorul **`[Native]` / `[Middle (Btn 2)]` / `[Right (Btn 3)]`**, permițând desenarea ferestrelor `rio` pe orice trackpad Apple!
+- **Monitorul de activitate în timp real (`⌘⇧M`)**: Afișează amprenta fizică de memorie (`ri_phys_footprint` prin `proc_pid_rusage`), procentul CPU per VM, spațiul ocupat de discul `.qcow2` și ratele RX/TX din `PacketFabric`.
+
+---
+
+## 3. Partajarea directoarelor gazdă fără rețea (`virtio-9p` `shared/`)
+
+Ai nevoie să transferi un script, un set de reguli Suricata sau un fișier `.pcap` între MacBook și o mașină virtuală dintr-un laborator **complet izolat (`air-gapped`)**, fără a conecta mașina la Internet?
+
+1. Cu nodul oprit, bifează în panoul **Inspector** opțiunea **`Share Project shared/ Folder (virtio-9p)`** (`enable_host_9p_share = true`) și apasă **Reveal `shared/` in Finder** (`<proiect>.etherloom/shared/`).
+2. În mașina virtuală Linux, montează eticheta `hostshare` prin driverul `9p` (`9P2000.L`):
+
+```sh os="Mașină virtuală Alpine / Debian" title="Montarea directorului shared/ de pe macOS prin virtio-9p (fără rețea IP!)"
+mkdir -p /mnt/host
+mount -t 9p -o trans=virtio,version=9p2000.L,msize=1048576 hostshare /mnt/host
+ls -la /mnt/host
+```
+
+<UnderTheHood title="De ce virtio-9p păstrează izolarea completă a laboratoarelor de securitate" tag="QEMU virtfs & Izolare">
+Canalul `virtio-9p-pci` funcționează exclusiv ca dispozitiv PCI de fișiere mapat strict pe subdirectorul `<proiect>.etherloom/shared/` (`security_model=mapped-xattr`). Mașina virtuală nu primește nicio rută IP, niciun acces DNS și nicio vizibilitate asupra restului discului macOS — fiind metoda ideală pentru schimbul controlat de fișiere în laboratoarele din Modulul 04!
+</UnderTheHood>
+
+---
+
+## 4. Crearea și publicarea de noi laboratoare ghidate (`lab.toml` + `guide.md`)
+
+Profesorii și contribuitorii pot adăuga laboratoare noi creând un subdirector `<NN>-<slug>/` cu fișierele **`lab.toml`** și **`guide.md`** în `{active_storage_root}/labs/` (sau în `labs/` din depozitul sursă Etherloom):
+
+```toml os="Laborator personalizat (lab.toml)" title="Structura minimală a unui manifest Guided Lab"
+schema_version = 1
+id = "14-freebsd-vnet-jails-ospf"
+number = 14
+title = "FreeBSD VNET Jails & Dynamic OSPF Routing"
+subtitle = "Izolează stive de rețea VNET în FreeBSD 14 și configurează rutare dinamică OSPF peste interfețe epair(4)."
+difficulty = "Intermediate"
+estimated_minutes = 25
+tags = ["FreeBSD", "VNET", "OSPF"]
+required_os_profiles = ["freebsd", "alpine-linux"]
+
+[[steps]]
+id = "step-1"
+title = "Configurare vtnet0 și creare VNET Jails"
+summary = "Ridică perechile virtuale epair0a/0b și verifică tabelele FIB independente."
+highlight_links = ["link-fbsd-alp"]
+
+[topology]
+schema_version = 1
+name = "Lab 14 — FreeBSD VNET Jails"
+# ... secțiunile [[topology.nodes]] și [[topology.links]] exportate direct din Studio -> Save Project!
+```
+
+În fișierul `guide.md`, orice bloc de cod marcat cu **`node=<id_nod>`** și **`title="..."`** primește automat în interfața Etherloom butonul **Send to Serial** conectat direct la consola serială a mașinii respective!

@@ -1,0 +1,56 @@
+# Etherloom Network Topology (GPL-3.0-or-later)
+# Open directly in Etherloom Studio via Open Project…
+
+schema_version = 1
+name = "Lab 05 — Dissecting TCP: Handshakes, Window Scaling & Loss"
+notes = "Academy Sandbox: Pre-configured 80ms latency + 5% packet loss WAN link for tcpflowy analysis"
+
+[[nodes]]
+id = "node-tcp-client"
+name = "tcp-client"
+kind = "vm"
+guest_family = "linux"
+os_profile_id = "alpine-linux"
+disk_size_gb = 4
+vcpus = 1
+memory_mb = 256
+display_mode = "vnc"
+notes = "TCP sender / HTTP client (10.50.0.10/24)"
+position = { x = 110.0, y = 175.0 }
+
+[[nodes.ports]]
+id = "node-tcp-client-p0"
+index = 0
+label = "eth0"
+mac = "52:54:00:50:00:10"
+ip_label = "10.50.0.10/24"
+
+[[nodes]]
+id = "node-tcp-server"
+name = "tcp-server"
+kind = "vm"
+guest_family = "linux"
+os_profile_id = "alpine-linux"
+disk_size_gb = 4
+vcpus = 1
+memory_mb = 256
+display_mode = "vnc"
+notes = "TCP receiver / responder (10.50.0.20/24)"
+position = { x = 665.0, y = 175.0 }
+
+[[nodes.ports]]
+id = "node-tcp-server-p0"
+index = 0
+label = "eth0"
+mac = "52:54:00:50:00:20"
+ip_label = "10.50.0.20/24"
+
+[[links]]
+id = "link-lossy-wan"
+source_node = "node-tcp-client"
+source_port = "node-tcp-client-p0"
+target_node = "node-tcp-server"
+target_port = "node-tcp-server-p0"
+admin_up = true
+impairments = { latency_ms = 80, jitter_ms = 0, loss_percent = 5.0 }
+notes = "Simulated transcontinental link: 80ms one-way delay (160ms RTT) + 5% Bernoulli packet loss"

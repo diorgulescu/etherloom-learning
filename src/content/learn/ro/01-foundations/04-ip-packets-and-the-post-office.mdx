@@ -1,0 +1,164 @@
+---
+title: "De ce adresele MAC nu sunt suficiente — IPv4, IPv6 și încapsularea"
+subtitle: "Încapsularea pe straturi ca păpușile Matrioșka, de ce adresele MAC se rescriu la fiecare router în timp ce adresele IP rămân constante cap-la-cap, câmpul TTL și introducere practică în IPv6."
+track: "01-foundations"
+chapterOrder: 4
+difficulty: "Beginner"
+estimatedMinutes: 24
+linkedLabId: "02-ip-subnetting-static-routing"
+---
+
+import { PacketXRay, UnderTheHood, EtherloomLabCard } from '../../../../components/interactive';
+
+## 1. De ce nu poate funcționa întregul Internet doar cu adrese MAC?
+
+La finalul Capitolului 1.3 apare firesc o întrebare excelentă: *„Stai puțin — fiecare placă de rețea din lume are deja o adresă MAC pe 48 de biți! De ce au mai inventat inginerii un al doilea sistem de adresare (**IP**) deasupra adreselor MAC? De ce nu poate trimite laptopul meu din București un cadru Ethernet direct către adresa MAC a unui server din Tokyo?”*
+
+Imaginează-ți cum ar arăta poșta mondială dacă am desființa țările, orașele, codurile poștale și străzile — și am scrie pe plic doar **seria de buletin sau de pașaport** a destinatarului (`3c:22:fb:91:04:1b`). Urmărește ce s-ar întâmpla în secunda în care pui scrisoarea la cutie:
+
+1. **Zero ierarhie geografică (explozia tabelelor de comutare)**: O adresă MAC îți spune *cine a fabricat placa*, nu *unde se află fizic acel laptop azi*! Dacă pleci cu MacBook-ul din București la Berlin, adresa MAC rămâne aceeași. Fiecare switch de pe planetă ar trebui să memoreze în siliciu o listă plată cu **zeci de miliarde de adrese MAC individuale** ca să știe pe ce cablu submarin să trimită cadrul.
+2. **Colaps global prin Broadcast**: Mai grav, îți amintești cum procedează un switch când nu cunoaște o adresă MAC sau primește un `ARP Request`? **Inundă toate porturile (`flood`)**! Dacă întreaga planetă ar fi un singur domeniu de difuzare Layer 2, miliarde de dispozitive care emit cereri `ff:ff:ff:ff:ff:ff` în fiecare secundă ar bloca instantaneu toate legăturile globale.
+3. **Medii fizice diferite**: Pachetul tău poate pleca pe Wi-Fi (`802.11`), trece pe Ethernet (`802.3`), traversa un tunel criptat WireGuard (care **nici măcar nu folosește adrese MAC!**) și ajunge pe o fibră optică intercontinentală.
+
+Internetul poate scala la nivel planetar tocmai fiindcă **Nivelul 3 (`IP` — Internet Protocol)** separă *localizarea logică ierarhică* de *livrarea locală pe un cablu*:
+- **Adresele IP** funcționează ca un cod poștal ierarhic (`Țară → Județ → Stradă → Număr`): un router magistral din Frankfurt nu memorează patru miliarde de laptopuri individuale, ci o singură regulă agregată: *„Tot ce începe cu prefixul `203.0.113.0/24` pleacă spre est pe portul optic 4!”*
+- **Adresele MAC Ethernet** funcționează ca numerele de înmatriculare ale dubelor locale de curierat: prima dubă duce coletul doar de la tine de acasă până la centrul local de sortare (**`gateway`-ul tău implicit / routerul**), unde coletul este scos din Duba A și urcat în Duba B pentru segmentul următor!
+
+---
+
+## 2. Încapsularea ca păpușile Matrioșka și regula rescrierii hop-cu-hop
+
+### 2.1 Încapsularea pe straturi pe fir
+
+Stivele de rețea nu amestecă toate informațiile într-un singur antet uriaș. În schimb, fiecare nivel împachetează nivelul superior într-un plic propriu de octeți — exact ca păpușile rusești Matrioșka:
+
+```text
+  ┌─────────────────────────── Cadru Ethernet II (pe cablu) ──────────────────────────────┐
+  │ Antet Ethernet 14B   ┌───────────────────── Pachet IPv4 ────────────────────────────┐ │
+  │ MAC Dst • MAC Src    │ Antet IPv4 20B    ┌─────────────── Segment TCP ────────────┐ │ │
+  │ EtherType = 0x0800   │ IP Src • IP Dst   │ Antet TCP 20B   ┌─── Payload App ────┐ │ │ │
+  │                      │ TTL • Proto = 6   │ Porturi•SEQ/ACK │ "GET / HTTP/1.1.." │ │ │ │
+  │                      │                   └─────────────────┴────────────────────┘ │ │ │
+  │                      └────────────────────────────────────────────────────────────┘ │ │
+  └───────────────────────────────────────────────────────────────────────────────────────┘
+  Octetul 0            Octetul 14          Octetul 34        Octetul 54
+```
+
+Pentru placa Ethernet, tot ce începe la octetul `14` reprezintă simplu `Payload`. Pentru un router IPv4, tot ce începe la octetul `34` reprezintă date de nivel 4. Fiecare echipament citește și modifică **doar plicul nivelului la care operează**!
+
+### 2.2 Ce se schimbă la trecerea printr-un router — și ce rămâne neschimbat!
+
+Urmărește un pachet în **Laboratorul 02 din Etherloom**, care pleacă de la `host-a` (`10.10.1.10/24`), trece prin routerul `rtr-1` (`eth0 = 10.10.1.1`, `eth1 = 10.10.2.1`) și ajunge la `host-b` (`10.10.2.20/24`):
+
+```text
+    Subrețeaua A (10.10.1.0/24)                  rtr-1                  Subrețeaua B (10.10.2.0/24)
+  ┌──────────────┐       Firul 1 (link-lan1)  ┌───────────┐   Firul 2 (link-lan2)      ┌──────────────┐
+  │    host-a    │───────────────────────────▶│eth0   eth1│───────────────────────────▶│    host-b    │
+  │  10.10.1.10  │  MAC Src: ..:20:01:10 (a)  │ .1.1 .2.1 │  MAC Src: ..:20:02:01 (r1) │  10.10.2.20  │
+  └──────────────┘  MAC Dst: ..:20:01:01 (r1) └───────────┘  MAC Dst: ..:20:02:20 (b)  └──────────────┘
+                    IP Src : 10.10.1.10                      IP Src : 10.10.1.10  (NESCHIMBAT!)
+                    IP Dst : 10.10.2.20                      IP Dst : 10.10.2.20  (NESCHIMBAT!)
+                    IP TTL : 64                              IP TTL : 63          (-1 hop!)
+```
+
+Reține această regulă fundamentală — este cel mai important model mental din toată rețelistica:
+
+1. **Pentru cine trimite `host-a` cererea ARP?**
+   - Mulți începători răspund instinctiv: *„Trimite ARP pentru `10.10.2.20`!”* **Niciodată!** Deoarece `10.10.2.20` nu face parte din subrețeaua locală `10.10.1.0/24`, un broadcast ARP pe Subrețeaua A nu poate trece de `rtr-1` (routerele **delimitează și opresc** domeniile de broadcast Layer 2!).
+   - În schimb, `host-a` își verifică tabela de rutare (`10.10.2.0/24 via 10.10.1.1`), vede că `gateway`-ul următor (`next-hop` `10.10.1.1`) se află pe firul local și **trimite ARP pentru MAC-ul routerului `10.10.1.1` (`52:54:00:20:01:01`)**!
+   - Prin urmare, pe **Firul 1**, cadrul are simultan **`IP Destinație = 10.10.2.20`** (`host-b`) împachetat în **`MAC Destinație = 52:54:00:20:01:01`** (`rtr-1`)!
+2. **Ce decapsulează și ce rescrie `rtr-1`?**
+   - `rtr-1` desface și **aruncă definitiv** antetul Ethernet de 14 octeți de pe Firul 1.
+   - Citește `IP Destinație = 10.10.2.20`, găsește ruta direct conectată pe `eth1`, **scade câmpul `TTL` de la `64` la `63`**, recalculează **suma de control a antetului IPv4 (`Header Checksum`)**, rezolvă prin ARP pe `eth1` adresa MAC a lui `host-b` și îmbracă pachetul într-un **antet Ethernet complet nou** (`MAC Sursă = rtr-1 eth1`, `MAC Destinație = host-b eth0`).
+   - Pe tot traseul (în absența NAT), **`IP Sursă` și `IP Destinație` rămân 100% neschimbate cap-la-cap**!
+
+### 2.3 Câmpul `TTL` (`Time to Live`) — siguranța împotriva buclelor de rutare
+
+Îți amintești din Capitolul 1.2 cum o buclă accidentală între switch-uri provoacă o furtună infinită fiindcă Ethernet nu are contor de salturi? Nivelul 3 rezolvă elegant această problemă prin câmpul pe 8 biți **`TTL` (`Time to Live`)** (numit mult mai precis **`Hop Limit`** în IPv6).
+
+În ciuda denumirii istorice, `TTL` **nu numără secunde, ci hop-uri de router**! Sistemele Linux și BSD inițializează pachetele cu `TTL = 64` (iar Windows cu `128`). Fiecare router scade `1` din `TTL` înainte să înainteze pachetul. Dacă două routere sunt configurate greșit și își pasează pachetul reciproc în buclă, `TTL` scade rapid `64 → 63 → ... → 1 → 0`. Routerul la care `TTL` ajunge `0` **distruge pachetul** și trimite înapoi expeditorului mesajul **`ICMP Type 11, Code 0 (Time Exceeded in Transit)`** — exact mecanismul folosit de utilitarul `traceroute` (`TTL=1`, `TTL=2`, `TTL=3`...) pentru a descoperi fiecare router de pe traseu!
+
+Inspectează toate cele 11 câmpuri ale antetului IPv4 de 20 de octeți în diagrama `<PacketXRay />` de mai jos — verifică `IHL` (de ce pachetele IPv4 încep aproape mereu în hex cu `0x45`), `TTL`, `Header Checksum` și adresele IP:
+
+<PacketXRay protocol="ipv4" defaultField="ipv4_ttl" />
+
+---
+
+## 3. Introducere practică în IPv6: antet simplificat și adresele `fe80::`
+
+De ce a fost creat **IPv6 (`EtherType = 0x86DD`, RFC 8200)**? Nu doar pentru a extinde adresele de la **32 de biți** (~4,3 miliarde) la **128 de biți** (`3,4 × 10³⁸` adrese, scrise ca opt grupuri hex de 16 biți precum `2001:db8:10::42`, unde `::` comprimă o secvență continuă de zerouri), ci și pentru a elimina blocajele arhitecturale din IPv4!
+
+Iată ce a simplificat radical IPv6 pentru routere:
+- **Antet fix de `40 de octeți` (fără `IHL` variabil)**: Antetul de bază are mereu exact 40 de octeți, permițând procesarea ultra-rapidă în siliciu.
+- **Fără sumă de control (`Checksum`) la Nivelul 3!**: Ethernet verifică deja cadrul prin CRC-32 la Nivelul 2, iar TCP/UDP au sume obligatorii la Nivelul 4. Eliminarea sumei din antetul IP scutește routerele de recalculări la fiecare scădere a `Hop Limit`!
+- **Fără fragmentare pe routerele intermediare**: Routerele nu mai taie pachetele în zbor; sursa ajustează dimensiunea prin `Path MTU Discovery` (`ICMPv6 Packet Too Big`).
+- **Fără ARP prin Broadcast!**: IPv6 elimină complet broadcast-ul, înlocuind ARP cu **ICMPv6 Neighbor Discovery (`NDP`)** peste grupuri multicast țintite (`ff02::1:ffXX:XXXX`).
+
+Când rulezi `ifconfig` pe macOS sau `ip addr` pe Linux/BSD, vei întâlni două tipuri principale de adrese IPv6 pe aceeași interfață:
+
+| Prefix IPv6 | Tipul adresei (`Scope`) | Semnificație practică |
+| :--- | :--- | :--- |
+| **`fe80::/10`** *(ex. `fe80::5054:ff:fe20:110%eth0`)* | **Link-Local** | Generată automat pe **orice** interfață activă! Valabilă *strict* pe cablul local (nu trece niciodată printr-un router!), motiv pentru care la `ping` trebuie specificată interfața (`ping6 fe80::...%en0`). |
+| **`2000::/3`** și **`fd00::/8`** | **Global Unicast (`GUA`)** și **Unique Local (`ULA`)** | Adrese rutabile între subrețele! `2000::/3` circulă pe Internetul public, iar `fd00::/8` (`RFC 4193`, precum `fd00:10::1/64` în serverul DHCPv6 din Etherloom) este spațiul privat intern echivalent cu `10.x.x.x` din RFC 1918. |
+
+<UnderTheHood title="Încapsulare Zero-Copy în memoria kernelului: cum adaugă sk_buff (Linux) și mbuf (BSD) antete fără a copia datele" tag="Arhitectura Memoriei Kernel">
+Când o aplicație scrie `1.400` de octeți HTTP într-un socket, alocă oare kernelul un buffer nou ca să copieze datele împreună cu antetul TCP, apoi încă un buffer ca să copieze totul pentru IPv4 și încă unul pentru Ethernet? O asemenea copiere repetată ar prăbuși performanța procesorului la 10–100 Gbps!
+
+În realitate, atât Linux (**`struct sk_buff`**), cât și sistemele BSD (**`struct mbuf`**) rezervă din start un spațiu liber în fața datelor numit **`headroom`** (`64+` octeți liberi înaintea pointerului `data`):
+- Când TCP predă segmentul către IPv4, funcția din kernel apelează **`skb_push(skb, 20)`** (`M_PREPEND` în OpenBSD/FreeBSD) — care doar **scade `20` din adresa pointerului `skb->data`** printr-o singură instrucțiune CPU și scrie antetul IPv4 direct în spațiul liber rezervat!
+- Iar pe routerul `rtr-1`, `skb_pull(skb, 14)` sare peste vechiul antet Ethernet, apoi `skb_push(skb, 14)` scrie noul antet Ethernet pentru segmentul următor în exact aceeași zonă de memorie — **fără să copieze niciun octet din payload**!
+</UnderTheHood>
+
+---
+
+## 4. Exemple CLI multi-OS: inspectarea adreselor și a deciziilor de rutare
+
+Compară cum poți întreba direct kernelul în **Linux**, **OpenBSD** și **macOS** pe ce interfață și către ce `gateway` va pleca un pachet:
+
+### 4.1 În Alpine / Debian Linux (`ip addr` și `ip route get`)
+
+```sh node=node-host-a title="Verifică adresele IPv4/IPv6 și simulează căutarea în tabela de rutare pe Linux"
+ip -br addr show dev eth0
+ip route get 10.10.2.20
+```
+
+```text
+eth0             UP             10.10.1.10/24 fe80::5054:ff:fe20:110/64
+10.10.2.20 via 10.10.1.1 dev eth0 src 10.10.1.10 uid 0
+```
+
+Privește rezultatul comenzii `ip route get 10.10.2.20`: kernelul îți confirmă negru pe alb că păstrează destinația logică `10.10.2.20`, setează sursa `10.10.1.10` și rezolvă prin ARP pe `eth0` adresa MAC a routerului următor (**`via 10.10.1.1`**)!
+
+### 4.2 În OpenBSD, FreeBSD și macOS (`route -n get`)
+
+Pe sistemele BSD și pe macOS, comanda `route -n get <destinație>` interoghează identic tabela FIB din kernel:
+
+```zsh os="OpenBSD / macOS" title="Interoghează ruta aleasă de kernel pentru un IP extern"
+route -n get 1.1.1.1
+```
+
+```text
+   route to: 1.1.1.1
+destination: 0.0.0.0
+       mask: 0.0.0.0
+    gateway: 192.168.1.1
+  interface: en0
+```
+
+---
+
+## 5. Exercițiu practic pe fir în Etherloom: comparația pe două fire înainte și după router
+
+Lansează **Laboratorul 02** în Etherloom pentru a captura **exact același pachet** pe ambele laturi ale routerului `rtr-1`:
+
+<EtherloomLabCard labId="02-ip-subnetting-static-routing" />
+
+### Verifică singur pe fir
+
+1. **Parcurge Pașii 1–3 din Laboratorul 02**: Configurează `host-a` (`10.10.1.10/24`), `rtr-1` (`10.10.1.1/24` + `10.10.2.1/24` + `sysctl -w net.ipv4.ip_forward=1`) și `host-b` (`10.10.2.20/24`), adăugând rutele statice în **ambele** sensuri.
+2. **Pornește captura dublă**: Activează **Record `.pcap`** simultan pe **`link-lan1`** (`host-a ── rtr-1`) și pe **`link-lan2`** (`rtr-1 ── host-b`), apoi trimite `ping -c 1 10.10.2.20`.
+3. **Compară Firul 1 cu Firul 2 în Wireshark**:
+   - Confirmă că **`IP Sursă` (`10.10.1.10`)** și **`IP Destinație` (`10.10.2.20`)** sunt identice pe ambele cabluri.
+   - Confirmă că **`MAC Sursă`** și **`MAC Destinație`** au fost rescrise complet de `rtr-1` (`52:54:00:20:01:10 → ..:01:01` a devenit `52:54:00:20:02:01 → ..:02:20`).
+   - Confirmă că **`IPv4 TTL`** a scăzut de la `64` la `63`, iar **`Header Checksum`** s-a actualizat corespunzător!
+4. **Experiment de diagnosticare (`TTL = 1`)**: Rulează `ping -c 1 -t 1 10.10.2.20` pe `host-a`. Vei observa că pe `link-lan2` nu iese niciun pachet, în timp ce `rtr-1` întoarce pe `link-lan1` un pachet **`ICMP Time Exceeded (Type 11, Code 0)`**!

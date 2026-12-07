@@ -1,0 +1,89 @@
+---
+title: "Normalizarea fanioanelor TCP, telemetria pflog0 și limitarea ratei de conectare"
+subtitle: "Impune tranzițiile stricte RFC 9293 (flags S/SA), normalizează antetele IPv4 prin pf scrub, urmărește alertele binare pe pflog0 și carantinează automat rafalele în <scanners>."
+labId: "12-stealth-nmap-recon-pf-ids"
+number: 12
+difficulty: "Intermediate"
+estimatedMinutes: 30
+---
+
+## Tabelul nodurilor și adresării interfețelor
+
+| Nod | Sistem de operare | Interfețe | Adresă MAC | IPv4 / Rol în laborator |
+| :--- | :--- | :--- | :--- | :--- |
+| `recon-box` (`node-recon-box`) | Debian Linux | `eth0` | `52:54:00:c0:01:50` | `203.0.113.50/24` (Gazdă externă diagnostic) |
+| `pf-sensor` (`node-pf-sensor`) | OpenBSD (`scrub` + `pflog0`) | `vio0` / `vio1` | `..:01:01` / `..:02:01` | `203.0.113.1/24` ↔ `10.120.1.1/24` |
+| `app-target` (`node-app-target`) | Alpine Linux | `eth0` | `52:54:00:c0:02:10` | `10.120.1.10/24` (`:80` Deschis, `:8080` Închis) |
+
+---
+
+## Ghid practic pas cu pas în consolă
+
+### Pasul 1: Configurarea gazdei externe, a `pf-sensor` și a `app-target`
+
+```sh node=node-pf-sensor title="Configurare interfețe și rutare pe OpenBSD pf-sensor"
+ifconfig vio0 inet 203.0.113.1 netmask 255.255.255.0 up
+ifconfig vio1 inet 10.120.1.1 netmask 255.255.255.0 up
+sysctl net.inet.ip.forwarding=1
+```
+
+```sh node=node-app-target title="Configurare app-target (10.120.1.10/24) și serviciu HTTP pe :80"
+ip addr flush dev eth0
+ip addr add 10.120.1.10/24 dev eth0
+ip link set eth0 up
+ip route replace default via 10.120.1.1
+sh -c 'while true; do printf "HTTP/1.1 200 OK\r\nContent-Length: 16\r\n\r\nAPP_TARGET_80_OK" | nc -l -p 80; done' &
+```
+
+```sh node=node-recon-box title="Configurare nod extern de diagnostic (203.0.113.50/24)"
+ip addr flush dev eth0
+ip addr add 203.0.113.50/24 dev eth0
+ip link set eth0 up
+ip route replace default via 203.0.113.1
+```
+
+### Pasul 2: Activarea regulilor `pf scrub`, `flags S/SA` și carantina `<scanners>`
+
+```sh node=node-pf-sensor title="Încărcare politică scrub + tabelă dinamică <scanners> pe pf-sensor"
+cat << 'EOF' > /etc/pf.conf
+ext_if = "vio0"
+dmz_if = "vio1"
+app_srv = "10.120.1.10"
+
+table <scanners> persist
+set skip on lo
+set block-policy drop
+match in all scrub (no-df random-id min-ttl 64 reassemble tcp)
+
+block log all
+block in quick on $ext_if from <scanners> to any
+
+pass in on $ext_if inet proto tcp from any to $app_srv port 80 \
+    flags S/SA keep state \
+    (max-src-conn 20, max-src-conn-rate 8/5, overload <scanners> flush global)
+pass out on $dmz_if inet proto tcp from any to $app_srv port 80
+EOF
+pfctl -nf /etc/pf.conf && pfctl -f /etc/pf.conf && pfctl -e
+```
+
+### Pasul 3: Telemetria `pflog0` și declanșarea carantinei automate
+
+```sh node=node-pf-sensor title="Urmărire telemetrie binară pe pflog0"
+tcpdump -n -e -ttt -c 5 -i pflog0 &
+```
+
+```sh node=node-recon-box title="Testare :80 vs :8080 și depășirea pragului de rată 8/5"
+printf "GET / HTTP/1.1\r\nHost: 10.120.1.10\r\n\r\n" | nc -w 1 10.120.1.10 80
+nc -zv -w 1 10.120.1.10 8080 || true
+sh -c 'i=1; while [ $i -le 10 ]; do nc -z -w 1 10.120.1.10 80 2>/dev/null || true; i=$((i+1)); done'
+```
+
+```sh node=node-pf-sensor title="Confirmă introducerea automată a adresei 203.0.113.50 în <scanners>"
+pfctl -t scanners -T show
+```
+
+---
+
+## Ce să urmărești în Wireshark și `tcpflowy`
+- **Filtre Wireshark recomandate**: `tcp.flags == 0x029` (`Xmas`), `tcp.flags == 0x000` (`NULL`) și `tcp.flags.syn == 1 && tcp.flags.ack == 0`.
+- **Izolare DMZ și auto-blocare**: `link-pf-target` primește **zero** pachete neautorizate, iar după depășirea pragului `8/5`, `pfctl -t scanners -T show` blochează instantaneu sursa în RAM!

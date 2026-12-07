@@ -1,0 +1,146 @@
+---
+import { getLocaleFromPath, type Locale } from '../../i18n/routes';
+import { UI_STRINGS } from '../../i18n/ui';
+
+interface Props {
+  title?: string;
+  vectorTag?: string;
+  attackTitle?: string;
+  defenseTitle?: string;
+  lang?: Locale;
+}
+
+const { title, vectorTag, attackTitle, defenseTitle, lang } = Astro.props;
+const locale: Locale = lang ?? getLocaleFromPath(Astro.url.pathname);
+const t = UI_STRINGS[locale];
+---
+
+<etherloom-attack-defense class="not-prose my-7 block overflow-hidden rounded-2xl border border-loom-border bg-loom-card shadow-sm">
+  <!-- Header & View Mode Tabs -->
+  <div class="flex flex-wrap items-center justify-between gap-3 border-b border-loom-border bg-loom-panel px-4 py-3 sm:px-5">
+    <div class="flex flex-wrap items-center gap-2.5">
+      {
+        vectorTag && (
+          <span class="rounded-md border border-loom-border bg-loom-card px-2 py-0.5 font-mono text-[11px] font-semibold text-loom-cyan">
+            {vectorTag}
+          </span>
+        )
+      }
+      {
+        title && (
+          <h4 class="font-display text-sm font-bold text-loom-ink sm:text-base">
+            {title}
+          </h4>
+        )
+      }
+    </div>
+
+    <div class="inline-flex rounded-lg border border-loom-border bg-loom-card p-0.5 font-mono text-xs" role="tablist">
+      <button
+        type="button"
+        role="tab"
+        aria-selected="true"
+        data-ad-mode="split"
+        class="rounded-md bg-loom-panel px-2.5 py-1 font-semibold text-loom-ink shadow-sm transition-colors"
+      >
+        {t.splitViewTab}
+      </button>
+      <button
+        type="button"
+        role="tab"
+        aria-selected="false"
+        data-ad-mode="attack"
+        class="rounded-md px-2.5 py-1 font-medium text-loom-rose opacity-80 hover:opacity-100 transition-colors"
+      >
+        {t.attackTab}
+      </button>
+      <button
+        type="button"
+        role="tab"
+        aria-selected="false"
+        data-ad-mode="defense"
+        class="rounded-md px-2.5 py-1 font-medium text-loom-emerald opacity-80 hover:opacity-100 transition-colors"
+      >
+        {t.defenseTab}
+      </button>
+    </div>
+  </div>
+
+  <!-- Split Panels -->
+  <div data-ad-grid class="grid grid-cols-1 divide-y divide-loom-border lg:grid-cols-2 lg:divide-x lg:divide-y-0">
+    <!-- Offensive Red Team Column -->
+    <div data-ad-pane="attack" class="flex flex-col">
+      <div class="flex items-center gap-2.5 border-b border-loom-border border-t-2 border-t-rose-500 bg-rose-500/5 px-4 py-2.5 sm:px-5">
+        <span class="inline-block h-2.5 w-2.5 rounded-full bg-rose-500" aria-hidden="true"></span>
+        <div>
+          <div class="font-display text-xs font-bold uppercase tracking-wider text-loom-rose">
+            {attackTitle ?? t.attackTab}
+          </div>
+          <div class="font-mono text-[11px] text-loom-muted">{t.offensiveSubtitle}</div>
+        </div>
+      </div>
+      <div class="p-4 text-sm leading-relaxed text-loom-ink sm:p-5">
+        <slot name="attack" />
+      </div>
+    </div>
+
+    <!-- Defensive Blue Team Column -->
+    <div data-ad-pane="defense" class="flex flex-col">
+      <div class="flex items-center gap-2.5 border-b border-loom-border border-t-2 border-t-emerald-500 bg-emerald-500/5 px-4 py-2.5 sm:px-5">
+        <span class="inline-block h-2.5 w-2.5 rounded-full bg-emerald-500" aria-hidden="true"></span>
+        <div>
+          <div class="font-display text-xs font-bold uppercase tracking-wider text-loom-emerald">
+            {defenseTitle ?? t.defenseTab}
+          </div>
+          <div class="font-mono text-[11px] text-loom-muted">{t.defensiveSubtitle}</div>
+        </div>
+      </div>
+      <div class="p-4 text-sm leading-relaxed text-loom-ink sm:p-5">
+        <slot name="defense" />
+      </div>
+    </div>
+  </div>
+</etherloom-attack-defense>
+
+<script>
+  class EtherloomAttackDefense extends HTMLElement {
+    connectedCallback() {
+      const buttons = Array.from(this.querySelectorAll<HTMLButtonElement>('[data-ad-mode]'));
+      const grid = this.querySelector<HTMLElement>('[data-ad-grid]');
+      const attackPane = this.querySelector<HTMLElement>('[data-ad-pane="attack"]');
+      const defensePane = this.querySelector<HTMLElement>('[data-ad-pane="defense"]');
+      if (!grid || !attackPane || !defensePane) return;
+
+      buttons.forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const mode = btn.dataset.adMode || 'split';
+          buttons.forEach((b) => {
+            const active = b === btn;
+            b.setAttribute('aria-selected', String(active));
+            b.classList.toggle('bg-loom-panel', active);
+            b.classList.toggle('shadow-sm', active);
+            b.classList.toggle('font-semibold', active);
+          });
+
+          if (mode === 'split') {
+            grid.classList.add('lg:grid-cols-2', 'lg:divide-x');
+            attackPane.classList.remove('hidden');
+            defensePane.classList.remove('hidden');
+          } else if (mode === 'attack') {
+            grid.classList.remove('lg:grid-cols-2', 'lg:divide-x');
+            attackPane.classList.remove('hidden');
+            defensePane.classList.add('hidden');
+          } else {
+            grid.classList.remove('lg:grid-cols-2', 'lg:divide-x');
+            attackPane.classList.add('hidden');
+            defensePane.classList.remove('hidden');
+          }
+        });
+      });
+    }
+  }
+
+  if (!customElements.get('etherloom-attack-defense')) {
+    customElements.define('etherloom-attack-defense', EtherloomAttackDefense);
+  }
+</script>

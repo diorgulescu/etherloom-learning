@@ -1,0 +1,58 @@
+---
+title: "Fire virtuale, degradări de legătură, Wireshark și tcpflowy"
+subtitle: "Cum comută PacketFabric cadrele Ethernet II și 802.1Q fără privilegii root, simularea latenței, pierderilor și tăierii cablului, streaming-ul FIFO în Wireshark și disecția vizuală TCP + 9P2000."
+order: 3
+---
+
+import { UnderTheHood } from '../../../components/interactive';
+
+## 1. Interiorul motorului `PacketFabric` (100% Userspace)
+
+Fiecare cablu tras între două mufe inelare (**Ring-Jack**) pe pânza Etherloom este o legătură reală Ethernet II gestionată asincron de motorul Rust **`PacketFabric` (`src-tauri/src/fabric.rs`)**:
+
+- **Transport pur peste UDP pe `127.0.0.1`**: Fiecare placă virtuală QEMU comunică prin `-netdev socket,udp=127.0.0.1:<port>`. Cadrele brute Ethernet II — inclusiv etichetele **IEEE `802.1Q` (`0x8100`)**, **QinQ (`0x88a8`)** și **cadrele Jumbo de până la `9.216` octeți** — circulă fără pierderi pe interfața locală `loopback`, fără să atingă placa fizică Wi-Fi `en0` și fără `sudo`.
+- **Patru echipamente de rețea integrate direct în proces (fără consum de RAM VM)**:
+  1. **Switch L2 IEEE `802.1D` (`l2_switch`)**: Învață dinamic adresele `(MAC Sursă → Port)` și afișează în timp real **tabela MAC** direct pe cardul nodului.
+  2. **Hub L1 pe mediu partajat (`l1_hub`)**: Copiază fiecare cadru primit pe toate celelalte porturi active (**Laboratorul 01**).
+  3. **Gateway Internet Host NAT (`nat_gateway`)**: Asigură `NAT44` / `NAT66` pentru TCP, UDP, DNS (`:53`) și `ping` ICMP prin socket-uri neprivilegiate macOS, expunând tabela live de sesiuni NAT și cadre WAN complet capturabile!
+  4. **Server Dual-Stack DHCPv4/v6 + SLAAC (`dhcp_server`)**: Răspunde instantaneu la secvența `DHCPv4 DORA`, `ICMPv6 Router Advertisements (SLAAC + RDNSS)` și `DHCPv6 IA_NA`.
+
+---
+
+## 2. Simularea latenței, pierderilor de pachete și tăierii cablului
+
+Selectează orice cablu virtual de pe pânză (sau deschide fila **Link & Wiretap**) pentru a modifica parametrii fizici ai firului în timp real, fără repornirea mașinilor virtuale:
+
+| Parametru pe fir | Interval | Efect în timp real în `PacketFabric` |
+| :--- | :--- | :--- |
+| **Latență pe sens (`ms`)** | `0 – 2.000 ms` | Întârzie cadrele într-o coadă ordonată Tokio (`80 ms` pe sens = `160 ms` RTT în **Laboratorul 05**). |
+| **Jitter (`±ms`)** | `0 – 500 ms` | Adaugă variație realistă în jurul latenței de bază. |
+| **Pierdere de pachete (`%`)** | `0,0 – 100,0%` | Aruncă procentual cadrele pe fir — declanșând `3× Dup ACK`, opțiuni `SACK`, Fast Retransmit sau `RTO`! |
+| **Stare cablu / Cut Cable** | `Link Up` ↔ `Cut` | Simulează scoaterea fizică a cablului din port (`Scissors`) — ideal pentru testarea **CARP + `pfsync` (`Lab 04`)** și **failover-ul eBGP (`Lab 08`)**! |
+
+---
+
+## 3. Captură live în Wireshark (`mkfifo`) și export atomic `.pcap`
+
+Orice cablu suportă simultan transmisie în timp real către Wireshark și înregistrare pe disc, semnalizate vizual prin indicatorul animat **ECG** și contorul `REC MM:SS • pkts • KB`:
+
+1. **Live Wireshark (`mkfifo`)**: Etherloom creează conducta POSIX `/tmp/etherloom/tap_<link_id>.pcap`, scrie antetul global `LINKTYPE_ETHERNET` de `24` de octeți și lansează `/Applications/Wireshark.app -k -i ...` fără drepturi `root`!
+2. **Trei acțiuni explicite la oprirea capturii**:
+   - **Stop & Save PCAP…**: Golește toate bufferele, apelează `fsync` pe fișierul `<nodA>-<nicA>__<nodB>-<nicB>__<timestamp>.pcap` din `<proiect>.etherloom/captures/` și deschide dialogul macOS de salvare + butonul **Reveal in Finder**.
+   - **Stop & Open in Wireshark**: Finalizează fișierul fără trunchiere și deschide `Wireshark.app -r <cale_pcap>`.
+   - **Stop & Dissect with `tcpflowy`**: Trimite captura direct în disectorul vizual din panoul inferior al aplicației!
+
+<UnderTheHood title="Cum garantează Etherloom zero pachete trunchiate la oprirea capturii .pcap" tag="PcapTapManager">
+Multe scripturi de captură închid descriptorul de fișier în aceeași milisecundă în care apeși Stop, tăind adesea ultimul cadru `FIN, ACK`. `PcapTapManager` din Etherloom trimite un mesaj-barieră prin canalul `PacketFabric`, scrie toate cadrele aflate pe fir până la acel moment și execută `File::sync_all()` (`fsync`) *înainte* de a preda calea către `Wireshark.app` sau `tcpflowy`.
+</UnderTheHood>
+
+---
+
+## 4. Disecția vizuală în `tcpflowy` și decodorul nativ `9P2000`
+
+Deschiderea oricărei capturi în fila **`Captures & tcpflowy`** îți oferă cinci instrumente de analiză direct în Etherloom:
+1. **Tabelul conversațiilor și etichetele de stare**: Evidențiază conexiunile `COMPLETE (FIN)`, `ESTABLISHED`, `RESET (RST)` și `SYN_TIMEOUT`.
+2. **Scara interactivă de pachete (`Packet Ladder`)**: Parcurge cronologic `SYN`, `SYN,ACK`, `ACK`, segmentele `PSH,ACK`, confirmările duplicate, retransmiterile `[RETRANS]` și evenimentele `ZeroWindow`.
+3. **Reconstrucția fluxului (`ASCII` / `Hex`)**: Vizualizează datele reasamblate `Client → Server` și `Server → Client`.
+4. **Profilul `SPLT`, entropia Shannon și generarea de reguli**: Calculează **entropia Shannon (`0,00 – 8,00 biți/octet`)** pentru a diferenția traficul în clar de cel criptat și sintetizează filtre gata de copiat pentru **Wireshark**, **BPF (`tcpdump`)** și **Suricata IDS**.
+5. **Fila `9P2000 Protocol` (`ninep_dissector.rs`)**: Se activează automat când captura conține trafic Plan 9 (`TCP/564` în **Laboratorul 09**), împerechind cererile `T*` cu răspunsurile `R*` după `tag[2]`, urmărind căile `fid → /net/tcp/0/ctl`, erorile `Rerror` și latența fiecărei operații (`rtt_ms`)!

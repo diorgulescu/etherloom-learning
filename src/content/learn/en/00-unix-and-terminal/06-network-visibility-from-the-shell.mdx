@@ -1,0 +1,167 @@
+---
+title: "Seeing the Network From the Shell (Bridge to Track 01)"
+subtitle: "Why network engineers live in the terminal, how to read ip addr vs ifconfig carrier states, compare Linux ss -tulnp against FreeBSD sockstat and OpenBSD fstat, probe TCP ports with Netcat, and capture .pcap files with tcpdump."
+track: "00-unix-and-terminal"
+chapterOrder: 6
+difficulty: "Beginner"
+estimatedMinutes: 25
+linkedLabId: "lab-00-unix-terminal-sandbox"
+---
+
+import { UnderTheHood, EtherloomLabCard } from '../../../../components/interactive';
+
+## 1. Why Network Engineers & Security Analysts Live in the Shell
+
+Think back to Chapter 01, when the blinking cursor still looked like an unfriendly dark rectangle. Five chapters later, look at the toolkit already under your belt: you can walk anywhere inside `/`, read `rwx` permissions on sight, write clean configs with `'EOF'` Heredocs and `vi`/`ee`, chain text streams through `grep | awk | sort | uniq -c`, steer background daemons with polite `SIGTERM`, and watch live events arrive in `tail -f`.
+
+Every single one of those skills pays immediate dividends the moment you step into networking and white-hat security:
+- **Routers, switches, and firewalls rarely have monitors or browsers**: Whether you connect to an OpenWrt VLAN switch, an OpenBSD `pf` cluster, or a cloud BGP speaker, your interface is an SSH session or serial console.
+- **Graphical "Connected / No Internet" icons hide the truth**: A desktop Wi-Fi icon lumps physical cable state, DHCP IP assignment, routing tables, DNS resolution, firewall rules, and remote TCP sockets into one vague exclamation mark. From the UNIX shell, you can test **each layer independently in five seconds**—proving with mathematical certainty *where* a packet stopped!
+
+In this final lesson of Track 00, we map the complete network visibility toolkit side-by-side across **Linux (`iproute2`)** and the **BSD family (`FreeBSD`, `OpenBSD`, `NetBSD`—plus macOS!)**.
+
+---
+
+## 2. Reading Interfaces, Carrier State & Addresses (`ip` vs. `ifconfig`)
+
+Before a machine can send a single packet, its network interface card (**NIC**) needs both a **working physical/virtual link** and a **configured address**. Notice first how Linux and BSD name their interfaces:
+
+- **Linux (`Alpine`, `Debian`, `OpenWrt`)**: Generic role prefixes like `eth0`, `eth1` (or predictable bus names like `enp0s3` on bare-metal servers), plus `lo` (the `127.0.0.1` loopback interface inside the kernel).
+- **BSD Family & macOS**: Named after the **actual hardware driver**!
+  - **FreeBSD**: `vtnet0` (`virtio-net-pci`), `em0` (Intel `e1000`), `lo0`.
+  - **OpenBSD**: `vio0` (`virtio-net-pci`), `em0` (`e1000`), `carp0`, `pflog0`, `lo0`.
+  - **NetBSD**: `vioif0` (`virtio-net-pci`), `wm0` (`e1000`), `lo0`.
+  - **macOS**: `en0` (Wi-Fi / Ethernet), `lo0`, `utun0` (VPN tunnels).
+
+### Side-by-Side: Linux `ip addr` / `ip -br link` vs. BSD `ifconfig`
+
+On Linux, the legacy `ifconfig` tool was deprecated twenty years ago in favor of the modern Netlink-powered **`ip` (`iproute2`)** suite (`ip link`, `ip addr`, `ip route`, `ip neigh`). On **FreeBSD, OpenBSD, NetBSD, and macOS**, **`ifconfig`** is actively modernized and remains the gold-standard native tool!
+
+```sh node=node-alpine-box title="Linux (iproute2): Inspect link state, MAC address, MTU & IPv4"
+# Compact 1-line-per-interface overview (-br = brief, -c = color):
+ip -br link show
+ip -br addr show
+
+# Full detailed view of eth0:
+ip addr show dev eth0
+```
+
+```sh node=node-freebsd-box title="FreeBSD / OpenBSD / NetBSD: Inspect interface flags, MAC & carrier status"
+ifconfig vtnet0
+```
+
+Look closely at five vital clues inside `ip addr show dev eth0` and `ifconfig vtnet0`:
+
+```text
+  Linux:   2: eth0: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 ...
+               link/ether 52:54:00:00:00:10 brd ff:ff:ff:ff:ff:ff
+               inet 10.0.0.10/24 scope global eth0
+
+  FreeBSD: vtnet0: flags=8843<UP,BROADCAST,RUNNING,SIMPLEX,MULTICAST> metric 0 mtu 1500
+               ether 52:54:00:00:00:20
+               inet 10.0.0.20 netmask 0xffffff00 broadcast 10.0.0.255
+               status: active
+```
+
+1. **Administrative `UP` vs. Physical Carrier (`LOWER_UP` / `status: active`)**:
+   - **`UP`** means *software* turned the interface switch on (`ip link set eth0 up` or `ifconfig vtnet0 up`).
+   - **`LOWER_UP`** (Linux) and **`status: active`** (FreeBSD/OpenBSD/macOS—vs `NO-CARRIER` / `status: no carrier`) tell you whether a **virtual or physical cable is actually plugged in at both ends!** Try right-clicking `link-unix-wire` in Etherloom Studio and toggling **Cut Link (`admin_up = false`)**: QEMU's QMP `set_link` event immediately flips Linux to `NO-CARRIER` (dropping `LOWER_UP`) and FreeBSD/OpenBSD to `status: no carrier`!
+2. **`mtu 1500` (*Maximum Transmission Unit*)**: Largest Layer-3 payload (`1,500` bytes on standard Ethernet) the interface transmits in one frame without fragmentation.
+3. **`link/ether` / `ether` (or `lladdr` on OpenBSD)**: The 48-bit Layer-2 hardware MAC address (`52:54:00:00:00:10`—`52:54:00` is QEMU's signature locally-administered prefix!).
+4. **`inet` & `inet6`**: Configured IPv4 (`10.0.0.10/24`) and IPv6 addresses.
+
+---
+
+## 3. Routing & Neighbor Tables: Where Will My Next Packet Go?
+
+Once your interface is `UP` with an IP address, the kernel consults **two lookup tables** for every outbound packet—which we will dissect byte-by-byte in Tracks 01 and 02, and which you can read right now from the shell:
+
+| Question Asked by the Kernel | Linux (`iproute2`) | FreeBSD / OpenBSD / NetBSD / macOS |
+| :--- | :--- | :--- |
+| **1. Layer-3 Routing Table**: *"Is this destination IP on my local cable, or which gateway router should I hand it to?"* | `ip route show` *(and `ip route get 8.8.8.8`!)* | `netstat -rn -f inet` *(and `route -n get 8.8.8.8`!)* |
+| **2. Layer-2 Neighbor / ARP Cache**: *"What 48-bit MAC address belongs to that local IPv4 neighbor?"* | `ip neigh show` | `arp -an` |
+
+Notice those two superpower query commands—**`ip route get <IP>`** on Linux and **`route -n get <IP>`** on BSD/macOS! Instead of squinting at twenty routing lines yourself, you ask the kernel directly: *"Show me the exact outgoing interface, source IP, and next-hop gateway you will pick for `<IP>`."*
+
+---
+
+## 4. Who Is Listening on Which Port? (`ss` vs. `sockstat` vs. `netstat` / `fstat`)
+
+Suppose you start a web server or Netcat listener, or you suspect an unexpected daemon has opened a network port on your host. How do you list every open **TCP and UDP socket**—and map each open port straight back to the exact **`PID` and process name** from Chapter 05?
+
+This is one place where **Linux**, **FreeBSD**, and **OpenBSD/NetBSD** each shine with their own native utility:
+
+### 1. Linux (`Alpine`, `Debian`): `ss -tulnp`
+
+`ss` (*socket statistics*) queries the Linux kernel directly via `NETLINK_SOCK_DIAG`. Every letter in **`ss -tulnp`** has a clear meaning you never need to memorize blindly:
+- **`-t`**: Show **T**CP sockets.
+- **`-u`**: Show **U**DP sockets.
+- **`-l`**: Show **L**istening server ports waiting for incoming connections (omit `-l` as `ss -tanp` to see **active established connections** too!).
+- **`-n`**: **N**umeric ports & IPs (`:80` and `:22` instantly, without slow DNS/service-name lookups).
+- **`-p`**: Show the **P**rocess name and **`PID`** holding that socket open!
+
+```sh node=node-alpine-box title="Linux: Map every listening TCP/UDP port straight to its PID with ss -tulnp"
+ss -tulnp
+```
+
+### 2. FreeBSD: `sockstat -4 -6 -l` and `sockstat -c`
+
+Ask any veteran UNIX administrator for their favorite socket inspection output, and nine out of ten will pick **FreeBSD's `sockstat`**! Its columns (`USER`, `COMMAND`, `PID`, `FD`, `PROTO`, `LOCAL ADDRESS`, `FOREIGN ADDRESS`) read like clean prose:
+
+```sh node=node-freebsd-box title="FreeBSD: Inspect listening ports (-l) and connected sessions (-c)"
+# Show all listening IPv4 (-4) and IPv6 (-6) server sockets with USER, COMMAND & PID:
+sockstat -4 -6 -l
+
+# Show all currently connected active sessions:
+sockstat -c
+```
+
+### 3. OpenBSD & NetBSD: `netstat -na -f inet` + `fstat`
+
+Because OpenBSD strictly separates unprivileged network table statistics from per-process file descriptor inspection, engineers combine two crisp base-system tools:
+- **`netstat -na -f inet`**: Lists every active and `LISTEN` IPv4 TCP/UDP endpoint numerically (`*:22`, `10.0.0.20.8080`).
+- **`fstat | grep internet`** (on OpenBSD/NetBSD): Maps every open internet socket file descriptor directly to **`USER`**, **`CMD`**, and **`PID`**!
+
+<UnderTheHood title="Decoding the 4 Everyday TCP Socket States You See in ss and netstat">
+  Even before we dissect TCP headers in Track 02, recognizing four state labels in `ss -tan` or `netstat -na` gives you instant diagnostic X-ray vision:
+  - **`LISTEN`**: A server process (`sshd`, `nginx`, `nc -l`) has bound the port and is waiting calmly for clients.
+  - **`SYN-SENT` / `SYN-RECV`**: A connection handshake is **stuck halfway**! Seeing `SYN-SENT` freeze on a client almost always means a firewall (`block drop`) or missing route swallowed the packet!
+  - **`ESTAB` (`ESTABLISHED`)**: Both sides completed the 3-way handshake; live application bytes can flow both ways.
+  - **`TIME-WAIT`**: Normal, healthy 60-second cooldown after a socket closes cleanly so delayed stray packets on the internet cannot confuse a future connection.
+</UnderTheHood>
+
+---
+
+## 5. Active Probing (`ping`, Netcat `nc`, `curl -v`) & Terminal Packet Sniffing (`tcpdump`)
+
+Inspecting local tables tells you what *your* machine believes; **active probing and packet capture** prove what actually crosses the virtual wire!
+
+1. **`ping -c 3 <IP>` (Layer-3 ICMP Reachability & Round-Trip Latency)**: Sends three ICMP Echo Requests and measures millisecond Round-Trip Time (`time=0.42 ms`). *(Tip: on Windows `ping` stops after 4 packets automatically; on UNIX `ping <IP>` runs forever until you press `Ctrl+C` unless you pass `-c 3`!)*
+2. **Netcat (`nc`) — The TCP/UDP Swiss Army Knife**: You never need a heavy web browser or custom client to test whether a TCP port is open or whether a firewall passes traffic:
+   - **Port Check (`nc -vz 10.0.0.20 8080`)**: Attempts a clean TCP handshake (`-z` zero-I/O scan mode, `-v` verbose) and reports `succeeded!` vs. `Connection refused` (`TCP RST`) vs. timeout (`dropped`).
+   - **Instant 2-Node Chat / Pipe Tunnel**: Run `nc -l 8080` on `freebsd-box` and `echo "Hello wire!" | nc 10.0.0.20 8080` on `alpine-box`—streaming `stdin`/`stdout` from Chapter 04 directly across a TCP network connection!
+3. **`curl -v http://...` (HTTP Header X-Ray)**: Adding `-v` (*verbose*) prints the DNS lookup, TCP connection, outbound `> GET / HTTP/1.1` request headers, and inbound `< HTTP/1.1 200 OK` response headers right in your terminal (`curl -I` fetches headers only).
+4. **`tcpdump` — Wireshark Inside Any Terminal!**: What if you are logged into a remote OpenBSD firewall or headless Linux VM with no GUI? **`tcpdump`** captures live frames right in your shell—or writes a standard `.pcap` file (`-w`) that you can open in **Wireshark** or **Etherloom's `tcpflowy` dissector**! Always remember the **`-ni`** flags:
+   - **`-n`**: Never waste time resolving IPs/ports to DNS names (`10.0.0.10.8080`, zero extra DNS noise on the wire!).
+   - **`-i <iface>`**: Which interface to tap (`eth0`, `vtnet0`, `vio0`).
+   - **`-c 5`**: Stop automatically after capturing `5` matching packets (or press `Ctrl+C` anytime).
+
+```sh node=node-freebsd-box title="Tap vtnet0 live in the terminal (or save capture.pcap for Wireshark/tcpflowy)"
+# Print the next 4 ICMP or TCP port 8080 frames live on screen (-n = numeric, -e = show MACs!):
+tcpdump -nei vtnet0 -c 4 'icmp or tcp port 8080'
+
+# Or record raw wire bytes to a .pcap file for graphical inspection:
+# tcpdump -ni vtnet0 -w /tmp/lab00.pcap
+```
+
+---
+
+## 6. Put Everything Together in `Lab 00` — Then Step Into Track 01!
+
+Take a moment to appreciate how far you have traveled since Chapter 01. The black rectangle is no longer a mysterious box—you know how the terminal emulator talks to the shell, how `/` organizes Linux and BSD, how permissions and editors work, how `stdin`/`stdout`/`stderr` chain across pipes, how processes respond to signals, and how sockets and `tcpdump` reveal live network traffic.
+
+Launch **Lab 00 (`Fearless UNIX Sandbox: Alpine Linux ↔ FreeBSD Side-by-Side`)** below to run every skill hands-on across two live operating systems wired together on Etherloom's canvas:
+
+<EtherloomLabCard labId="lab-00-unix-terminal-sandbox" />
+
+Once you finish streaming your Netcat message across `link-unix-wire` in Lab 00, click **Next Chapter →** below to enter **Track 01 — First Principles: How Networks Actually Speak (`01-bits-frames-and-wires`)**, where we zoom all the way inside those Ethernet II bytes you just sent across the wire!

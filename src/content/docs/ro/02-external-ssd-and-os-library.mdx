@@ -1,0 +1,86 @@
+---
+title: "Stocare pe SSD extern, discuri CoW și catalogul celor 15 OS-uri"
+subtitle: "Păstrează biblioteca de imagini pe SSD-uri externe USB-C (APFS sau ExFAT), înțelege straturile diferențiale Copy-on-Write .qcow2 cu rebase automat și explorează matricea celor 15 sisteme suportate."
+order: 2
+---
+
+import { UnderTheHood } from '../../../components/interactive';
+
+## 1. Proiectat nativ pentru SSD-uri externe USB-C / Thunderbolt
+
+Laptopurile MacBook au adesea spațiu intern limitat, în timp ce laboratoarele cu multiple sisteme de operare acumulează rapid zeci de gigabytes de șabloane de bază, imagini ISO și capturi `.pcap`. Subsistemul `StorageManager` din Etherloom este construit de la zero pentru a rula direct de pe un **SSD extern USB-C / Thunderbolt formatat APFS sau ExFAT** (de exemplu `/Volumes/T7/Etherloom`).
+
+### 1.1 Separarea inteligentă între discul intern și SSD-ul extern
+De ce eșuează scripturile clasice QEMU pe un disc extern ExFAT? Deoarece sistemul de fișiere ExFAT **nu suportă legături simbolice POSIX** (necesare mediilor Python), nici socket-uri Unix sau conducte `mkfifo`, iar kernelul macOS impune o limită strictă de **`104` octeți (`sun_path`)** pentru lungimea căii unui socket Unix!
+
+Etherloom rezolvă transparent toate aceste constrângeri separând fișierele efemere de execuție de imaginile masive:
+
+```text
+  MEREU PE SSD-UL INTERN MACOS (Stare ușoară de execuție < 350 MB)
+  ├── ~/Library/Application Support/Etherloom/
+  │   ├── settings.toml            # Calea către biblioteca activă și preferințe
+  │   └── python-env/              # Mediul izolat uv pentru tcpflowy (necesită symlinks!)
+  └── /tmp/etherloom/              # Socket-uri seriale scurte și conducte mkfifo Wireshark!
+
+  BIBLIOTECA RELOCABILĂ (SSD intern SAU SSD extern APFS / ExFAT /Volumes/<SSD>/Etherloom)
+  ├── .staging/                    # Descărcare și dezarhivare xz/gz fără a umple /tmp!
+  ├── templates/                   # Șabloane de bază Golden .qcow2 protejate la scriere (0444)
+  ├── isos/                        # Imagini oficiale de instalare (OpenBSD, VyOS, custom)
+  ├── labs/                        # Laboratoare personalizate adăugate de utilizator/profesor
+  └── projects/*.etherloom/        # Proiecte independente și portabile:
+      ├── topology.toml            # Topologia declarativă (noduri, MAC-uri, cabluri, pierderi)
+      ├── overlays/                # Discuri diferențiale Copy-on-Write per nod (~196 KB!)
+      ├── captures/                # Fișiere .pcap salvate atomic cu fsync
+      └── shared/                  # Director opțional virtio-9p partajat gazdă <-> VM
+```
+
+### 1.2 Extracție în `.staging/` și protecție la deconectarea SSD-ului
+1. **Zero aglomerare în `/tmp` (`.staging/`)**: Descărcarea, verificarea sumei SHA-256, dezarhivarea `.xz`/`.gz` și conversia `qemu-img convert` se execută exclusiv în `{storage_root}/.staging/` pe SSD-ul extern, urmate de o mutare atomică în `templates/`.
+2. **Protecție `st_dev` pentru `/Volumes`**: Înainte de orice scriere în `/Volumes/<NumeSSD>`, Etherloom compară identificatorul POSIX `st_dev` cu rădăcina `/`, astfel încât un cablu USB-C scos din greșeală **nu va crea niciodată** directoare fantomă în `/Volumes` pe discul intern!
+3. **Protecție la ștergere**: La ștergerea unei imagini din **OS Library**, Etherloom scanează mai întâi toate proiectele `*.etherloom` și te avertizează dacă vreun laborator salvat depinde de acel șablon.
+
+---
+
+## 2. Discuri diferențiale `Copy-on-Write` (`.qcow2`) și `Rebase` automat
+
+Când așezi cinci routere OpenBSD pe aceeași pânză, Etherloom **nu** copiază `5 × 8 GB = 40 GB` pe disc!
+- Fiecare șablon de bază din `templates/<slug>-<arch>-base.qcow2` este marcat doar-citire (`chmod 0444`).
+- Fiecare nod pornește de pe un **strat diferențial `Copy-on-Write` (`CoW`)** (`overlays/<node_id>.qcow2`, inițial `~196 KB`!), care salvează *doar* blocurile modificate de acea mașină virtuală.
+- Butonul **Reset Lab** recreează straturile diferențiale curate în mai puțin de jumătate de secundă!
+
+<UnderTheHood title="Actualizarea automată a căilor (qemu-img rebase -u) la mutarea SSD-ului între Mac-uri" tag="ImageStore & CoW Backing Chains">
+Antetul unui fișier `.qcow2` diferențial păstrează calea către șablonul de bază (`backing file`). Ce se întâmplă dacă muți biblioteca de pe discul intern pe `/Volumes/T7/Etherloom` sau conectezi SSD-ul la alt Mac?
+
+Înainte de lansarea oricărui proces QEMU, Etherloom citește antetul discului cu `qemu-img info --output=json`. Dacă pointerul diferă de directorul `templates/` activ, Etherloom repară instantaneu referința fără copiere de date folosind `qemu-img rebase -u -b <cale_noua> -F qcow2 <overlay.qcow2>`, făcând proiectele `*.etherloom` complet portabile!
+</UnderTheHood>
+
+### Pregătirea bibliotecii din linia de comandă (`scripts/prepare-library.sh`)
+
+```zsh os="Gazdă macOS" title="Pregătirea șabloanelor ARM64 direct pe un SSD extern"
+./scripts/prepare-library.sh /Volumes/T7/Etherloom
+./scripts/prepare-library.sh /Volumes/T7/Etherloom --setup-openbsd
+```
+
+---
+
+## 3. Matricea completă a celor 15 sisteme de operare (`HVF` vs. `TCG`)
+
+Deschide **`OS Library`** din bara principală pentru descărcarea sau instalarea asistată (**Guided Template Setup**) a oricăruia dintre cele **15 sisteme de operare**:
+
+| # | Sistem de operare | Categorie | Arhitectură | Accelerație (Apple Silicon / Intel) | Placă implicită & Nume interfață | RAM implicit | Puncte forte în laboratoare |
+| :-: | :--- | :--- | :---: | :---: | :--- | :---: | :--- |
+| **1** | **Alpine Linux** | Linux | `aarch64` | **HVF** / TCG | `virtio-net-pci` (`eth0`, `eth1`) | `256 MB` | `iproute2`, `nftables`, `tcpdump`, pornire în ~2s |
+| **2** | **Debian Cloud** | Linux | `aarch64` | **HVF** / TCG | `virtio-net-pci` (`enp0s*` / `eth0`) | `512 MB` | `systemd`, `FRRouting`, `WireGuard`, `Suricata` |
+| **3** | **FreeBSD** | Familia BSD | `aarch64` | **HVF** / TCG | `virtio-net-pci` (`vtnet0` / `em0`) | `512 MB` | Jail-uri VNET, `pf`/`ipfw`, `dummynet`, `CARP` |
+| **4** | **OpenBSD** | Familia BSD | `aarch64` | **HVF** / TCG | `virtio-net-pci` (`vio0` / `em0`) | `512 MB` | `pf`, `CARP`, `pfsync`, `OpenBGPD`, `rpki-client`, `wg(4)` |
+| **5** | **NetBSD** | Familia BSD | `aarch64` | **HVF** / TCG | `virtio-net-pci` (`vioif0` / `wm0`) | `256 MB` | Firewall cu stare `npf`, arhitectură rump |
+| **6** | **OpenWrt** | Routere & FW | `aarch64` | **HVF** / TCG | `virtio-net-pci` (`eth0`, `eth1`) | `128 MB` | Imagine de `14 MB`! UCI `bridge-vlan` DSA, `fw4` |
+| **7** | **MikroTik CHR v7** | Routere & FW | `aarch64` | **HVF** / TCG | `virtio-net-pci` (`ether1..n` de la 1) | `256 MB` | RouterOS v7 eBGP, OSPF, RPKI RTR, VXLAN, MPLS |
+| **8** | **VyOS** | Routere & FW | `x86_64` | MTTCG / **HVF** | `virtio-net-pci` (`eth0`, `eth1`) | `1024 MB` | CLI în stil Juniper (`configure`/`commit`) + FRR |
+| **9** | **OPNsense (`nano`)** | Routere & FW | `x86_64` | MTTCG / **HVF** | `e1000` (`em0`, `em1`) | `2048 MB` | Imagine serială preinstalată + interfață WebGUI |
+| **10** | **pfSense CE** | Routere & FW | `x86_64` | MTTCG / **HVF** | `e1000` (`em0`, `em1`) | `2048 MB` | Firewall clasic FreeBSD `pf` (import fișier local) |
+| **11** | **9front (Plan 9)** | Cercetare & Retro | `x86_64` | MTTCG / **HVF** | `virtio-net-pci` (`/net/ether0`) | `1024 MB` | Stiva sintetică `/net/tcp/clone` și protocolul `9P2000` |
+| **12** | **OmniOS (Illumos)** | Cercetare & Retro | `x86_64` | MTTCG / **HVF** | `e1000` (`e1000g0`, `e1000g1`) | `2048 MB` | Crossbow VNIC (`dladm`, `ipadm`), DTrace, Zones |
+| **13** | **DragonFly BSD** | Familia BSD | `x86_64` | MTTCG / **HVF** | `e1000` (`em0`, `em1`) | `1024 MB` | Fire de rețea LWKT per nucleu și sistem HAMMER2 |
+| **14** | **Haiku OS** | Cercetare & Retro | `x86_64` | MTTCG / **HVF** | `e1000` (`/dev/net/ipro1000/0`) | `1024 MB` | Desktop grafic ultra-rapid inspirat de BeOS (VNC) |
+| **15** | **FreeDOS + mTCP** | Cercetare & Retro | `i386` | TCG rapid | `pcnet` (`PCNTPK 0x60`) | `32 MB` | Pornire sub 1s, **zero** pachete parazite în repaus! |

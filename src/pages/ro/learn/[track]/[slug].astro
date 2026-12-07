@@ -1,0 +1,15 @@
+---
+import LearnChapterPage from '../../../../components/pages/LearnChapterPage.astro';
+import { getAllChaptersFlat } from '../../../../data/syllabus';
+
+export function getStaticPaths() {
+  return getAllChaptersFlat().map((chapter) => ({
+    params: { track: chapter.track, slug: chapter.slug },
+    props: { chapter },
+  }));
+}
+
+const { chapter } = Astro.props;
+---
+
+<LearnChapterPage chapter={chapter} lang="ro" />

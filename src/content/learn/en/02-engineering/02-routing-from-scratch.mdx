@@ -1,0 +1,168 @@
+---
+title: "Turning a Plain Linux or BSD Box into a Router (iproute2, TTL, ICMP)"
+subtitle: "Longest-Prefix Match (LPM) evaluation, enabling kernel forwarding across Linux, FreeBSD, OpenBSD & NetBSD, diagnosing missing return routes, and tracing ICMP Time Exceeded."
+track: "02-engineering"
+chapterOrder: 2
+difficulty: "Beginner"
+estimatedMinutes: 25
+linkedLabId: "02-ip-subnetting-static-routing"
+---
+
+import { PacketXRay, UnderTheHood, EtherloomLabCard } from '../../../../components/interactive';
+
+## 1. Demystifying "The Router": Host Mode vs. Router Mode
+
+When people picture a "router," they usually think of either a plastic Wi-Fi box blinking in a hallway or a heavy Cisco/Juniper chassis humming in an ISP rack. That mental image hides one of the most empowering facts in systems engineering: **every Linux, FreeBSD, OpenBSD, and NetBSD machine is already a full-featured IP router inside its kernel—shipped with the safety switch turned OFF.**
+
+Why is that switch turned off by default? Think about what a polite workstation should do if a stray packet lands on its `eth0` card carrying `Destination IP = 10.10.2.20` when the workstation's own IP is `10.10.1.1`:
+- **In Host Mode (`forwarding = 0`, the default on every general-purpose OS)**: The kernel checks whether `10.10.2.20` belongs to any of its own local interfaces. Seeing that it does not, the kernel says *"Not my mail!"* and silently drops the packet.
+- **In Router Mode (`forwarding = 1`)**: Instead of dropping the foreign packet, the kernel consults its **Forwarding Information Base (`FIB`)**, finds which outbound interface reaches `10.10.2.20`, decrements the packet's `TTL` by `1`, updates the IPv4 checksum, resolves the next-hop MAC via ARP, and launches the packet onto the next wire!
+
+Once you flip that single boolean and understand **Longest-Prefix Match** plus **Return-Path Symmetry**, you can build campus, data-center, and VPN topologies from scratch on any UNIX box.
+
+---
+
+## 2. How Routers Think: Longest-Prefix Match, Symmetry & ICMP
+
+### 2.1 Longest-Prefix Match (`LPM`) Beats Everything
+
+Unlike firewall rules (which are often evaluated top-to-bottom), **routing tables are NEVER evaluated in the order you typed them!** Instead, every IP router on Earth obeys one supreme law: **Longest-Prefix Match (`LPM`)**.
+
+Suppose a packet arrives addressed to **`10.10.2.20`**, and your router's table contains four matching entries:
+
+```text
+  Candidate Route in FIB          Does it match 10.10.2.20?   Matching Prefix Bits
+  ────────────────────────────────────────────────────────────────────────────────
+  1. 0.0.0.0/0       via 192.0.2.1        YES (matches every IP!)     0 bits
+  2. 10.0.0.0/8      via 10.10.9.1        YES (10.x.x.x)              8 bits
+  3. 10.10.2.0/24    dev eth1             YES (10.10.2.x)            24 bits
+  4. 10.10.2.20/32   via 10.10.1.99       YES (exact host!)          32 bits  ◀── WINNER!
+```
+
+Even if `0.0.0.0/0` has a metric of `1` and `10.10.2.20/32` has a metric of `500`, **`/32` wins unconditionally** because `32` matching network bits is more specific than `24`, `8`, or `0`! Route metrics (administrative distance / `priority` in OpenBSD / `metric` in Linux) are **only consulted as a tie-breaker when two routes have the exact same prefix length** (for example, two competing `/24` paths learned via primary and backup links).
+
+Look at why **`0.0.0.0/0` (the Default Route)** is pure genius rather than a special-case hack: a `/0` mask (`0.0.0.0`) requires **zero** bits to match (`(dest_ip & 0) == 0` is true for every IPv4 address!), yet because `0` is the shortest possible prefix length, `0.0.0.0/0` automatically steps aside whenever *any* more-specific route (`/8`, `/24`, `/32`) exists!
+
+### 2.2 The #1 Beginner Bug: Missing Return Routes (One-Way Routing)
+
+Let's trace the exact scenario you will encounter in **Step 2 & Step 3 of Etherloom Lab 02**, because every network engineer in history has fallen into this trap at least once:
+
+```text
+     Subnet A (10.10.1.0/24)                      rtr-1                     Subnet B (10.10.2.0/24)
+  ┌──────────────────────────┐   link-lan1    ┌───────────┐   link-lan2   ┌──────────────────────────┐
+  │          host-a          │───────────────▶│eth0   eth1│──────────────▶│          host-b          │
+  │       10.10.1.10/24      │  Echo Req OK!  │ .1.1 .2.1 │ Echo Req OK!  │       10.10.2.20/24      │
+  │ Route: .2.0/24 via .1.1  │                │ forward=1 │               │ Route to .1.0/24: NONE!  │
+  └──────────────────────────┘                └───────────┘               └─────────────┬────────────┘
+       ▲                                                                                │
+       └─────────────────────────── ✕ Echo Reply DROPPED inside host-b! ────────────────┘
+                                      ("Network is unreachable" to 10.10.1.10)
+```
+
+1. You add `ip route add 10.10.2.0/24 via 10.10.1.1` on **`host-a`**, enable `ip_forward=1` on **`rtr-1`**, and run `ping 10.10.2.20` on `host-a`.
+2. Notice `rtr-1` does **not** need any static routes—why? Because `rtr-1` has interfaces **directly connected** to *both* `10.10.1.0/24` (`eth0`) and `10.10.2.0/24` (`eth1`)!
+3. Yet `host-a`'s terminal prints **`100% packet loss`**! Staring only at `host-a`, you would swear `rtr-1` is broken.
+4. Now attach Wireshark to **`link-lan2`** (`rtr-1 ── host-b`): surprise! The `ICMP Echo Request` (`10.10.1.10 → 10.10.2.20`, `TTL=63`) **arrives cleanly at `host-b`**! When `host-b` tries to reply to `Src IP = 10.10.1.10`, `host-b` checks its own routing table, finds no route to `10.10.1.0/24` (and no default gateway), and drops its reply on the floor!
+
+**Golden Rule of Debugging Routing**: *IP packets carry no breadcrumb trail of how they got there.* Every hop on the forward path (`A → B`) and every hop on the return path (`B → A`) makes an independent FIB lookup. Always verify routes in **both** directions—and tap *both* wires in Etherloom to see how far the packet actually got!
+
+### 2.3 `TTL` Expiration, `traceroute`, and `ICMP Redirects`
+
+Review the `TTL` and `Header Checksum` fields inside `<PacketXRay />`:
+
+<PacketXRay protocol="ipv4" defaultField="ipv4_checksum" />
+
+Two diagnostic ICMP messages bring routing behavior into sharp focus on the wire:
+1. **`ICMP Type 11, Code 0 — Time Exceeded in Transit` (How `traceroute` Works)**:
+   - When `rtr-1` receives a packet with **`IPv4 TTL = 1`**, subtracting `1` yields `0`. Per RFC 791/1812, `rtr-1` **must not** forward the packet; instead, it generates a new ICMP error packet with **`Source IP = 10.10.1.1`** (`rtr-1`'s own ingress interface!), enclosing the original IPv4 header + first 8 bytes of L4 payload so the sender knows *which* probe expired.
+   - `traceroute 10.10.2.20` simply sends three probes with `TTL=1` (forcing Hop 1 to confess its IP via `Time Exceeded`), then three probes with `TTL=2` (forcing Hop 2 to confess), until the packet finally reaches `host-b`! *(Classic UNIX `traceroute` sends UDP datagrams to high unused ports `33434+` so the final host answers `ICMP Type 3 Code 3 Port Unreachable`; `traceroute -I` or Windows `tracert` uses `ICMP Echo` instead.)*
+2. **`ICMP Type 5, Code 1 — Redirect for Host`**:
+   - Suppose `host-a` (`10.10.1.10/24`), Default Gateway `rtr-1` (`10.10.1.1`), and a second VPN Router `rtr-2` (`10.10.1.2`) all plug into the **same switch**. If `host-a` sends a VPN packet to `10.10.1.1`, `rtr-1` notices it has to forward the packet right back out **`eth0`** (the same interface it arrived on!) toward `10.10.1.2`. `rtr-1` forwards the packet *and* sends `host-a` an `ICMP Redirect`: *"Next time, talk directly to `10.10.1.2` on our shared wire!"* *(In Track 04 Lab 10, you will see why attackers suppress `send_redirects=0` during ARP MITM, and why hardened servers disable `accept_redirects=0`!)*
+
+---
+
+## 3. Under the Hood: High-Speed Kernel FIB Tries & `rp_filter`
+
+<UnderTheHood title="How Kernel FIB Tries Do Longest-Prefix Match in Nanoseconds (Linux LC-Trie vs. OpenBSD ART)" tag="Kernel FIB Data Structures">
+A full Internet BGP routing table holds nearly **1,000,000 IPv4 prefixes**. If the kernel scanned a linked list of 1,000,000 routes on every packet, your CPU would stall at a few thousand packets per second!
+
+Instead, modern kernels store the FIB in compressed binary radix trees keyed by the destination IP bits from left to right:
+- **Linux (`net/ipv4/fib_trie.c`)** uses a **Level-Compressed Trie (`LC-Trie`)** with RCU lockless reads, collapsing multi-bit internal branches so a 32-bit Longest-Prefix Match typically touches only `2–4` cache lines!
+- **OpenBSD (`sys/net/art.c`)** replaced its classic 1980s BSD Patricia radix tree with **ART (*Allotment Routing Table*)**, using stride tables indexed by byte slices for ultra-compact memory and deterministic `O(W/stride)` lookups.
+- Also note **RFC 1624 Incremental Checksum Update**: when `rtr-1` decrements `TTL` by `1` (`0x40 → 0x3f`), it does *not* re-sum all 20 header bytes—it updates the 16-bit ones'-complement checksum incrementally in three instructions!
+</UnderTheHood>
+
+<UnderTheHood title="Why Valid Asymmetric Traffic Mysteriously Vanishes on Linux: Reverse Path Filtering (rp_filter)" tag="Production Debugging Trap">
+On dynamic multi-router networks, packets occasionally travel `A → Router 1 → B` while replies return `B → Router 2 → A` (**asymmetric routing**). On BSD routers, stateless IP forwarding handles asymmetric paths naturally.
+
+On many Linux distributions, however, `net.ipv4.conf.all.rp_filter` is set to **`1` (`Strict Mode`)**! Strict **Reverse Path Forwarding (`uRPF`, RFC 3704)** checks every incoming packet's **`Source IP`** against the FIB: *"If I were replying to `Source IP`, would I use this exact ingress interface?"* If the return route points out a *different* interface, Linux silently drops the valid packet as a suspected IP spoof (`fib_validate_source` Martian drop—inspectable via `nstat -az | grep IPReversePathFilter` or setting `log_martians=1`)! On multi-homed asymmetric routers, set `rp_filter=2` (`Loose Mode`: source IP need only be routable via *any* interface).
+</UnderTheHood>
+
+---
+
+## 4. Side-by-Side Multi-OS CLI: Linux `iproute2` vs. FreeBSD / OpenBSD / NetBSD
+
+Mastering these four columns makes you immediately productive on any UNIX router or firewall appliance (`VyOS`, `OpenWrt`, `OPNsense`, `pfSense`, or bareBSD/Linux):
+
+### 4.1 Enabling Kernel IPv4 & IPv6 Packet Forwarding
+
+```sh os="Linux (Alpine / Debian)" title="Enable live & persistent IP forwarding on Linux"
+# Live runtime toggle
+sysctl -w net.ipv4.ip_forward=1
+sysctl -w net.ipv6.conf.all.forwarding=1
+
+# Persist across reboots in /etc/sysctl.d/99-router.conf
+printf "net.ipv4.ip_forward = 1\nnet.ipv6.conf.all.forwarding = 1\n" > /etc/sysctl.d/99-router.conf
+```
+
+```sh os="FreeBSD / OpenBSD / NetBSD" title="Enable live & persistent IP forwarding across the BSD family"
+# Live runtime sysctl (identical across FreeBSD, OpenBSD, and NetBSD!)
+sysctl net.inet.ip.forwarding=1
+sysctl net.inet6.ip6.forwarding=1
+
+# Persistence per BSD flavor:
+# • OpenBSD & NetBSD: append the two sysctl lines above into /etc/sysctl.conf
+# • FreeBSD: enable in /etc/rc.conf via sysrc:
+sysrc gateway_enable="YES" ipv6_gateway_enable="YES"
+```
+
+### 4.2 Adding, Inspecting & Querying Static Routes
+
+| Task | Linux (`iproute2`) | FreeBSD / OpenBSD / NetBSD (`route` & `netstat`) |
+| :--- | :--- | :--- |
+| **View IPv4 FIB** | `ip -4 route show` | `netstat -rn -f inet` *(or `route -n show -inet` on OpenBSD)* |
+| **Add Subnet Route** | `ip route add 10.10.2.0/24 via 10.10.1.1` | `route add -inet 10.10.2.0/24 10.10.1.1` |
+| **Set Default Gateway** | `ip route replace default via 10.10.1.1` | `route add default 10.10.1.1` *(OpenBSD persistent: `echo 10.10.1.1 > /etc/mygate`)* |
+| **Delete Route** | `ip route del 10.10.2.0/24` | `route delete -inet 10.10.2.0/24` |
+| **Test LPM Winner** | `ip route get 10.10.2.20` | `route -n get 10.10.2.20` |
+
+Let's see the completeBSD router setup on **OpenBSD** (`vio0` + `vio1`) vs. **FreeBSD** (`vtnet0` + `vtnet1`):
+
+```sh os="OpenBSD" title="Turn an OpenBSD VM into a persistent dual-subnet router"
+echo "inet 10.10.1.1 255.255.255.0" > /etc/hostname.vio0
+echo "inet 10.10.2.1 255.255.255.0" > /etc/hostname.vio1
+sysctl net.inet.ip.forwarding=1
+sh /etc/netstart vio0 vio1
+route -n show -inet
+```
+
+```sh os="FreeBSD" title="Turn a FreeBSD VM into a dual-subnet router"
+ifconfig vtnet0 inet 10.10.1.1/24 up
+ifconfig vtnet1 inet 10.10.2.1/24 up
+sysctl net.inet.ip.forwarding=1
+netstat -rn -f inet
+```
+
+---
+
+## 5. Hands-On Etherloom Wire Exercise: Catching Both Routing Bugs Live
+
+Launch **Lab 02** inside Etherloom to reproduce—and fix—both classic routing failures (`ip_forward=0` and missing return routes) with live dual-wire packet captures:
+
+<EtherloomLabCard labId="lab-02-static-routing" />
+
+### Verify It Yourself on the Wire
+
+1. **Bug #1 (`ip_forward = 0`)**: Configure IPs on `host-a`, `rtr-1`, and `host-b`, add `ip route add 10.10.2.0/24 via 10.10.1.1` on `host-a`, and tap **both** `link-lan1` and `link-lan2`. Run `ping -c 1 10.10.2.20`—confirm the packet hits `rtr-1` on `link-lan1` and **dies silently** before `link-lan2`!
+2. **Bug #2 (Asymmetric Missing Return Route)**: Run `sysctl -w net.ipv4.ip_forward=1` on `rtr-1` (still leaving `host-b` with no static route) and ping again. Watch `link-lan2` light up with the `ICMP Echo Request` (`TTL=63`) while `host-a` *still* reports 100% loss!
+3. **Full Bidirectional Fix + `traceroute` & `tcpflowy`**: Add `ip route add 10.10.1.0/24 via 10.10.2.1` on `host-b`. Run `traceroute -n 10.10.2.20` from `host-a` (watching `rtr-1` answer Hop 1 with `ICMP Time Exceeded`), then run Step 4's HTTP request and dissect the routed stream in **`tcpflowy`**!

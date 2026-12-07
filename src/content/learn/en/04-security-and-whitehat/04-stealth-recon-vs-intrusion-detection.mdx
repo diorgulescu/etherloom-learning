@@ -1,0 +1,193 @@
+---
+title: "Port Probe Anatomy Under Wireshark vs. Stateful Firewalls & Suricata IDS"
+subtitle: "Why application logs miss half-open TCP probes, dissecting SYN, Connect, FIN, NULL, Xmas, ACK, and UDP wire signatures, OS stack fingerprinting quirks, OpenBSD pf scrub + <scanners> auto-quarantine, and testing custom Suricata rules against .pcap captures."
+track: "04-security-and-whitehat"
+chapterOrder: 4
+difficulty: "Intermediate"
+estimatedMinutes: 30
+linkedLabId: "12-stealth-nmap-recon-pf-ids"
+---
+
+import { PacketXRay, UnderTheHood, AttackDefenseSplit, EtherloomLabCard } from '../../../../components/interactive';
+
+## 1. Why `/var/log/nginx/access.log` Never Saw the Probe
+
+Imagine a junior administrator investigating a security alert: the perimeter Intrusion Detection System (`IDS`) reported that an external host (`203.0.113.50`) just mapped every open TCP port on `app-target` (`10.120.1.10`). The administrator SSHes into `app-target`, checks Nginx's `access.log`, checks `error.log`, and checks the application's telemetry dashboard.
+
+**Every single application log file is completely empty.**
+
+Why didn't Nginx log a single line? Remember the boundary between the **OS kernel** and **userspace applications** from Chapter 2.5:
+- A userspace server process (`nginx`, `sshd`, `postgres`) sleeps inside the blocking `accept()` system call until the kernel **completes all three steps** of the TCP handshake (`SYN → SYN,ACK → ACK`)!
+- If an external scanner sends `SYN`, receives `SYN, ACK` (proving the port is **OPEN**!), and immediately replies with **`TCP RST`** instead of `ACK`, the kernel tears down the embryonic connection before `accept()` ever wakes up! Userspace never knew anything happened.
+- Even stranger: if no stateful firewall protects the host, a forty-year-old sentence in **`RFC 793` (`1981`)** causes stateless TCP stacks to reveal whether ports are open or closed in response to bizarre packets carrying **zero flags at all (`NULL`)** or **`FIN + PSH + URG` lit up simultaneously like a holiday tree (`Xmas`)**!
+
+To defend perimeter networks and write high-signal, zero-false-positive IDS rules, you must know **every probe profile's exact byte signature on the wire**—and how **OpenBSD `pf`** (`flags S/SA` + `scrub` + `overload <scanners>`) neutralizes them at line rate.
+
+### What You Will Master in This Chapter
+- Why **Layer-2 ARP discovery** beats ICMP `ping` blocking on local subnets, and the exact frame-by-frame wire anatomy of **Full Connect**, **Half-Open `SYN`**, **`FIN`/`NULL`/`Xmas`**, **`ACK`**, and **UDP (`ICMP Port Unreachable`)** probes.
+- How **Passive & Active OS Fingerprinting (`p0f` / TCP Options)** tells Linux apart from OpenBSD, FreeBSD, macOS, and Windows using a single `SYN` packet!
+- How **OpenBSD `pf` `scrub`** normalizes IP IDs, fragments, and illegal flag combinations (`SYN+FIN`), while **`max-src-conn-rate` + `overload <scanners> flush global`** quarantines aggressive probers automatically in RAM.
+- How to author custom **Suricata IDS signatures** and validate them deterministically against recorded Etherloom `.pcap` files.
+
+---
+
+## 2. Wire Anatomy of Reconnaissance Profiles & OS Stack Fingerprinting
+
+### 2.1 Six Probe Mechanisms Under the Wireshark Microscope
+
+Click **`TCP Control Flags`** (`tcp_flags`), **`Window Size`** (`tcp_win`), and **`TCP SYN Options`** (`tcp_opts`) in `<PacketXRay />` below:
+
+<PacketXRay protocol="tcp" defaultField="tcp_flags" />
+
+Compare what actually crosses the wire—and how an **unprotected host** vs. an **OpenBSD `pf` stateful firewall (`block drop`)** responds—for each of the six classic discovery techniques:
+
+| Probe Mechanism | Outbound Wire Header | Unprotected Host: **OPEN** Port | Unprotected Host: **CLOSED** Port | Behind Stateful `pf` (`block drop` + `flags S/SA`) |
+| :--- | :--- | :--- | :--- | :--- |
+| **1. Local Subnet Discovery** | `ARP Request` (`0x0806`) on local `/24`; `ICMP Echo` + `TCP :443/:80` remotely | Host **must** answer `ARP Reply` to speak IP on the LAN! | Still answers `ARP Reply` if IP is up! | Switch DAI pins MACs; `pf` blocks unauthorized L3 ICMP/TCP. |
+| **2. Full TCP Connect (`connect()`)** | Standard OS `SYN` (`0x02`) → `ACK` (`0x10`) → `RST,ACK` (`0x14`) | `SYN,ACK` → `ACK` → `RST,ACK` (**4 frames**; wakes `accept()` & logs!) | `RST, ACK` (`0x14`, **2 frames**) | Open allowed port answers; all unallowed ports return **total silence**! |
+| **3. Half-Open `SYN` (` Stealth`)** | Raw `SYN` (`0x02`), small fixed window (`1024`), minimal options | `SYN,ACK` → immediate sender `RST` (**3 frames**, `0` app logs!) | `RST, ACK` (`0x14`, **2 frames**) | Unallowed ports drop silently; allowed ports rate-limited by `overload <scanners>`! |
+| **4. `NULL` / `FIN` / `Xmas` (`RFC 793`)** | `Flags = 0x00` (`NULL`), `0x01` (`FIN`), or `0x29` (`FIN+PSH+URG`) | **Silence!** (`RFC 793` drops non-`SYN`/`RST` on open listen socket) | **`RST, ACK`!** (`RFC 793` resets closed port!) | **100% defeated!** Fails `flags S/SA` + no state → **uniform silence on ALL ports!** |
+| **5. `ACK` Rule Probe** | Bare `ACK` (`0x10`) with random `Ack` number | `RST` (if stateless ACL let it through!) | `RST` (proving ACL is unfiltered!) | **100% defeated!** Out-of-state `ACK` dropped silently on `vio0` (`pflog0` logs it!). |
+| **6. UDP Port Probe** | `UDP` datagram (`0`-byte or DNS/NTP payload) | App reply (or **silence** if app ignores garbage payload) | **`ICMP Type 3 Code 3`** (`Port Unreachable`) | Linux caps ICMP errors to **`1/sec`** (`icmp_ratelimit=1000`); `pf` drops silently! |
+
+Look closely at Row 4 (**`NULL` / `FIN` / `Xmas`**) and Row 6 (**`UDP`**):
+- Why did `FIN` (`0x01`), `NULL` (`0x00`), and `Xmas` (`0x29`) ever work in the 1990s? Because **RFC 793 (Page 65)** specified that if a segment *not* containing `RST` hits a `CLOSED` port, the kernel sends `RST`; if it hits a `LISTEN` port without `SYN`, the kernel drops it silently! Thus, against a **stateless** router ACL that only blocked `SYN` packets, silence revealed every open port! The instant you place **OpenBSD `pf`** or **Linux `nftables`** (`ct state invalid drop`) in front of the server, *every* out-of-state `NULL`/`FIN`/`Xmas` frame is dropped before reaching the server—making open and closed ports completely indistinguishable!
+- And why does scanning all `65,535` UDP ports against an unfirewalled Linux box take **18 hours**?! Because Linux sets `net.ipv4.icmp_ratelimit = 1000` (`1` ICMP `Port Unreachable` message per `1,000 ms = 1 second`!), throttling any tool waiting on `ICMP Type 3 Code 3` replies down to `1` closed port per second!
+
+### 2.2 Passive & Active OS Fingerprinting on the Wire (`p0f`)
+
+How can passive wire sensors like **`p0f`** (originally written by Michal Zalewski and integrated conceptually into OpenBSD `pf`'s `os` match keyword!) identify a sender's operating system from **one single `TCP SYN` packet**? Every kernel hardcodes distinct defaults across four header fields:
+
+```text
+  OS Family              Initial IPv4 TTL   IPv4 DF   Default SYN Window   Characteristic TCP SYN Option Order
+  ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  Linux (5.x / 6.x)      64                 DF = 1    64240 (44 × MSS)     MSS, SACK_PERM, TSval, NOP, WScale(7)
+  OpenBSD (7.x)          64                 DF = 0/1  16384                MSS, NOP, NOP, SACK_PERM, NOP, WScale(6), TS
+  FreeBSD / macOS        64                 DF = 1    65535                MSS, NOP, WScale(6), NOP, NOP, TSval, SACK
+  Windows 10 / 11        128                DF = 1    64240 / 65535        MSS, NOP, WScale(8), NOP, NOP, SACK_PERM
+  FreeDOS + mTCP (Lab06) 64                 DF = 0    4096                 MSS (4 bytes only — zero bloat!)
+```
+
+<AttackDefenseSplit
+  title="Half-Open Probes & RFC 793 Flag Quirks vs. Stateful Scrub, Auto-Quarantine & IDS"
+  vectorTag="Reconnaissance & IDS"
+  attackTitle="Wire-Level Port & Stack Discovery"
+  defenseTitle="Normalized Perimeter + Rate Quarantine + IDS"
+>
+  <div slot="attack">
+    <ul class="list-disc pl-5 space-y-1.5">
+      <li><strong>Pre-Accept Blind Spot:</strong> Half-open <code>SYN → SYN,ACK → RST</code> sequences map open ports without writing a single byte into userspace application logs.</li>
+      <li><strong>Anomalous Flag Combinations:</strong> <code>NULL (0x00)</code>, <code>FIN (0x01)</code>, <code>Xmas (0x29)</code>, and illegal <code>SYN+FIN (0x03)</code> frames test whether stateless ACLs sit in front of DMZ hosts.</li>
+      <li><strong>Stack Fingerprinting:</strong> Raw <code>IP ID</code> sequences, initial <code>TTL</code>s, and TCP option layouts leak exact kernel families behind NAT or DMZ routers.</li>
+    </ul>
+  </div>
+  <div slot="defense">
+    <ul class="list-disc pl-5 space-y-1.5">
+      <li><strong>Packet Normalization (<code>pf scrub</code>):</strong> Reassembles overlapping fragments, enforces <code>random-id</code> on IPv4 headers, and drops illegal <code>SYN+FIN</code> / <code>SYN+RST</code> packets automatically!</li>
+      <li><strong>Stateful Silence + Dynamic Quarantine:</strong> <code>block drop</code> + <code>flags S/SA</code> neutralizes <code>FIN</code>/<code>Xmas</code>/<code>ACK</code> probes, while <code>max-src-conn-rate 8/5, overload &lt;scanners&gt; flush global</code> blackholes rapid sweeps in kernel RAM!</li>
+      <li><strong>Wire Telemetry:</strong> <code>pflog0</code> and <strong>Suricata</strong> alert on the very first anomalous flag packet before a sweep even finishes.</li>
+    </ul>
+  </div>
+</AttackDefenseSplit>
+
+---
+
+## 3. Kernel Internals: How OpenBSD `pf scrub` Defeats IDS Evasion
+
+<UnderTheHood title="Passive OS Fingerprinting (p0f) & How OpenBSD pf scrub Normalizes Fragments, IP IDs & Illegal Flags" tag="OpenBSD sys/net/pf_norm.c">
+In their landmark 1998 paper (*"Insertion, Evasion, and Denial of Service: Eluding Network Intrusion Detection"*), Thomas Ptacek and Timothy Newsham proved a devastating problem for passive IDS sensors: if a sender splits a TCP stream into **tiny overlapping IPv4 fragments** or segments with differing `TTL`s, a passive IDS sensor (`Suricata` / `Snort`) might reassemble one byte sequence ("harmless `GET /index.html`") while the target OS kernel (`Linux` vs. `BSD` vs. `Windows`) favors the *other* overlapping fragment!
+
+OpenBSD invented **`pf scrub` (`sys/net/pf_norm.c`)** specifically to erase ambiguity between what the firewall/IDS inspects and what the DMZ server receives:
+1. **Full Fragment Reassembly**: `match in all scrub (reassemble tcp)` buffers fragmented IPv4/IPv6 packets in the firewall kernel and emits **clean, unfragmented packets** onto the DMZ wire—so `Suricata` and `app-target` always see the exact same byte stream!
+2. **Illegal TCP Flag Scrubbing**: Any segment carrying contradictory control bits—such as **`SYN + FIN`** (`0x03`) or **`SYN + RST`** (`0x06`)—is dropped immediately inside `pf_normalize_tcp()` before ruleset evaluation even begins!
+3. **Anti-Fingerprinting (`random-id` & `min-ttl`)**: `random-id` replaces sequential OS `IPv4 Identification` counters with unpredictable values (defeating idle-scan `IP ID` side channels!), while `min-ttl 64` masks internal multi-hop topology depth!
+</UnderTheHood>
+
+---
+
+## 4. Multi-OS Blue Team CLI: OpenBSD `pf` Auto-Ban & Suricata `.pcap` Rules
+
+### 4.1 OpenBSD `pf-sensor`: `scrub` + `<scanners>` Auto-Quarantine (`Lab 12`)
+
+On **`pf-sensor`** (`vio0` external `203.0.113.1/24`, `vio1` DMZ `10.120.1.1/24` protecting `app-target` `10.120.1.10`), this `30`-line `/etc/pf.conf` drops every out-of-state flag anomaly silently, logs it to `pflog0`, and automatically banishes any external IP opening more than `8` connections in `5` seconds into `<scanners>` (`flush global` immediately kills all existing states owned by that IP!):
+
+```sh node=node-pf-sensor title="Configure pf scrub, strict S/SA, and automatic <scanners> quarantine on OpenBSD"
+cat << 'EOF' > /etc/pf.conf
+ext_if = "vio0"
+dmz_if = "vio1"
+app_srv = "10.120.1.10"
+
+table <scanners> persist
+
+set skip on lo
+set block-policy drop
+
+# 1. Reassemble fragments, randomize IP IDs & drop illegal SYN+FIN / SYN+RST!
+match in all scrub (no-df random-id min-ttl 64 reassemble tcp)
+
+# 2. Default silent drop + instant short-circuit quarantine for banned IPs
+block log all
+block in quick on $ext_if from <scanners> to any
+
+# 3. Expose ONLY TCP :22 & :80 with strict S/SA + rate-triggered auto-ban!
+pass in on $ext_if inet proto tcp from any to $app_srv port { 22, 80 } \
+    flags S/SA keep state \
+    (max-src-conn 20, max-src-conn-rate 8/5, overload <scanners> flush global)
+
+pass out on $dmz_if inet proto tcp from any to $app_srv port { 22, 80 }
+EOF
+
+pfctl -nf /etc/pf.conf && pfctl -f /etc/pf.conf && pfctl -e
+
+# Inspect quarantined IPs & expire entries older than 3600s via cron:
+pfctl -t scanners -T show
+pfctl -t scanners -T expire 3600
+```
+
+### 4.2 Authoring & Testing Custom Suricata IDS Signatures Against `.pcap` Captures
+
+Alongside `pf` blocking at the edge, SOC teams run **Suricata** on a passive tap (`eth1` / `pflog` / recorded `.pcap`) to alert on anomalous flag combinations and connection sweeps. Look how directly TCP header bitmasks map into clean Suricata rule syntax:
+
+```sh os="Debian / Alpine IDS Sensor (Suricata)" title="Write custom Suricata TCP anomaly rules & test offline against an Etherloom .pcap"
+cat << 'EOF' > /etc/suricata/rules/etherloom-recon.rules
+# 1. Detect TCP NULL probe (zero control flags set!)
+alert tcp any any -> $HOME_NET any (msg:"ETHERLOOM IDS TCP NULL Probe (Flags=0x00)"; \
+    flags:0; classtype:attempted-recon; sid:9001001; rev:1;)
+
+# 2. Detect TCP Xmas probe (FIN + PSH + URG simultaneously set = 0x29)
+alert tcp any any -> $HOME_NET any (msg:"ETHERLOOM IDS TCP Xmas Probe (FIN+PSH+URG)"; \
+    flags:FPU,12; classtype:attempted-recon; sid:9001002; rev:1;)
+
+# 3. Detect illegal SYN+FIN stack-fingerprinting packet
+alert tcp any any -> $HOME_NET any (msg:"ETHERLOOM IDS Illegal TCP SYN+FIN"; \
+    flags:SF,12; classtype:attempted-recon; sid:9001003; rev:1;)
+
+# 4. Detect rapid SYN port sweep (>10 SYNs in 5s from one source, ignoring ECN bits ,12)
+alert tcp any any -> $HOME_NET any (msg:"ETHERLOOM IDS Rapid TCP SYN Port Sweep"; \
+    flags:S,12; flow:stateless; \
+    threshold: type both, track by_src, count 10, seconds 5; \
+    classtype:network-scan; sid:9001004; rev:1;)
+EOF
+
+# Validate rules deterministically against any recorded Etherloom .pcap capture!
+suricata -r /tmp/link-recon-pf.pcap \
+    -S /etc/suricata/rules/etherloom-recon.rules \
+    -l /tmp/suricata-out
+cat /tmp/suricata-out/fast.log
+```
+
+Notice the `,12` mask modifier in `flags:S,12;` and `flags:FPU,12;`: bits `1` and `2` in Suricata's flag notation represent the RFC 3168 **`ECN-Echo` (`E`) and `CWR` (`C`)** congestion bits—ignoring `,12` ensures your signature still catches probes even if congestion notification bits are set!
+
+---
+
+## 5. Hands-On Etherloom Wire Exercise: Telemetry & Auto-Quarantine (`Lab 12`)
+
+<EtherloomLabCard labId="12-stealth-nmap-recon-pf-ids" />
+
+### Verify It Yourself on the Wire
+1. **Launch Lab 12 (`12-stealth-nmap-recon-pf-ids`)** (or download **`12-stealth-nmap-recon-pf-ids-bundle.zip`**) and bring up `recon-box` (`203.0.113.50`), `pf-sensor`, and `app-target` (`10.120.1.10:80`).
+2. **Verify Dual-Wire DMZ Silence**: Start **Record `.pcap`** on both **`link-recon-pf`** and **`link-pf-target`**, and run `tcpdump -nettti pflog0` on `pf-sensor`. From `recon-box`, connect to open port `:80` (`nc -w 1 10.120.1.10 80` → `APP_TARGET_80_OK`) and closed/unpermitted port `:8080` (`nc -zv -w 2 10.120.1.10 8080` → timeout).
+   - Confirm in **`tcpflowy`** that `link-pf-target` received **zero** `:8080` packets while `pflog0` recorded the exact `block in on vio0` match!
+3. **Trigger & Verify `<scanners>` Auto-Quarantine**: From `recon-box`, run a quick loop of `10` rapid connection checks to `:80` within `2` seconds (`i=1; while [ $i -le 10 ]; do nc -z -w 1 10.120.1.10 80; i=$((i+1)); done`):
+   - Immediately run `pfctl -t scanners -T show` on `pf-sensor`—spot **`203.0.113.50`** automatically added to `<scanners>`!
+   - Try `nc -w 2 10.120.1.10 80` one more time from `recon-box`—even port `:80` is now silently blackholed by `block in quick on $ext_if from <scanners>` until you unban it with `pfctl -t scanners -T flush`!

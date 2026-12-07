@@ -1,0 +1,98 @@
+---
+title: "Verificarea vecinilor la Nivelul 2, limite FDB și Dynamic ARP Inspection"
+subtitle: "Auditează cotele de adrese MAC pe porturile switch-ului, verifică izolarea unicast în tcpflowy și implementează fixarea MAC-IP prin nftables bridge (DAI) și vecini statici."
+labId: "10-layer2-arp-mitm-cam-flood"
+number: 10
+difficulty: "Intermediate"
+estimatedMinutes: 30
+---
+
+## Tabelul nodurilor și adresării interfețelor
+
+| Nod | Sistem de operare | Interfețe | Adresă MAC | IPv4 / Rol de securitate |
+| :--- | :--- | :--- | :--- | :--- |
+| `victim-client` (`node-victim-client`) | Alpine Linux | `eth0` | `52:54:00:a0:10:10` | `10.100.10.10/24` (Stație client) |
+| `attacker-l2` (`node-attacker-l2`) | Debian Linux | `eth0` | `52:54:00:a0:10:66` | `10.100.10.66/24` (Senzor audit L2) |
+| `sw-managed` (`node-sw-managed`) | OpenWrt | `eth0`, `eth1`, `eth2` | `52:54:00:a0:00:01..03` | Punte `br-lan` + `nftables bridge` DAI |
+| `gw-openbsd` (`node-gw-openbsd`) | OpenBSD | `vio0` | `52:54:00:a0:10:01` | `10.100.10.1/24` (Gateway `:80`) |
+
+---
+
+## Ghid practic pas cu pas în consolă
+
+### Pasul 1: Configurarea punții `br-lan` și a gazdelor `10.100.10.0/24`
+
+```sh node=node-sw-managed title="Configurare punte L2 br-lan pe sw-managed"
+ip link add name br-lan type bridge 2>/dev/null || true
+for dev in eth0 eth1 eth2; do
+    ip addr flush dev $dev
+    ip link set $dev master br-lan
+    ip link set $dev up
+done
+ip link set br-lan up
+bridge fdb show br br-lan
+```
+
+```sh node=node-gw-openbsd title="Configurare gateway OpenBSD (10.100.10.1/24) și portal HTTP"
+ifconfig vio0 inet 10.100.10.1 netmask 255.255.255.0 up
+sh -c 'while true; do printf "HTTP/1.1 200 OK\r\nContent-Length: 21\r\n\r\nGATEWAY_PORTAL_READY\n" | nc -l 80; done' &
+```
+
+```sh node=node-victim-client title="Configurare stație client (10.100.10.10/24)"
+ip addr flush dev eth0
+ip addr add 10.100.10.10/24 dev eth0
+ip link set eth0 up
+ip route replace default via 10.100.10.1
+```
+
+```sh node=node-attacker-l2 title="Configurare senzor de audit L2 (10.100.10.66/24)"
+ip addr flush dev eth0
+ip addr add 10.100.10.66/24 dev eth0
+ip link set eth0 up
+```
+
+### Pasul 2: Cote FDB pe port și Dynamic ARP Inspection (`nftables bridge`)
+
+```sh node=node-sw-managed title="Setare cote MAC per port și reguli nftables bridge DAI"
+bridge link set dev eth0 learning_limit 2
+bridge link set dev eth1 learning_limit 2
+
+cat << 'EOF' > /tmp/bridge-dai.nft
+flush ruleset
+table bridge dai {
+    chain forward {
+        type filter hook forward priority 0; policy accept;
+        iifname "eth0" ether saddr != 52:54:00:a0:10:10 counter drop
+        iifname "eth0" ether type arp arp saddr ether != 52:54:00:a0:10:10 counter drop
+        iifname "eth0" ether type arp arp saddr ip != 10.100.10.10 counter drop
+
+        iifname "eth1" ether saddr != 52:54:00:a0:10:66 counter drop
+        iifname "eth1" ether type arp arp saddr ether != 52:54:00:a0:10:66 counter drop
+        iifname "eth1" ether type arp arp saddr ip != 10.100.10.66 counter drop
+
+        iifname "eth2" ether saddr != 52:54:00:a0:10:01 counter drop
+        iifname "eth2" ether type arp arp saddr ip != 10.100.10.1 counter drop
+    }
+}
+EOF
+nft -f /tmp/bridge-dai.nft
+nft list ruleset
+```
+
+### Pasul 3: Fixarea intrărilor ARP permanente pe capete
+
+```sh node=node-gw-openbsd title="Fixare vecin ARP permanent pe OpenBSD"
+arp -s 10.100.10.10 52:54:00:a0:10:10
+arp -an
+```
+
+```sh node=node-victim-client title="Fixare gateway permanent (nud permanent) pe Linux"
+ip neigh replace 10.100.10.1 lladdr 52:54:00:a0:10:01 nud permanent dev eth0
+ip neigh show dev eth0
+```
+
+---
+
+## Ce să urmărești în Wireshark și `tcpflowy`
+- **Filtre Wireshark recomandate**: `arp.opcode == 2`, `arp.duplicate-address-detected` și `ip.ttl < 64`.
+- **Dovada DAI la nivel de punte**: Orice pachet neautorizat pe `eth1` crește contorul `drop` în `nft list chain bridge dai forward`, iar pe `link-sw-gw` ajung **zero** pachete ARP neautorizate!

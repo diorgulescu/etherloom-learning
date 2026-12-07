@@ -1,0 +1,172 @@
+---
+title: "Superputerea UNIX — Fluxuri standard, redirecționare și înlănțuiri (pipes)"
+subtitle: "Cum transformă invenția lui Doug McIlroy utilitarele mărunte într-o linie de asamblare, de ce fd 0 (stdin), fd 1 (stdout) și fd 2 (stderr) sunt separate și cum combini grep, awk, sort, uniq și tee."
+track: "00-unix-and-terminal"
+chapterOrder: 4
+difficulty: "Absolute Beginner"
+estimatedMinutes: 24
+linkedLabId: "lab-00-unix-terminal-sandbox"
+---
+
+import { PipelineVisualizer, UnderTheHood, EtherloomLabCard } from '../../../../components/interactive';
+
+## 1. Furtunul de grădină al lui Doug McIlroy: Ideea care a schimbat informatica
+
+În octombrie 1972, **Douglas McIlroy** — conducătorul departamentului de cercetare informatică de la Bell Labs — a insistat ca Ken Thompson să adauge în UNIX o metodă directă prin care ieșirea unui program să poată fi cuplată direct la intrarea altui program, exact cum înșurubezi două furtunuri de grădină unul în celălalt. Într-o singură noapte, Thompson a implementat apelul de sistem `pipe()` în kernel și a ales bara verticală (**`|`**) drept simbol în `shell`.
+
+McIlroy a sintetizat ulterior **Filosofia UNIX** în trei principii care rămân valabile și astăzi:
+
+1. **Scrie programe care fac un singur lucru și îl fac impecabil.**
+2. **Scrie programe capabile să lucreze împreună.**
+3. **Scrie programe care prelucrează fluxuri de text, deoarece textul este o interfață universală.**
+
+De ce este această filosofie o veste excelentă pentru un începător? Pentru că `grep` nu are nevoie de un meniu complicat de sortare alfabetică, `sort` nu are nevoie de un motor de căutare, iar `tcpdump` nu trebuie să fie un program de calcul tabelar! Fiecare utilitar rămâne mic și ușor de înțeles, iar atunci când te confrunți cu o întrebare practică nouă — de exemplu *„Care sunt cele trei adrese IP care au declanșat cele mai multe blocări în firewall în ultima oră?”* — îmbinarea a cinci comenzi scurte prin `|` îți dă răspunsul în zece secunde.
+
+---
+
+## 2. Cele trei canale numerotate ale fiecărui proces: `0`, `1` și `2`
+
+De fiecare dată când kernelul pornește un proces (`ls`, `grep`, `ping`, `pfctl`), acel proces se naște având deja conectate **trei canale numerotate** — numite **descriptori de fișier (`file descriptors` — `fd`)**:
+
+```text
+                                 ┌──────────────────────────┐
+   Tastatura (implicit)   ─────► │ fd 0 : stdin             │
+                                 │                          │ ─────► fd 1 : stdout  (Date utile → Ecran)
+                                 │    Proces UNIX activ     │
+                                 │   (grep, find, pfctl...) │ ─────► fd 2 : stderr  (Erori → Ecran)
+                                 └──────────────────────────┘
+```
+
+- **`fd 0` — Fluxul standard de intrare (`stdin`)**: Canalul pe care programul primește textul de prelucrat (legat implicit la tastatură, dacă nu este redirecționat dintr-un fișier cu `<` sau dintr-un `pipe` cu `|`).
+- **`fd 1` — Fluxul standard de ieșire (`stdout`)**: Canalul pe care programul își trimite **rezultatele normale și curate** (legat implicit la ecranul terminalului).
+- **`fd 2` — Fluxul standard de eroare (`stderr`)**: Un canal de ieșire complet separat, rezervat exclusiv pentru **avertismente, mesaje de diagnostic și erori** (afișat tot pe ecran în mod implicit!).
+
+### De ce au separat creatorii UNIX `stdout (1)` de `stderr (2)`?
+
+La prima vedere apare o întrebare firească: *„Dacă atât `stdout`, cât și `stderr` apar oricum pe ecranul meu, de ce s-au complicat cu două canale de ieșire diferite?”*
+
+Imaginează-ți că rulezi o comandă care generează automat `/etc/resolv.conf` — sau care trimite o listă de căi printr-un `pipe` pentru a fi numărate — și întâlnește pe parcurs un subdirector fără drept de citire. Dacă mesajul de eroare ar ieși tot pe `stdout (1)`, propoziția `find: /etc/ssl/private: Permission denied` **ar fi scrisă direct în mijlocul fișierului tău de configurare DNS, stricându-l pe loc!** Tocmai fiindcă erorile ies separat pe **`fd 2 (stderr)`**, avertismentul îți apare vizibil pe ecran, în timp ce **`fd 1 (stdout)`** păstrează fișierul sau `pipe`-ul 100% curat!
+
+<PipelineVisualizer />
+
+---
+
+## 3. Operatorii de redirecționare (`>`, `>>`, `<`, `2>`, `2>&1` și `tee`)
+
+Înainte ca programul propriu-zis să pornească, `shell`-ul analizează linia, recunoaște **operatorii de redirecționare** și recablează `fd 0`, `fd 1` sau `fd 2` către fișiere ori dispozitive speciale:
+
+| Operator | Descriptorul recablat | Efect exact și regulă de siguranță |
+| :--- | :--- | :--- |
+| **`cmd > fisier.txt`** | `fd 1` (`stdout`) → `fisier.txt` | **Golește la `0` octeți și suprascrie** imediat `fisier.txt`! |
+| **`cmd >> fisier.txt`** | `fd 1` (`stdout`) → finalul `fisier.txt` | **Adaugă în siguranță (`append`)** la sfârșitul fișierului existent. |
+| **`cmd < date.txt`** | `date.txt` → `fd 0` (`stdin`) | Trimite conținutul `date.txt` la intrarea comenzii în locul tastaturii. |
+| **`cmd 2> erori.log`** | `fd 2` (`stderr`) → `erori.log` | Salvează **doar erorile** în `erori.log`; rezultatul normal rămâne pe ecran. |
+| **`cmd 2>/dev/null`** | `fd 2` (`stderr`) → `/dev/null` | **Suprimă elegant erorile** trimițându-le în „gaura neagră” a kernelului! |
+| **`cmd > tot.log 2>&1`** | `fd 1` și `fd 2` → `tot.log` | Trimite `stdout` în `tot.log`, apoi cuplează `fd 2` la **aceeași țintă** ca `fd 1`. |
+| **`cmd \| tee out.log`** | `fd 1` → Ecran **ȘI** `out.log` | **Ramificație în T (`T-splitter`)**: vezi textul live pe ecran *și* îl salvezi pe disc simultan! |
+
+### Două capcane clasice pe care merită să le cunoști dinainte
+
+1. **Nu rula niciodată `cat notite.txt > notite.txt` (Capcana trunchierii!)**: Amintește-ți că **`shell`-ul** deschide mai întâi `> notite.txt` cu opțiunea `O_TRUNC` (ștergând conținutul fișierului la `0` octeți!) *înainte* să pornească programul `cat`! În milisecunda în care `cat` încearcă să citească `notite.txt`, fișierul este deja gol. Redirecționează întotdeauna într-un nume nou (`> notite.curat.txt`) și redenumește ulterior cu `mv`.
+2. **De ce eșuează `sudo echo 1 > /proc/sys/net/ipv4/ip_forward` — și cum te salvează `tee`**: Când rulezi această linie ca utilizator obișnuit, `sudo` oferă drepturi de `root` doar comenzii `echo`, **nu** și redirecționării `>`, care este executată de `shell`-ul tău neprivilegiat! Soluția elegantă a profesioniștilor este **`echo 1 | sudo tee /proc/sys/net/ipv4/ip_forward`**, unde `tee` însuși rulează ca `root` și deschide calea protejată fără nicio eroare!
+
+<UnderTheHood title="Cum funcționează un pipe în kernel: pipe(), buffere circulare în RAM și backpressure">
+  Când execuți `cat jurnal-urias.log | grep "DROP"`, scrie oare `cat` mai întâi un fișier temporar pe SSD și abia după zece secunde pornește `grep`? **Nu!** Ambele procese (`cat` și `grep`) pornesc **simultan, în paralel**! `Shell`-ul apelează `pipe()`, creând în memoria RAM a kernelului un buffer circular (de regulă `64 KB` pe Linux și FreeBSD), leagă `fd 1` al lui `cat` la capătul de scriere prin `dup2()` și leagă `fd 0` al lui `grep` la capătul de citire. Dacă `cat` produce octeți mai repede decât îi consumă `grep`, kernelul pune temporar `cat` în așteptare (*backpressure*) până se eliberează spațiu — permițându-ți să filtrezi un fișier text de `50 GB` consumând sub `2 MB` de RAM și `0` octeți pe disc!
+</UnderTheHood>
+
+---
+
+## 4. Construirea înlănțuirilor reale (`|`): Linia ta de asamblare în 8 unelte
+
+Ori de câte ori unești două comenzi prin **`|`** (`cmdA | cmdB`), ieșirea `fd 1 (stdout)` a primei comenzi intră direct în `fd 0 (stdin)` al celei de-a doua. Iată cele opt unelte esențiale prezente pe **Alpine Linux, Debian, FreeBSD, OpenBSD, NetBSD și macOS**:
+
+1. **`grep` (*Global Regular Expression Print*) — Filtrarea rândurilor**:
+   - `grep "404" access.log`: Păstrează doar rândurile care conțin `"404"`.
+   - `grep -i "error"`: Caută ignorând diferența dintre majuscule și minuscule (`Error`, `ERROR`, `error`).
+   - `grep -v "^#"`: **Inversează filtrul** — elimină toate liniile de comentariu care încep cu `#` (ideal pentru a citi curat un fișier lung din `/etc/`!).
+   - `grep -E "404|500|403"`: Evaluează expresii regulate extinse (operatorul `SAU`).
+2. **`cut` — Decuparea coloanelor cu delimitator fix**:
+   - `cut -d ':' -f 1,7 /etc/passwd`: Împarte fiecare rând după caracterul `:` (`-d ':'`) și extrage câmpurile `1` (numele utilizatorului) și `7` (`shell`-ul asociat).
+3. **`awk` — Extragere inteligentă de coloane separate prin spații**:
+   - Spre deosebire de `cut`, `awk` tratează automat orice grup de spații sau tab-uri consecutive ca un singur separator! `awk '{print $1, $4}'` afișează coloanele 1 și 4, iar `awk '$4 == 404 {print $1}'` filtrează și extrage într-un singur pas.
+4. **`sed` (*Stream Editor*) — Căutare și înlocuire în flux**:
+   - `sed 's/http:/https:/g'`: Înlocuiește din mers toate aparițiile lui `http:` cu `https:` fără a modifica fișierul original.
+5. **`sort` — Ordonare alfabetică sau numerică**:
+   - `sort` (alfabetic), `sort -n` (numeric: `2` vine înaintea lui `10`!), `sort -nr` (numeric descrescător — valorile maxime primele!).
+6. **`uniq` — Comprimarea liniilor identice adiacente**:
+   - Se folosește întotdeauna după `sort`: secvența **`sort | uniq -c | sort -nr`** este clasamentul clasic UNIX al celor mai frecvente valori!
+7. **`tr` (*Translate*) — Transformarea caracterelor**:
+   - `tr 'a-z' 'A-Z'` convertește în majuscule; `tr -s ' '` comprimă spațiile multiple într-un singur spațiu.
+8. **`xargs` — Transformă rândurile din `stdin` în argumente de comandă**:
+   - Unele comenzi nu citesc din `stdin`, ci așteaptă argumente în linia de comandă; `xargs` face puntea perfectă (`find /tmp -name "*.tmp" | xargs rm -f`).
+
+### Rețete practice de `pipe`-uri pe `alpine-box` și `freebsd-box`
+
+Rulează acest exercițiu în Lab 00 pentru a vedea cum lucrează împreună toate piesele:
+
+```sh node=node-alpine-box title="Construiește pipe-uri reale pentru administrare și analiză de securitate"
+# 1. Afișează un fișier din /etc eliminând complet liniile goale și comentariile '#':
+grep -vE '^\s*#|^\s*$' /etc/profile
+
+# 2. Extrage fiecare utilizator local și shell-ul său din /etc/passwd:
+cut -d ':' -f 1,7 /etc/passwd | head -n 6
+
+# 3. Generează un jurnal de evenimente firewall și construiește un top al IP-urilor blocate:
+cat << 'EOF' > /tmp/fw-events.log
+198.51.100.42 BLOCK TCP DPT=22
+203.0.113.99  ALLOW TCP DPT=443
+198.51.100.42 BLOCK TCP DPT=23
+192.0.2.77    BLOCK TCP DPT=3389
+198.51.100.42 BLOCK TCP DPT=445
+192.0.2.77    BLOCK TCP DPT=22
+EOF
+
+grep "BLOCK" /tmp/fw-events.log \
+  | awk '{print $1}' \
+  | sort \
+  | uniq -c \
+  | sort -nr \
+  | tee /tmp/top-ip-blocate.txt
+```
+
+Privește rezultatul clar obținut la final:
+```text
+      3 198.51.100.42
+      2 192.0.2.77
+```
+Un secret practic al inginerilor cu experiență: **nimeni nu scrie o înlănțuire de șase comenzi dintr-o singură încercare pe nevăzute!** Construiește `pipe`-ul pas cu pas: rulează mai întâi `grep "BLOCK" /tmp/fw-events.log`, verifică vizual rezultatul, apasă săgeata **`Sus`**, adaugă `| awk '{print $1}'`, apasă din nou **`Sus`** și adaugă `| sort | uniq -c`. Astfel vezi în fiecare secundă cum se șlefuiesc datele tale!
+
+---
+
+## 5. `Pipe`-uri cu nume (`mkfifo`) și înlănțuirea condițională (`&&` vs. `||`)
+
+Toate înlănțuirile cu `|` de mai sus sunt **`pipe`-uri anonime**: trăiesc exclusiv în memoria RAM cât timp rulează cele două comenzi legate și dispar în clipa în care acestea se închid. Dar ce faci atunci când două programe separate — de pildă motorul de comutare în Rust din Etherloom și aplicația grafică **Wireshark** de pe macOS — nu sunt pornite în aceeași linie de `shell`, dar au nevoie să își transmită octeți în timp real fără a umple SSD-ul?
+
+UNIX rezolvă această problemă elegant printr-un **`pipe` cu nume (`FIFO` — *First-In, First-Out*)**, creat cu comanda **`mkfifo`**. Pe disc el apare ca o cale obișnuită (marcată cu litera `p` la începutul listării `ls -l` și având mereu `0` octeți pe disc!), însă orice octet scris la un capăt călătorește direct prin memoria kernelului către cititorul aflat la celălalt capăt:
+
+```sh node=node-freebsd-box title="Creează un pipe cu nume (FIFO) și testează operatorii logici && și ||"
+# 1. Creează un pipe cu nume în /tmp și observă marcajul de tip 'p' (pipe):
+mkfifo /tmp/flux-live.fifo
+ls -l /tmp/flux-live.fifo
+
+# 2. Pornește un cititor în fundal pe FIFO, apoi trimite două rânduri prin el:
+grep "URGENT" < /tmp/flux-live.fifo &
+printf "INFO: interfata vtnet0 activa\nURGENT: vecinul BGP 198.51.100.1 indisponibil\n" > /tmp/flux-live.fifo
+rm -f /tmp/flux-live.fifo
+
+# 3. Combină verificarea silențioasă (grep -q) cu execuția condițională (&& și ||):
+grep -q "nameserver" /etc/resolv.conf \
+  && echo "Serverul DNS este configurat corect!" \
+  || echo "ATENTIE: Nu exista niciun nameserver in /etc/resolv.conf"
+```
+
+Exact acest mecanism UNIX `mkfifo` stă în spatele funcției **Live Wireshark** din Etherloom Studio! Când dai clic dreapta pe orice fir virtual de pe pânza de lucru și alegi **Live Wireshark**, Etherloom creează un fișier `FIFO` în `/tmp/`, lansează `Wireshark -k -i /tmp/etherloom-tap.fifo` și toarnă cadrele Ethernet II în timp real direct din `PacketFabric` în disectorul Wireshark, cu zero uzură pe SSD!
+
+Observă și diferența clară dintre `|` și operatorii logici `&&` / `||`:
+- **`cmdA | cmdB`** conectează **fluxul de text (`stdout → stdin`)**, ambele comenzi rulând simultan.
+- **`cmdA && cmdB`** așteaptă terminarea lui `cmdA` și pornește `cmdB` **doar dacă `cmdA` a reușit fără erori** (exemplul clasic de siguranță pe OpenBSD/FreeBSD: `pfctl -nf /etc/pf.conf && pfctl -f /etc/pf.conf` — *„verifică mai întâi sintaxa regulilor de firewall și încarcă-le DOAR dacă fișierul este 100% valid!”*).
+- **`cmdA || cmdB`** execută `cmdB` **doar dacă `cmdA` a eșuat**, oferindu-ți o plasă de siguranță într-o singură linie.
+
+<EtherloomLabCard labId="lab-00-unix-terminal-sandbox" />
+
+În Capitolul 05 intrăm în inima sistemului viu: vom vedea ce este un proces (`PID`), ce înseamnă codul de ieșire `$?`, cum trimiți semnale politicoase `SIGTERM` față de `SIGKILL` și cum urmărești în timp real jurnalele sistemului cu `tail -f`.

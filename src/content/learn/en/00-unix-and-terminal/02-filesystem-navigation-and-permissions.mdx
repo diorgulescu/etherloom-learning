@@ -1,0 +1,160 @@
+---
+title: "Everything Is a File — Navigating / & Mastering Permissions"
+subtitle: "How UNIX unifies disks, devices, and kernel state under a single / tree, how to move and search without a mouse, and how rwx octal permissions, sudo, and OpenBSD doas guard the system."
+track: "00-unix-and-terminal"
+chapterOrder: 2
+difficulty: "Absolute Beginner"
+estimatedMinutes: 24
+linkedLabId: "lab-00-unix-terminal-sandbox"
+---
+
+import { UnixRosetta, UnderTheHood, EtherloomLabCard } from '../../../../components/interactive';
+
+## 1. The Unified Hierarchy (`hier(7)`): One Tree to Rule Every Device
+
+On Windows, every storage volume stands on its own island: your internal SSD is `C:\`, a recovery partition might be `D:\`, and plugging in a portable SSD invents `E:\`. UNIX rejected drive letters in the early 1970s in favor of a single, unified inverted tree whose trunk begins at one character: **`/`** (pronounced **"root"**—not to be confused with `/root`, the superuser's home folder!).
+
+When you plug a USB-C drive into a Linux or BSD machine (or when macOS mounts `/Volumes/T7`), the operating system grafts that filesystem seamlessly onto an ordinary directory—called a **mount point**—anywhere inside `/`. Even more remarkably, UNIX extends this tree beyond storage disks: ***"Everything is a file."*** Your keyboard/serial port (`/dev/ttyAMA0`), random-number hardware (`/dev/urandom`), discard sink (`/dev/null`), and on Linux even live kernel statistics (`/proc`) appear as paths inside `/` that you can inspect with normal text tools!
+
+```text
+                                      /  (Filesystem Root)
+       ┌───────────┬───────────┬──────┴────┬───────────┬───────────┬───────────┐
+       ▼           ▼           ▼           ▼           ▼           ▼           ▼
+     /bin        /etc        /home       /root       /tmp        /usr        /var
+   (& /sbin)   Configs     User dirs   UID 0 home  Scratchpad  Programs     /var/log
+   Core cmds  pf.conf,rc   /home/alex              Cleared!   /usr/local    System logs
+```
+
+### A Practical Tour of `/` (Documented Offline in `man 7 hier`)
+
+Every BSD and Linux system documents its directory layout inside section `7` of the manual (`man 7 hier`). Here are the eight neighborhoods you will visit every single day as a network or security engineer:
+
+1. **`/bin` and `/sbin` (Essential System Binaries)**: `/bin` holds core commands needed even in single-user rescue mode (`sh`, `ls`, `cp`, `mv`, `cat`, `ps`), while `/sbin` (*system binaries*) holds administrative and networking tools (`ifconfig`, `ip`, `route`, `pfctl`, `sysctl`). *(Note: modern Debian merges `/bin` into `/usr/bin` via a symbolic link, whereas OpenBSD, NetBSD, FreeBSD, and Alpine keep classic `/bin` and `/sbin` crisp.)*
+2. **`/etc` (System-Wide Plain-Text Configuration)**: Pronounced *"et-see"*, this is the nerve center of every UNIX host. Hostnames, DNS resolvers (`/etc/resolv.conf`), user accounts (`/etc/passwd`), SSH daemon settings (`/etc/ssh/sshd_config`), and firewall rules (`/etc/pf.conf` or `/etc/nftables.conf`) all live here as plain text.
+3. **The Famous FreeBSD `/etc` vs. `/usr/local/etc` Split**: Remember from Chapter 01 that **FreeBSD** develops its kernel and base OS as one cohesive unit? To keep third-party packages from ever tangling with base OS upgrades, FreeBSD places base system configs in **`/etc/`** (`/etc/rc.conf`, `/etc/pf.conf`), while every package you install via `pkg install` (like Nginx, Suricata, or FRRouting) puts its binaries in `/usr/local/bin/` and its configuration files cleanly inside **`/usr/local/etc/`**! On Linux (`Alpine`/`Debian`), both base and third-party packages share `/etc/`.
+4. **`/home/<username>` vs. `/root`**: Regular users store personal files and dotfile settings (`.profile`, `.ssh/`) inside `/home/alex` (or `/Users/alex` on macOS). The superuser `root` (`UID 0`) gets a separate home directory at **`/root`** right off `/` so `root` can still log in even if a separate `/home` disk partition fails to mount.
+5. **`/tmp` (Temporary Scratchpad)**: World-writable workspace (with a special "sticky bit" preventing users from deleting each other's temporary files) that is typically wiped clean on every reboot—perfect for Lab 00 scratch files and temporary `.pcap` captures!
+6. **`/var/log` (Variable Data & System Logs)**: Holds files that grow dynamically while the system runs—especially `/var/log/messages`, `/var/log/auth.log`, `/var/log/daemon`, and OpenBSD's packet-filter log `/var/log/pflog`.
+7. **`/dev` (Device Nodes)**: Special kernel-backed files representing hardware and virtual devices:
+   - **`/dev/null`**: The famous UNIX *bit bucket* (black hole). Anything written to `/dev/null` vanishes cleanly with zero disk I/O; reading from it immediately returns End-of-File (`EOF`).
+   - **`/dev/zero` & `/dev/urandom`**: Infinite streams of `0x00` bytes (great for benchmarking throughput) or cryptographically strong random bytes from the kernel CSPRNG.
+8. **Linux `/proc` & `/sys` vs. BSD `sysctl`**: On **Linux**, `/proc` (`procfs`) and `/sys` (`sysfs`) are **synthetic RAM-backed filesystems**—0 bytes live on your SSD! When you run `cat /proc/net/dev` or `cat /proc/sys/net/ipv4/ip_forward`, the Linux kernel generates that text on the fly. **FreeBSD, OpenBSD, and NetBSD** omit Linux's `/proc` maze (OpenBSD removed `procfs` completely years ago for security) and expose live kernel state cleanly through the hierarchical **`sysctl`** command (`sysctl net.inet.ip.forwarding`, `sysctl hw.physmem`)—which macOS inherited too!
+
+<UnixRosetta />
+
+---
+
+## 2. Navigating & Managing Files Without a Mouse
+
+Moving around `/` takes only four tiny path shortcuts:
+
+- **Absolute paths** start with **`/`** (`/var/log/messages`) and mean the exact same file no matter where you currently stand.
+- **Relative paths** do **not** start with `/` (`log/messages` or `./script.sh`) and are resolved starting from your **current working directory (`pwd`)**.
+- **`.` (Single dot)**: *"Right here"* (the current directory). That is why running a script in your current folder is written `./myscript.sh`—explicitly telling the shell *"run the file in `.`, don't search system folders!"*
+- **`..` (Double dot)**: *"One folder up"* (the parent directory).
+- **`~` (Tilde)**: Expands automatically to your home directory (`/home/alex` or `/root`).
+- **`cd -` (Hyphen)**: Teleports you straight back to whichever directory you were in **one step ago**—an absolute lifesaver when bouncing between `/etc/pf.conf` and `/var/log`!
+
+### Essential Navigation & File Manipulation Verbs
+
+Let's practice the core file operations on `alpine-box` or `freebsd-box` (these POSIX flags work identically on both!):
+
+```sh node=node-alpine-box title="Navigate, create directories, copy, move, search & link"
+# 1. Print Working Directory & bounce between paths effortlessly:
+pwd
+cd /var/log
+pwd
+cd -          # Jump right back to your previous directory!
+cd ~          # Jump home (/root or /home/user)
+
+# 2. List files: -l (long metadata), -a (show hidden .dotfiles), -h (human KB/MB sizes)
+ls -lah /etc | head -n 10
+
+# 3. Create nested directories in a single shot with -p ("parents"):
+mkdir -p /tmp/lab00/configs/backup
+
+# 4. Copy (-r recursive for directories) and Move/Rename (mv does BOTH!):
+cp /etc/resolv.conf /tmp/lab00/configs/resolv.conf.bak
+cp -r /tmp/lab00/configs /tmp/lab00/configs-copy
+mv /tmp/lab00/configs/resolv.conf.bak /tmp/lab00/configs/dns-saved.conf
+
+# 5. Locate files anywhere under /etc without clicking through 30 folders:
+find /etc -name "*.conf" 2>/dev/null | head -n 8
+```
+
+### Respecting `rm` (Why UNIX Has No Recycle Bin) & Understanding Links (`ln -s`)
+
+When you delete a file in macOS Finder or Windows Explorer, the GUI merely moves it into a hidden `.Trash` or `$Recycle.Bin` folder. In UNIX, **`rm` (`unlink()`) removes the directory reference immediately**; once no process holds the file open, its disk blocks are free. Two habits keep pros safe:
+
+1. **Double-check wildcards (`*`) with `ls` first**: Before running `rm *.bak`, run `ls *.bak` so your eyes verify the exact list! Never put an accidental space in `rm -rf / tmp/...`—and when unsure, pass **`rm -i`** (*interactive*) so `rm` asks `remove file? (y/n)` before each deletion.
+2. **Remember your Copy-on-Write superpower**: Inside Etherloom, practicing `rm` carries zero real-world risk.
+
+<UnderTheHood title="Inodes, Hard Links vs. Symbolic Links (ln -s)">
+  Under the hood on UFS (FreeBSD/OpenBSD) and `ext4`/`xfs` (Linux), a filename is **not** the file itself! Every file's actual metadata (owner, permissions, timestamps, and pointers to SSD data blocks) lives in a numbered kernel structure called an **inode** (inspectable via `ls -li`). A directory is simply a lookup table mapping human names (`"resolv.conf"`) to inode numbers (`14092`).
+  - A **Hard Link** (`ln a.txt b.txt`) adds a second name pointing to the *exact same inode* (`14092`). Deleting `a.txt` leaves the data completely intact under `b.txt` until the inode's link count hits `0`!
+  - A **Symbolic Link / Symlink** (`ln -s /usr/local/etc/nginx/nginx.conf /tmp/nginx-link.conf`) creates a tiny special pointer file (`l` at the start of `ls -l`) storing a target *pathname string*. Symlinks can cross disk partitions and link to directories—making `ln -s` the everyday standard in 99% of administration tasks.
+</UnderTheHood>
+
+---
+
+## 3. Users, Groups & Decoding `-rwxr-xr--` Without Guesswork
+
+UNIX was born on multi-user minicomputers shared simultaneously by dozens of engineers, so clean access control is baked into every single file and directory. Run `ls -la /etc/passwd ~/.ssh` and look at the leftmost 10-character string—for example, **`-rwxr-xr--`**. Split it visually into **1 file-type character + three 3-character triads**:
+
+```text
+   -   r w x   r - x   r - -    1   root   wheel   1420  Oct 12  deploy.sh
+  ─┬─ ───┬─── ───┬─── ───┬───      ──┬──  ───┬───
+   │     │       │       │           │       └──── Group owner ('wheel' admin group on BSD)
+   │     │       │       │           └──────────── User owner ('root')
+   │     │       │       └──────────────────────── 3. OTHERS (Everyone else): r-- = 4 (Read only)
+   │     │       └──────────────────────────────── 2. GROUP  (Members of wheel): r-x = 4+0+1 = 5
+   │     └──────────────────────────────────────── 1. USER   (Owner 'root'): rwx = 4+2+1 = 7
+   └────────────────────────────────────────────── File Type: '-' regular file, 'd' directory, 'l' symlink
+```
+
+### What `r`, `w`, and `x` Mean on Files vs. Directories—And 3-Second Octal Math
+
+Each triad (`User`, `Group`, `Others`) grants or denies three bits whose numeric weights are powers of two: **`r = 4` (Read)**, **`w = 2` (Write)**, and **`x = 1` (Execute)** (`- = 0`):
+
+- **On a Regular File (`-`)**: `r (4)` lets you read its contents (`cat`); `w (2)` lets you modify it; `x (1)` tells the kernel *"this file may be executed as a program or script!"*
+- **On a Directory (`d`)**: `r (4)` lets `ls` list filenames inside it; **`x (1)` is the "traverse/enter" bit** permitting `cd` into the directory; `w (2)` allows creating, renaming, or **deleting** files inside that directory!
+
+Add `4 + 2 + 1` inside each triad separately and you instantly speak **octal permissions**—no memorization table required:
+
+| Octal Mode | Symbolic View | Sum per Triad | Everyday Real-World Use Case |
+| :---: | :---: | :--- | :--- |
+| **`644`** | `-rw-r--r--` | `4+2=6`, `4`, `4` | Standard plain-text configs (`/etc/resolv.conf`) & web pages: owner edits, everyone can read |
+| **`755`** | `-rwxr-xr-x` | `4+2+1=7`, `4+1=5`, `4+1=5` | Standard executable scripts/binaries (`/bin/ls`) and standard directories (`/etc`) |
+| **`600`** | `-rw-------` | `4+2=6`, `0`, `0` | **Private SSH keys (`~/.ssh/id_ed25519`)** & WireGuard secrets (`OpenSSH` refuses keys looser than `600`!) |
+| **`700`** | `drwx------` | `4+2+1=7`, `0`, `0` | Private directories (`~/.ssh`, `/root`) completely sealed off from other local accounts |
+
+```sh node=node-freebsd-box title="Inspect identity (UID/GID), change permissions (chmod) & ownership (chown)"
+# Check your numeric UID (0 = root!) and group memberships:
+whoami
+id
+
+# Create a test script and make it executable (755 or symbolic u+x):
+echo '#!/bin/sh' > /tmp/check-host.sh
+echo 'uname -sr && hostname' >> /tmp/check-host.sh
+chmod 755 /tmp/check-host.sh
+ls -l /tmp/check-host.sh
+/tmp/check-host.sh
+
+# Lock down a simulated private key so ONLY the owner can read/write it:
+touch /tmp/wg-private.key
+chmod 600 /tmp/wg-private.key
+ls -l /tmp/wg-private.key
+```
+
+### Why `root` (`UID 0`) Exists—And `sudo` vs. OpenBSD `doas`
+
+Inside the kernel, usernames like `root` or `alex` are just friendly human labels mapped via `/etc/passwd` to integer **User IDs (`UID`)**. **`UID 0`** is hardcoded in UNIX kernels to bypass normal `rwx` permission checks so an administrator can bind privileged network ports (`< 1024`), load firewall rulesets, and attach `tcpdump` packet capture filters to raw network interfaces.
+
+On real production servers (and on your Mac), engineers log in as an unprivileged user (`UID >= 1000`, prompt `$`) so a typo or rogue browser script cannot touch `/etc`, and elevate **only single commands** when needed:
+
+- **`sudo` (*superuser do*)**: Pre-installed on macOS, Debian, and Ubuntu (`sudo nft list ruleset`), configured via `/etc/sudoers`. Powerful and ubiquitous, though its feature-rich codebase exceeds 100,000 lines of C.
+- **`doas` (*dedicated openbsd application subexecutor*)**: Written by Ted Unangst for **OpenBSD** (and wildly popular on **Alpine Linux** and **FreeBSD** too!) to replace 95% of `sudo` use cases in ~3,000 lines of crystal-clear code. Its entire `/etc/doas.conf` configuration reads like plain English: `permit persist :wheel`.
+
+<EtherloomLabCard labId="lab-00-unix-terminal-sandbox" />
+
+Now that you can walk anywhere inside `/` and read every permission bit on sight, Chapter 03 tackles the next classic rite of passage: reading huge files smoothly, generating crisp configuration files from the prompt, and editing text in `nano`, FreeBSD `ee`, and **`vi`** without ever getting stuck again!

@@ -1,0 +1,142 @@
+# Etherloom Guided Academy Lab Manifest (GPL-3.0-or-later)
+schema_version = 1
+id = "12-stealth-nmap-recon-pf-ids"
+number = 12
+title = "TCP Flag Normalization, pflog0 Telemetry & Connection Rate Limiting"
+subtitle = "Enforce strict RFC 9293 TCP flag transitions (flags S/SA), scrub IPv4 headers, inspect pflog0, and quarantine bursts via overload <scanners>."
+difficulty = "Intermediate"
+estimated_minutes = 30
+tags = ["TCP Flags","OpenBSD pflog0","Packet Scrub","IDS Telemetry"]
+required_os_profiles = ["debian-linux","openbsd","alpine-linux"]
+
+[[steps]]
+id = "step-1"
+title = "Configure External Tester, pf-sensor & App Target"
+summary = "Bring up 203.0.113.0/24 ingress and 10.120.1.10:80 DMZ responder."
+highlight_links = ["link-recon-pf","link-pf-target"]
+
+[[steps]]
+id = "step-2"
+title = "Load Stateful scrub, flags S/SA & Dynamic <scanners> Table"
+summary = "Normalize transit headers and configure max-src-conn-rate quarantine thresholds."
+highlight_links = ["link-recon-pf"]
+
+[[steps]]
+id = "step-3"
+title = "Correlate pflog0 Telemetry with Dual-Wire Captures"
+summary = "Contrast permitted :80 sessions with blocked :8080 attempts in tcpflowy."
+highlight_links = ["link-recon-pf","link-pf-target"]
+
+[[steps]]
+id = "step-4"
+title = "Manage Runtime Quarantine Tables & IDS Filters"
+summary = "Inspect pfctl -t scanners and export Wireshark/BPF/Suricata filters."
+highlight_links = ["link-recon-pf"]
+
+[topology]
+schema_version = 1
+name = "Lab 12 — Stealth Port Recon (SYN, FIN, Xmas) vs. OpenBSD pf & IDS Signatures"
+notes = "Air-gapped Track 04 Sandbox: Recon Box (203.0.113.50) -> OpenBSD pf-sensor -> App Target (10.120.1.10)"
+
+[[topology.nodes]]
+id = "node-recon-box"
+name = "recon-box"
+kind = "vm"
+guest_family = "linux"
+os_profile_id = "debian-linux"
+arch = "aarch64"
+nic_model = "virtio-net-pci"
+firmware = "uefi"
+disk_bus = "virtio-blk"
+disk_size_gb = 8
+vcpus = 1
+memory_mb = 512
+display_mode = "vnc"
+notes = "Reconnaissance scanner host (203.0.113.50/24 — nmap & tcpdump)"
+position = { x = 75.0, y = 185.0 }
+
+[[topology.nodes.ports]]
+id = "node-recon-box-p0"
+index = 0
+label = "eth0"
+nic_model = "virtio-net-pci"
+mac = "52:54:00:c0:01:50"
+ip_label = "203.0.113.50/24"
+
+[[topology.nodes]]
+id = "node-pf-sensor"
+name = "pf-sensor"
+kind = "vm"
+guest_family = "openbsd"
+os_profile_id = "openbsd"
+arch = "aarch64"
+nic_model = "virtio-net-pci"
+firmware = "uefi"
+disk_bus = "virtio-blk"
+disk_size_gb = 8
+vcpus = 2
+memory_mb = 512
+display_mode = "vnc"
+notes = "OpenBSD pf scrub + pflog0 + overload <scanners> defense gateway"
+position = { x = 435.0, y = 175.0 }
+
+[[topology.nodes.ports]]
+id = "node-pf-sensor-p0"
+index = 0
+label = "vio0"
+nic_model = "virtio-net-pci"
+mac = "52:54:00:c0:01:01"
+ip_label = "203.0.113.1/24"
+
+[[topology.nodes.ports]]
+id = "node-pf-sensor-p1"
+index = 1
+label = "vio1"
+nic_model = "virtio-net-pci"
+mac = "52:54:00:c0:02:01"
+ip_label = "10.120.1.1/24"
+
+[[topology.nodes]]
+id = "node-app-target"
+name = "app-target"
+kind = "vm"
+guest_family = "linux"
+os_profile_id = "alpine-linux"
+arch = "aarch64"
+nic_model = "virtio-net-pci"
+firmware = "uefi"
+disk_bus = "virtio-blk"
+disk_size_gb = 4
+vcpus = 1
+memory_mb = 256
+display_mode = "vnc"
+notes = "DMZ multi-service host (:22 open, :80 open, :8080 closed)"
+position = { x = 795.0, y = 185.0 }
+
+[[topology.nodes.ports]]
+id = "node-app-target-p0"
+index = 0
+label = "eth0"
+nic_model = "virtio-net-pci"
+mac = "52:54:00:c0:02:10"
+ip_label = "10.120.1.10/24"
+
+[[topology.links]]
+id = "link-recon-pf"
+source_node = "node-recon-box"
+source_port = "node-recon-box-p0"
+target_node = "node-pf-sensor"
+target_port = "node-pf-sensor-p0"
+admin_up = true
+impairments = { latency_ms = 2, jitter_ms = 0, loss_percent = 0.0 }
+notes = "External Scan Ingress Wire (203.0.113.0/24)"
+
+[[topology.links]]
+id = "link-pf-target"
+source_node = "node-pf-sensor"
+source_port = "node-pf-sensor-p1"
+target_node = "node-app-target"
+target_port = "node-app-target-p0"
+admin_up = true
+impairments = { latency_ms = 0, jitter_ms = 0, loss_percent = 0.0 }
+notes = "Protected DMZ Wire (10.120.1.0/24 — Xmas/FIN probes never cross!)"

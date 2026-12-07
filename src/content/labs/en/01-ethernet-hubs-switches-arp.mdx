@@ -1,0 +1,77 @@
+---
+title: "Ethernet, Hubs vs. Switches & ARP Under the Microscope"
+subtitle: "Compare shared-medium L1 Hub frame flooding against IEEE 802.1D L2 Switch MAC learning and broadcast ARP resolution."
+labId: "01-ethernet-hubs-switches-arp"
+number: 1
+difficulty: "Beginner"
+estimatedMinutes: 20
+---
+
+## Node & Interface Addressing Table
+
+| Node | Guest OS / Appliance | Interface | Hardware MAC | IPv4 / Role |
+| :--- | :--- | :--- | :--- | :--- |
+| `h1` (`node-h1`) | Alpine Linux (`aarch64` HVF) | `eth0` | `52:54:00:10:01:01` | `10.0.1.1/24` (Sender) |
+| `h2` (`node-h2`) | Alpine Linux (`aarch64` HVF) | `eth0` | `52:54:00:10:01:02` | `10.0.1.2/24` (Responder `:9000`) |
+| `h3` (`node-h3`) | Alpine Linux (`aarch64` HVF) | `eth0` | `52:54:00:10:01:03` | `10.0.1.3/24` (Passive Observer) |
+| `hub-1` (`node-hub1`) | L1 Repeater (`PacketFabric`) | `p1..p4` | `02:e1:01:00:01:00..03` | Floods every ingress bit out all other ports |
+| `sw-1` (`node-sw1`) | IEEE 802.1D L2 Switch | `p1..p4` | `02:e1:01:00:02:00..03` | Dynamic CAM / MAC forwarding table |
+
+---
+
+## Step-by-Step Console Walkthrough
+
+### Step 1: Boot Hosts `h1`–`h3` & Configure `10.0.1.0/24`
+Click **Start Lab** in Etherloom Studio (or open `topology.toml`) and configure `eth0` on all three Alpine nodes:
+
+```sh node=node-h1 title="Configure h1 (10.0.1.1/24)"
+ip addr flush dev eth0
+ip addr add 10.0.1.1/24 dev eth0
+ip link set eth0 up
+ip -br link show eth0
+```
+
+```sh node=node-h2 title="Configure h2 (10.0.1.2/24)"
+ip addr flush dev eth0
+ip addr add 10.0.1.2/24 dev eth0
+ip link set eth0 up
+```
+
+```sh node=node-h3 title="Configure h3 (10.0.1.3/24 — bystander observer)"
+ip addr flush dev eth0
+ip addr add 10.0.1.3/24 dev eth0
+ip link set eth0 up
+```
+
+### Step 2: Capture Shared-Medium Unicast Leakage on `hub-1`
+1. Start **Record `.pcap`** (or **Live Wireshark**) on bystander **`h3`'s wire (`link-h3-hub`)**.
+2. Send pings and a short TCP stream strictly between `h1` and `h2`:
+
+```sh node=node-h2 title="Start TCP responder on h2:9000"
+sh -c 'echo "HELLO_FROM_H2" | nc -l -p 9000 &'
+```
+
+```sh node=node-h1 title="Flush ARP, ping h2, and send TCP payload from h1"
+ip neigh flush all
+ping -c 2 10.0.1.2
+sh -c 'echo "VISIBLE_ON_HUB_PORT_3" | nc -w 1 10.0.1.2 9000'
+```
+
+3. Click **Stop & Dissect with `tcpflowy`** on **`link-h3-hub`**—notice `h3`'s wire captured the entire private `h1 ↔ h2` TCP conversation because `hub-1` repeats every frame blindly!
+
+### Step 3: Re-Cable `h1`–`h3` onto L2 Switch `sw-1`
+1. Delete the three wires connected to `hub-1` and drag fresh cables from `h1:eth0 → sw-1:p1`, `h2:eth0 → sw-1:p2`, and `h3:eth0 → sw-1:p3`.
+2. Start **Record `.pcap`** on `h3`'s new switch link, flush ARP on `h1`, and ping `h2` again:
+
+```sh node=node-h1 title="Flush ARP & ping h2 across L2 Switch sw-1"
+ip neigh flush all
+ping -c 3 10.0.1.2
+ip neigh show dev eth0
+```
+
+---
+
+## What to Look For in Wireshark & `tcpflowy`
+- **Wireshark Display Filters**: `arp || icmp || tcp.port == 9000` and `eth.dst == ff:ff:ff:ff:ff:ff`.
+- **On `hub-1` (`link-h3-hub`)**: Bystander `h3` receives `100%` of unicast `ARP Reply`, `ICMP Echo`, and `TCP` frames (`VISIBLE_ON_HUB_PORT_3` reconstructed in `tcpflowy`!).
+- **On `sw-1` (`h3` port `p3`)**: Bystander `h3` receives **exact `1` frame**—the broadcast `ARP Request` (`Dst MAC = ff:ff:ff:ff:ff:ff`). Zero `ARP Reply` and zero `ICMP` frames leak onto `p3` because `sw-1`'s **MAC Table** learned `52:54:00:10:01:01 → p1` and `52:54:00:10:01:02 → p2`!

@@ -1,0 +1,184 @@
+---
+title: "Binary Without Pain — CIDR, Netmasks & Prefix Math"
+subtitle: "Demystifying subnetting visually without rote lookup tables: powers of two, bitwise AND kernel routing checks, /24, /16, /30 & RFC 3021 /31 links, and RFC 1918 address design."
+track: "02-engineering"
+chapterOrder: 1
+difficulty: "Beginner"
+estimatedMinutes: 25
+linkedLabId: "02-ip-subnetting-static-routing"
+---
+
+import { SubnetVisualizer, UnderTheHood, EtherloomLabCard } from '../../../../components/interactive';
+
+## 1. Delete the Dots: How Kernels Actually See an IPv4 Address
+
+Almost everyone who has taken a traditional networking class carries mild trauma from **subnetting**. Usually, someone hands you a giant printed cheat sheet of decimal magic numbers (`255.255.255.224 = 30 hosts`), asks you at gunpoint whether `172.16.45.129/26` and `172.16.45.190/26` can ping each other without a router, and leaves you feeling like networking is mental arithmetic gymnastics.
+
+Here is the liberating truth: **operating system kernels never do base-10 decimal math on IP addresses, and neither should you.**
+
+The three dots inside `192.168.10.42` do not exist on the wire or in kernel memory! They are purely visual punctuation invented so human beings wouldn't have to read `3232238122` over the telephone. Inside Linux, FreeBSD, OpenBSD, NetBSD, and macOS, an IPv4 address is a single **32-bit unsigned integer (`uint32_t`)**—thirty-two switches in a row, each `1` or `0`.
+
+And what is a **CIDR prefix** like **`/24`** or **`/26`** (*Classless Inter-Domain Routing*)? Nothing more than a **sliding vertical wall** placed after the first `N` bits from the left:
+- Everything **to the left of the wall** (`Network Prefix` — colored **Stream Cyan** below) names **which local wire (street)** the packet belongs to.
+- Everything **to the right of the wall** (`Host Identifier` — colored **HVF Emerald** below) names **which individual NIC (house)** sits on that wire!
+
+Once you see that sliding wall, every subnetting rule in networking collapses into two intuitive ideas: **powers of two** and a single CPU instruction (**bitwise `AND`**).
+
+---
+
+## 2. Visual Binary Mechanics: Powers of Two, Netmasks & Bitwise `AND`
+
+### 2.1 The Only 8 Numbers You Ever Need (`128` Down to `1`)
+
+Because humans read IPv4 addresses one **octet (`8 bits`)** at a time, you never have to compute giant powers of two like `2¹⁹` in your head. Every octet uses the exact same eight column weights from left to right:
+
+```text
+  Bit Position in Octet :   1     2     3     4     5     6     7     8
+  Place Value (2^7..2^0):  128   64    32    16     8     4     2     1
+  ───────────────────────────────────────────────────────────────────────
+  Example Octet = 42    :   0     0     1     0     1     0     1     0   (32 + 8 + 2 = 42)
+  /26 Mask 4th Octet    :   1     1     0     0     0     0     0     0   (128 + 64   = 192)
+```
+
+Notice why a **Subnet Mask (`Netmask`)** can **never** contain an arbitrary number like `255.255.255.200`: a valid netmask is **always a contiguous run of `1`s from the left, followed exclusively by `0`s**! That means inside any octet where the CIDR wall lands, only **nine decimal values** can ever exist in the entire universe:
+
+| Leading `1` Bits in Octet | Binary Pattern | Decimal Mask Octet | CIDR `/24..32` | Block Size (`2^zeros`) |
+| :-: | :---: | :-: | :-: | :-: |
+| `0` | `00000000` | **`0`** | `/24` *(in 4th octet)* | `256` addresses |
+| `1` | `10000000` | **`128`** | `/25` | `128` addresses |
+| `2` | `11000000` | **`192`** | `/26` | `64` addresses |
+| `3` | `11100000` | **`224`** | `/27` | `32` addresses |
+| `4` | `11110000` | **`240`** | `/28` | `16` addresses |
+| `5` | `11111000` | **`248`** | `/29` | `8` addresses |
+| `6` | `11111100` | **`252`** | `/30` | `4` addresses |
+| `7` | `11111110` | **`254`** | `/31` | `2` addresses |
+| `8` | `11111111` | **`255`** | `/32` | `1` address |
+
+Look at the beautiful symmetry in the last two columns: **`Decimal Mask Octet + Block Size = 256`**, every single time (`192 + 64 = 256`, `252 + 4 = 256`)! So `/26` carves a `/24` (`0..255`) into four clean blocks of `64`: `0..63`, `64..127`, `128..191`, and `192..255`!
+
+### 2.2 The Single CPU Instruction: `(dest_ip & netmask) == route_prefix`
+
+Suppose your Alpine Linux VM is configured with **`192.168.10.42/26`** (`netmask = 255.255.255.192`, so its own network prefix is `192.168.10.0/26`). Now you run two pings:
+1. `ping 192.168.10.50`
+2. `ping 192.168.10.130`
+
+To human eyes, both start with `192.168.10.`—so a beginner might assume both are local neighbors! How does the kernel decide in **one single clock cycle** whether to send a local **ARP Request** on `eth0` or forward the packet to its **Default Gateway**?
+
+It runs a **bitwise `AND` (`&`)** between `dest_ip` and `netmask` (`1 & 1 = 1`; anything `& 0 = 0`, which zeroes out all the Emerald host bits!):
+
+```text
+  TEST A: Destination = 192.168.10.50                TEST B: Destination = 192.168.10.130
+  4th Octet of Dest   : 0011 0010  (50)              4th Octet of Dest   : 1000 0010  (130)
+  4th Octet of /26 Msk: 1100 0000  (192)             4th Octet of /26 Msk: 1100 0000  (192)
+  ───────────────────────────────  BITWISE AND       ───────────────────────────────  BITWISE AND
+  Resulting Prefix    : 0000 0000  (.0 == my .0!)    Resulting Prefix    : 1000 0000  (.128 != my .0!)
+  Kernel Action       : LOCAL! ARP for .50 directly  Kernel Action       : REMOTE! ARP for Gateway!
+```
+
+Drag the CIDR slider in `<SubnetVisualizer />` below from `/24` to `/26` to `/30`—and **click individual bits (`0` ↔ `1`)** inside the 4th octet to watch `Network ID`, `Broadcast IP`, and `Usable Host Range` shift in real time:
+
+<SubnetVisualizer initialIp="192.168.10.42" initialPrefix={26} />
+
+---
+
+## 3. Practical Prefix Design: `/16`, `/24`, `/30`, `/31` (`RFC 3021`) & RFC 1918
+
+In real engineering work, you will encounter five workhorse prefix lengths constantly—each chosen for a specific topological role:
+
+1. **`/24` (`255.255.255.0` — `254` Usable Hosts)**:
+   - Why `254` instead of `256` (`2⁸`)? Because **all host bits = `0`** (`192.168.10.0`) is reserved as the **Network Identifier**, and **all host bits = `1`** (`192.168.10.255`) is reserved as the **Directed Broadcast Address**! `/24` is the universal gold standard for server VLANs, office subnets, and Internet BGP announcements (it is the smallest IPv4 prefix accepted across the global Default-Free Zone).
+2. **`/16` (`255.255.0.0` — `65,534` Usable Hosts)**:
+   - Commonly used as a **supernet / VPC container** (e.g., allocating `10.20.0.0/16` to a cloud region or campus, then slicing out clean `/24` VLANs inside it: `10.20.1.0/24`, `10.20.2.0/24`, `10.20.10.0/24`). Never put 60,000 flat hosts into a single Layer 2 `/16` broadcast domain—ARP noise alone would choke every port!
+3. **`/30` (`255.255.255.252` — `2` Usable Hosts out of `4`)**:
+   - The classic **point-to-point router transit link**! When wiring two BGP or OSPF routers back-to-back (like `172.16.0.0/30` in **Etherloom Lab 08**, or the dedicated `pfsync` cable `172.16.254.0/30` in **Lab 04**), only **two** NICs exist on the wire (`.1` and `.2`). Allocating a `/24` would waste 252 IP addresses!
+4. **`/31` (`255.255.255.254` — `2` Usable Hosts out of `2`, `RFC 3021`)**:
+   - Wait—doesn't `2^(32 - 31) - 2 = 0` usable hosts?! Historically yes, which meant `/30` wasted `50%` of its IPs (`.0` network and `.3` broadcast) on a wire that *only connects two routers*! **RFC 3021** abolished the network and broadcast reservations on `/31` point-to-point links: on `172.16.0.0/31`, Router A uses `.0` and Router B uses `.1`—zero wasted public IPv4 addresses!
+5. **`/32` (`255.255.255.255` — `1` Exact Host Route)**:
+   -Zero host bits! Used on virtual loopback interfaces (`lo` / `lo0`) for immortal router IDs (`OSPF` / `BGP`) and inside **WireGuard `AllowedIPs`** to pin one exact peer IP to one public key.
+
+### 3.1 Private & Special IPv4 Blocks You Must Know Cold
+
+| Prefix Range | Dotted Span | RFC & Purpose | Classic Gotcha |
+| :--- | :--- | :--- | :--- |
+| **`10.0.0.0/8`** | `10.0.0.0 – 10.255.255.255` | **RFC 1918** Private (`16.7M` IPs) | Cleanest block for multi-site VLAN numbering (`10.<site>.<vlan>.<host>`). |
+| **`172.16.0.0/12`** | `172.16.0.0 – 172.31.255.255` | **RFC 1918** Private (`1.04M` IPs) | `/12` locks the top 4 bits of octet 2 (`0001xxxx₂` = `16..31`). **`172.32.x.x` is public Internet space, NOT private!** |
+| **`192.168.0.0/16`** | `192.168.0.0 – 192.168.255.255` | **RFC 1918** Private (`65,536` IPs) | Default home/SOHO range (`192.168.1.0/24`)—avoid for corporate VPNs due to coffee-shop subnet collisions! |
+| **`100.64.0.0/10`** | `100.64.0.0 – 100.127.255.255` | **RFC 6598** Carrier-Grade NAT (`CGNAT`) | Used by ISP CGNAT and mesh overlays like Tailscale so they never collide with RFC 1918 LANs. |
+| **`192.0.2.0/24`**, **`198.51.100.0/24`**, **`203.0.113.0/24`** | `TEST-NET-1`, `2`, `3` | **RFC 5737** Documentation / Lab WAN | Safe "simulated public Internet" prefixes used across Etherloom's NAT, Firewall, and BGP labs! |
+
+<UnderTheHood title="Why Classful Networking (Class A / B / C) Died in 1993 — and How CIDR Saved the Internet" tag="RFC 1519 History">
+In the early 1980s, routers didn't carry subnet masks in routing protocols! Instead, the leading bits of the first octet rigidly dictated your network size:
+- **Class A** (`0xxxxxxx` = `1..126`): `/8` (`16.7 million` hosts per organization!)
+- **Class B** (`10xxxxxx` = `128..191`): `/16` (`65,534` hosts)
+- **Class C** (`110xxxxx` = `192..223`): `/24` (`254` hosts)
+
+If a university needed `500` IP addresses, `/24` was too small, so they were handed an entire Class B `/16`—wasting `65,000` public addresses! Worse, giving them two Class C `/24`s added two separate entries to every global router's memory. By 1992, the Internet was months away from exhausting Class B space and overflowing global router RAM. **RFC 1519 (`CIDR`, 1993)** abolished fixed classes, letting prefixes end on *any* bit boundary (**Variable-Length Subnet Masking / `VLSM`**) and aggregating thousands of customer networks into single summary routes!
+</UnderTheHood>
+
+<UnderTheHood title="Why BSD ifconfig Prints Hexadecimal Netmasks (0xffffffc0) — and How Simple Hex Masks Really Are!" tag="BSD UNIX Quirk">
+When you run `ifconfig` on **macOS**, **OpenBSD**, **FreeBSD**, or **NetBSD**, you won't see `255.255.255.192`—you will see **`netmask 0xffffffc0`**!
+
+Far from being cryptic, hexadecimal is actually *easier* than dotted decimal once you remember `1 hex digit = 4 bits`:
+- Every `f` is `1111₂` (`4` network bits). Six `f`s (`ffffff`) = `6 × 4 = 24` bits!
+- In `0xffffffc0`, the seventh hex digit is `c` (`12` = `1100₂`, adding `2` more network bits), and `0` is `0000₂`!
+- Count the `1` bits at a glance: `24 + 2 = /26`! No `128 + 64 = 192` addition required!
+</UnderTheHood>
+
+---
+
+## 4. Side-by-Side Multi-OS CLI: Linux `iproute2` vs. FreeBSD / OpenBSD / NetBSD
+
+Modern BSD `ifconfig` accepts clean CIDR slash notation (`/26`, `/30`) on input just like Linux `iproute2`, even though it displays hexadecimal netmasks in status output. Compare all four UNIX families side by side:
+
+### 4.1 Assigning a `/26` Subnet & Inspecting Broadcast Calculation
+
+```sh os="Linux (iproute2)" title="Assign 192.168.10.42/26 with auto-computed broadcast (+) on Alpine / Debian"
+# '+' tells iproute2 to compute the bitwise broadcast (192.168.10.63) automatically!
+ip addr add 192.168.10.42/26 brd + dev eth0
+ip link set eth0 up
+ip -4 addr show dev eth0
+```
+
+```text
+2: eth0: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 state UP
+    inet 192.168.10.42/26 brd 192.168.10.63 scope global eth0
+```
+
+Now compare the exact same `/26` configuration across **FreeBSD (`vtnet0`)**, **OpenBSD (`vio0`)**, and **NetBSD (`vioif0`)**:
+
+```sh os="FreeBSD / OpenBSD / NetBSD" title="Assign 192.168.10.42/26 across the BSD family"
+# FreeBSD (VirtIO NIC = vtnet0)
+ifconfig vtnet0 inet 192.168.10.42/26 up
+
+# OpenBSD (VirtIO NIC = vio0; persisted in /etc/hostname.vio0 as: inet 192.168.10.42 255.255.255.192)
+ifconfig vio0 inet 192.168.10.42/26 up
+
+# NetBSD (VirtIO NIC = vioif0)
+ifconfig vioif0 inet 192.168.10.42/26 up
+```
+
+```text
+vio0: flags=8843<UP,BROADCAST,RUNNING,SIMPLEX,MULTICAST> mtu 1500
+	lladdr 52:54:00:30:10:01
+	inet 192.168.10.42 netmask 0xffffffc0 broadcast 192.168.10.63
+```
+
+Notice how both Linux and OpenBSD independently arrived at **`broadcast 192.168.10.63`** (`net | ~mask`)!
+
+---
+
+## 5. Hands-On Etherloom Wire Exercise: Prove the CIDR Wall on Live Wires
+
+Open **Lab 02** in Etherloom to test what happens when you shrink a subnet mask without adding a route:
+
+<EtherloomLabCard labId="lab-02-static-routing" />
+
+### Verify It Yourself on the Wire
+
+1. **Test Same-Subnet `/24` vs. Split `/26` Behavior**:
+   - Boot `host-a` and `rtr-1` in **Lab 02** and start **Live Wireshark** on **`link-lan1`**.
+   - Instead of `/24`, assign **`10.10.1.10/26`** (`0..63`) on `host-a` and **`10.10.1.100/26`** (`64..127`) on `rtr-1:eth0`, with **no routes** configured.
+2. **Watch the Kernel's Bitwise `AND` Block the Packet Before the Wire**:
+   - Run `ping -c 1 10.10.1.100` on `host-a`. Even though both hosts sit on the **exact same physical Etherloom cable (`link-lan1`)** and both start with `10.10.1.`, `ping` immediately fails with **`Network is unreachable`**—and Wireshark shows **`0` ARP frames** on `link-lan1`! Because `(10.10.1.100 & 255.255.255.192) = 10.10.1.64 != 10.10.1.0`, the kernel refused to ARP!
+3. **Widen the CIDR Wall Back to `/24`**:
+   - Flush and re-assign `10.10.1.10/24` and `10.10.1.100/24` (or `10.10.1.1/24`), re-run `ping`, and watch `ARP Who-has` + `ICMP Echo` immediately light up Wireshark!

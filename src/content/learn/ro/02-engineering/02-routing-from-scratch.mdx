@@ -1,0 +1,168 @@
+---
+title: "Cum transformi un sistem Linux sau BSD într-un router (iproute2, TTL, ICMP)"
+subtitle: "Evaluarea tabelei de rutare prin Longest-Prefix Match (LPM), activarea înaintării pachetelor pe Linux, FreeBSD, OpenBSD și NetBSD, depanarea rutelor de întoarcere și mecanismul traceroute."
+track: "02-engineering"
+chapterOrder: 2
+difficulty: "Beginner"
+estimatedMinutes: 25
+linkedLabId: "02-ip-subnetting-static-routing"
+---
+
+import { PacketXRay, UnderTheHood, EtherloomLabCard } from '../../../../components/interactive';
+
+## 1. Demistificarea „routerului”: modul Gazdă vs. modul Router
+
+Când aud cuvântul „router”, mulți își imaginează fie cutia cu antene Wi-Fi din hol, fie un echipament masiv Cisco sau Juniper dintr-un centru de date. Această imagine ascunde însă unul dintre cele mai importante adevăruri din ingineria de sistem: **orice mașină Linux, FreeBSD, OpenBSD sau NetBSD conține deja în kernel un router IP complet — livrat din fabrică cu întrerupătorul de siguranță pus pe `OFF`.**
+
+De ce este oprit implicit acest întrerupător? Gândește-te ce trebuie să facă o stație obișnuită atunci când pe placa ei `eth0` (`10.10.1.1`) ajunge un pachet având `IP Destinație = 10.10.2.20`:
+- **În modul Gazdă (`forwarding = 0`, implicit pe orice sistem general)**: Kernelul verifică dacă adresa `10.10.2.20` aparține vreuneia dintre propriile sale interfețe locale. Văzând că nu îi aparține, aruncă silențios pachetul (*„Nu este corespondența mea!”*).
+- **În modul Router (`forwarding = 1`)**: În loc să arunce pachetul străin, kernelul caută destinația `10.10.2.20` în **tabela de înaintare (`FIB — Forwarding Information Base`)**, scade câmpul `TTL` cu `1`, actualizează suma de control IPv4, rezolvă prin ARP adresa MAC a saltului următor (`next-hop`) și expediază pachetul pe interfața potrivită!
+
+Odată ce activezi acel fanion și stăpânești regula **Longest-Prefix Match** împreună cu **simetria căii de întoarcere**, poți construi de la zero arhitecturi multi-subrețea pe orice sistem UNIX.
+
+---
+
+## 2. Cum gândește un router: Longest-Prefix Match, simetria rutelor și ICMP
+
+### 2.1 Regula supremă: `Longest-Prefix Match (LPM)` bate ordinea regulilor
+
+Spre deosebire de regulile unui firewall (care sunt adesea parcurse secvențial de sus în jos), **tabela de rutare NU este evaluată niciodată în ordinea în care ai introdus comenzile!** Orice router IP de pe planetă aplică o singură lege deterministă: **potrivirea celui mai lung prefix (`Longest-Prefix Match — LPM`)**.
+
+Presupune că sosește un pachet destinat adresei **`10.10.2.20`**, iar în tabela routerului există patru rute care se potrivesc simultan:
+
+```text
+  Rută candidată în FIB           Potrivește 10.10.2.20?      Biți de prefix potriviți
+  ────────────────────────────────────────────────────────────────────────────────────
+  1. 0.0.0.0/0       via 192.0.2.1        DA (orice IP din lume!)      0 biți
+  2. 10.0.0.0/8      via 10.10.9.1        DA (10.x.x.x)                8 biți
+  3. 10.10.2.0/24    dev eth1             DA (10.10.2.x)              24 biți
+  4. 10.10.2.20/32   via 10.10.1.99       DA (gazda exactă!)          32 biți  ◀── CÂȘTIGĂ!
+```
+
+Chiar dacă ruta `0.0.0.0/0` are metrica `1`, iar `10.10.2.20/32` are metrica `500`, **prefixul `/32` câștigă necondiționat**, fiindcă `32` de biți potriviți reprezintă o informație mai specifică decât `24`, `8` sau `0`! Metricile administrative (`metric` în Linux, `priority` în OpenBSD) intervin **exclusiv pentru departajarea a două rute care au exact aceeași lungime de prefix** (de pildă, două căi `/24` concurente).
+
+Observă și eleganța matematică a **rutei implicite (`0.0.0.0/0` — `Default Route`)**: o mască `/0` (`0.0.0.0`) cere potrivirea a **zero** biți (`(dest_ip & 0) == 0` este adevărat pentru orice adresă IPv4!), însă având lungimea `0`, cedează automat prioritatea în fața oricărei alte rute mai specifice din tabelă!
+
+### 2.2 Eroarea #1 în practică: lipsa rutei de întoarcere (`Rutare unidirecțională`)
+
+Hai să urmărim exact capcana din **Pașii 2 și 3 ai Laboratorului 02 din Etherloom**, fiindcă absolut orice inginer de rețea s-a lovit de ea:
+
+```text
+   Subrețeaua A (10.10.1.0/24)                  rtr-1                  Subrețeaua B (10.10.2.0/24)
+  ┌──────────────────────────┐   link-lan1    ┌───────────┐   link-lan2   ┌──────────────────────────┐
+  │          host-a          │───────────────▶│eth0   eth1│──────────────▶│          host-b          │
+  │       10.10.1.10/24      │  Echo Req OK!  │ .1.1 .2.1 │ Echo Req OK!  │       10.10.2.20/24      │
+  │ Rută: .2.0/24 via .1.1   │                │ forward=1 │               │ Rută spre .1.0/24: LIPSA!│
+  └──────────────────────────┘                └───────────┘               └─────────────┬────────────┘
+       ▲                                                                                │
+       └─────────────────────────── ✕ Echo Reply ARUNCAT intern pe host-b! ─────────────┘
+                                      ("Network is unreachable" către 10.10.1.10)
+```
+
+1. Adaugi ruta `ip route add 10.10.2.0/24 via 10.10.1.1` pe **`host-a`**, activezi `ip_forward=1` pe **`rtr-1`** și rulezi `ping 10.10.2.20` de pe `host-a`.
+2. Observă că `rtr-1` **nu** are nevoie de rute statice — el are interfețe **direct conectate** la ambele subrețele (`eth0` în `.1.0/24` și `eth1` în `.2.0/24`)!
+3. Cu toate acestea, pe ecranul lui `host-a` apare **`100% packet loss`**! Dacă privești doar consola lui `host-a`, ai jura că `rtr-1` nu rutează.
+4. Deschide însă Wireshark pe **`link-lan2`** (`rtr-1 ── host-b`): surpriză! Cererea `ICMP Echo Request` (`10.10.1.10 → 10.10.2.20`, `TTL=63`) **ajunge impecabil la `host-b`**! Problema apare abia când `host-b` vrea să trimită răspunsul către `10.10.1.10`, își consultă propria tabelă de rutare, nu găsește nicio cale spre `10.10.1.0/24` și aruncă răspunsul local!
+
+**Regula de aur în depanarea rutării**: *Pachetele IP nu păstrează nicio urmă a drumului pe care au venit.* Fiecare echipament de pe calea dus (`A → B`) și fiecare echipament de pe calea întors (`B → A`) ia o decizie independentă de rutare. Verifică întotdeauna simetria rutelor în **ambele** sensuri și pune sonde pe ambele fire în Etherloom!
+
+### 2.3 Expirarea `TTL`, anatomia `traceroute` și mesajele `ICMP Redirect`
+
+Reexaminează câmpurile `TTL` și `Header Checksum` în `<PacketXRay />`:
+
+<PacketXRay protocol="ipv4" defaultField="ipv4_checksum" />
+
+Două tipuri de mesaje de control ICMP fac vizibilă munca routerelor pe fir:
+1. **`ICMP Type 11, Code 0 — Time Exceeded in Transit` (cum funcționează `traceroute`)**:
+   - Când `rtr-1` primește un pachet cu **`TTL = 1`**, scăderea cu `1` produce `0`. Conform RFC 791/1812, routerul oprește și distruge pachetul, dar trimite înapoi sursei un pachet ICMP având ca **`IP Sursă = 10.10.1.1`** (propria interfață a routerului!), atașând în payload primii 28 de octeți ai pachetului expirat.
+   - Comanda `traceroute 10.10.2.20` trimite intenționat sonde cu `TTL=1` (obligând primul router să-și dezvăluie IP-ul), apoi `TTL=2` (al doilea router), până când sonda atinge ținta finală! *(Pe UNIX, `traceroute` folosește implicit datagrame UDP spre porturi înalte `33434+`, primind la final `ICMP Port Unreachable`; cu opțiunea `-I` folosește `ICMP Echo`.)*
+2. **`ICMP Type 5, Code 1 — Redirect`**:
+   - Dacă o stație și două routere (`10.10.1.1` și `10.10.1.2`) se află pe același switch, iar stația trimite un pachet către `.1` deși calea optimă trece prin `.2`, primul router înaintează pachetul pe aceeași interfață pe care l-a primit și îi trimite stației un `ICMP Redirect` (*„Vorbește direct cu `10.10.1.2`!”*). Din motive de securitate (pe care le vom vedea în Modulul 04), serverele moderne dezactivează acceptarea redirecționărilor (`accept_redirects=0`).
+
+---
+
+## 3. Sub capotă: arbori FIB ultra-rapizi și filtrul `rp_filter`
+
+<UnderTheHood title="Cum caută kernelul în 1.000.000 de rute BGP în câteva nanosecunde (Linux LC-Trie vs. OpenBSD ART)" tag="Structuri de Date FIB">
+O tabelă globală BGP din Internet depășește azi **1.000.000 de prefixe IPv4**. O căutare liniară la fiecare pachet ar bloca orice procesor!
+
+De aceea, sistemele moderne organizează tabela FIB în arbori binari comprimați indexați după biții adresei destinație:
+- **Linux (`net/ipv4/fib_trie.c`)** folosește un arbore comprimat pe niveluri (**`LC-Trie`**) citit fără blocări prin RCU, rezolvând `Longest-Prefix Match` pe 32 de biți în doar `2–4` accese de memorie cache!
+- **OpenBSD (`sys/net/art.c`)** a înlocuit arborele clasic Patricia BSD cu **ART (*Allotment Routing Table*)**, optimizat pentru amprentă minimă de memorie și căutare deterministă pe felii de octeți.
+- Iar la scăderea `TTL` cu `1` (`0x40 → 0x3f`), routerul actualizează suma de control IPv4 incremental conform **RFC 1624** în trei instrucțiuni CPU, fără a reciti restul antetului!
+</UnderTheHood>
+
+<UnderTheHood title="De ce dispar misterios pachete valide pe routerele Linux asimetrice: filtrul rp_filter" tag="Capcană de Producție">
+În rețelele cu căi redundante, traficul poate pleca pe ruta `A → Router 1 → B` și se poate întoarce pe `B → Router 2 → A` (**rutare asimetrică**). Pe sistemele BSD, înaintarea fără stare funcționează fără probleme.
+
+Pe multe distribuții Linux însă, parametrul `net.ipv4.conf.all.rp_filter` este setat pe **`1` (`Strict Mode`)**! Mecanismul **Reverse Path Forwarding (`uRPF`, RFC 3704)** verifică **`IP-ul Sursă`** al fiecărui pachet sosit: *„Dacă aș trimite acum un răspuns către această sursă, aș ieși exact pe interfața pe care tocmai a intrat pachetul?”* Dacă ruta de întoarcere indică altă interfață, Linux aruncă silențios pachetul considerându-l falsificat! Pe routerele cu rutare asimetrică legitimă se folosește `rp_filter=2` (*Loose Mode*).
+</UnderTheHood>
+
+---
+
+## 4. Comparație CLI multi-OS: Linux `iproute2` vs. FreeBSD / OpenBSD / NetBSD
+
+Stăpânirea comenzilor paralele de mai jos îți oferă fluență imediată pe orice router sau firewall UNIX (`VyOS`, `OpenWrt`, `OPNsense`, `pfSense`, Linux sau BSD nativ):
+
+### 4.1 Activarea înaintării pachetelor (`IP Forwarding`)
+
+```sh os="Linux (Alpine / Debian)" title="Activează imediat și persistent IP forwarding pe Linux"
+# Activare imediată în kernelul activ
+sysctl -w net.ipv4.ip_forward=1
+sysctl -w net.ipv6.conf.all.forwarding=1
+
+# Persistență la repornire în /etc/sysctl.d/99-router.conf
+printf "net.ipv4.ip_forward = 1\nnet.ipv6.conf.all.forwarding = 1\n" > /etc/sysctl.d/99-router.conf
+```
+
+```sh os="FreeBSD / OpenBSD / NetBSD" title="Activează imediat și persistent IP forwarding în familia BSD"
+# Comandă runtime identică pe FreeBSD, OpenBSD și NetBSD!
+sysctl net.inet.ip.forwarding=1
+sysctl net.inet6.ip6.forwarding=1
+
+# Persistență la boot:
+# • OpenBSD și NetBSD: adaugă cele două linii în /etc/sysctl.conf
+# • FreeBSD: activează în /etc/rc.conf cu sysrc:
+sysrc gateway_enable="YES" ipv6_gateway_enable="YES"
+```
+
+### 4.2 Administrarea și interogarea tabelei de rutare
+
+| Operație | Linux (`iproute2`) | FreeBSD / OpenBSD / NetBSD (`route` și `netstat`) |
+| :--- | :--- | :--- |
+| **Afișare tabelă FIB** | `ip -4 route show` | `netstat -rn -f inet` *(sau `route -n show -inet` pe OpenBSD)* |
+| **Adăugare rută statică** | `ip route add 10.10.2.0/24 via 10.10.1.1` | `route add -inet 10.10.2.0/24 10.10.1.1` |
+| **Setare `gateway` implicit** | `ip route replace default via 10.10.1.1` | `route add default 10.10.1.1` *(persistent în OpenBSD: `/etc/mygate`)* |
+| **Ștergere rută** | `ip route del 10.10.2.0/24` | `route delete -inet 10.10.2.0/24` |
+| **Simulare decizie LPM** | `ip route get 10.10.2.20` | `route -n get 10.10.2.20` |
+
+Compară configurarea completă a unui router cu două subrețele pe **OpenBSD** (`vio0` + `vio1`) față de **FreeBSD** (`vtnet0` + `vtnet1`):
+
+```sh os="OpenBSD" title="Configurare router persistent cu două subrețele pe OpenBSD"
+echo "inet 10.10.1.1 255.255.255.0" > /etc/hostname.vio0
+echo "inet 10.10.2.1 255.255.255.0" > /etc/hostname.vio1
+sysctl net.inet.ip.forwarding=1
+sh /etc/netstart vio0 vio1
+route -n show -inet
+```
+
+```sh os="FreeBSD" title="Configurare router cu două subrețele pe FreeBSD"
+ifconfig vtnet0 inet 10.10.1.1/24 up
+ifconfig vtnet1 inet 10.10.2.1/24 up
+sysctl net.inet.ip.forwarding=1
+netstat -rn -f inet
+```
+
+---
+
+## 5. Exercițiu practic pe fir în Etherloom: diagnosticarea celor două erori clasice
+
+Deschide **Laboratorul 02** în Etherloom pentru a reproduce și rezolva pe fir ambele probleme clasice (`ip_forward=0` și ruta de întoarcere lipsă):
+
+<EtherloomLabCard labId="lab-02-static-routing" />
+
+### Verifică singur pe fir
+
+1. **Eroarea #1 (`ip_forward = 0`)**: Configurează adresele IP pe `host-a`, `rtr-1` și `host-b`, adaugă ruta `ip route add 10.10.2.0/24 via 10.10.1.1` pe `host-a` și pornește captura pe **ambele** fire (`link-lan1` și `link-lan2`). Rulează `ping -c 1 10.10.2.20` — vei vedea pachetul intrând în `rtr-1` pe `link-lan1` și dispărând înainte de `link-lan2`!
+2. **Eroarea #2 (lipsa rutei de întoarcere)**: Activează `sysctl -w net.ipv4.ip_forward=1` pe `rtr-1` (fără a adăuga încă ruta pe `host-b`) și repetă `ping`-ul. Urmărește pe `link-lan2` cum pachetul `ICMP Echo Request` (`TTL=63`) ajunge la `host-b`, deși `host-a` afișează în continuare `100% packet loss`!
+3. **Rezolvarea simetrică + `traceroute` și `tcpflowy`**: Adaugă `ip route add 10.10.1.0/24 via 10.10.2.1` pe `host-b`, verifică `traceroute -n 10.10.2.20` și disecă cererea HTTP rutată între cele două subrețele în **`tcpflowy`**!

@@ -1,0 +1,82 @@
+---
+title: "Getting Started on macOS (Apple Silicon & Intel)"
+subtitle: "Install multi-architecture QEMU, Wireshark, and Python/uv via Homebrew, clear macOS Gatekeeper quarantine on open-source builds, and verify host readiness with Environment Doctor."
+order: 1
+---
+
+import { UnderTheHood } from '../../../components/interactive';
+
+## 1. System Requirements & Zero-Root Philosophy
+
+**Etherloom** is an open-source (`GPL-3.0-or-later`), native macOS virtual network studio engineered for **Apple Silicon (`M1` / `M2` / `M3` / `M4`)** and **Intel (`x86_64`)** Macs running **macOS 13 Ventura** or newer (including **macOS 14 Sonoma, 15 Sequoia, and 26+**).
+
+Unlike legacy network emulators that require heavy Linux Nested-VM appliances (`GNS3 VM` / `EVE-NG`), kernel extensions (`.kext`), privileged `vmnet` helper daemons, or `/dev/bpf*` group modifications, **Etherloom runs 100% under your standard unprivileged macOS user account**:
+- **Zero `sudo` prompts** at installation or runtime.
+- **Native Apple `Hypervisor.framework` (`-accel hvf`)** execution for `aarch64` guests on Apple Silicon (booting Alpine Linux or OpenWrt in `~1.8` seconds!).
+- **Multi-Threaded TCG (`-accel tcg,thread=multi`)** for cross-architecture `x86_64`, `i386` (`FreeDOS + mTCP`), and `riscv64` guests.
+
+| Component | Minimum | Recommended | Operational Role |
+| :--- | :--- | :--- | :--- |
+| **macOS Version** | macOS 13 (Ventura) | macOS 14+ | Apple `Hypervisor.framework` (`HVF`) userspace API |
+| **Processor** | Apple `M1` or Intel `VT-x` | Apple `M1 Pro` / `M2` / `M3` / `M4` | Hardware ARM64 virtualization + multi-core TCG |
+| **System RAM** | `8 GB` | `16 GB+` | Typical 4-node labs use `768 MB – 1.5 GB` total guest RAM |
+| **Internal Disk** | `500 MB` free | `2 GB+` free | `~/Library/Application Support/Etherloom` + `python-env/` |
+| **OS Library Disk** | `4 GB` free | `20–40 GB+` (Internal or USB-C SSD) | Stores Golden Templates (`templates/`), `isos/`, & `projects/` |
+
+---
+
+## 2. Step 1 — Install Host Runtime Packages via Homebrew
+
+Etherloom discovers host tools automatically across `/opt/homebrew/bin` (Apple Silicon), `/usr/local/bin` (Intel), and `/Applications` without relying on fragile GUI `$PATH` environment variables. Open **Terminal.app** and install the three host dependencies:
+
+```zsh os="macOS Host (Homebrew)" title="Install QEMU, Wireshark & Python/uv on Apple Silicon or Intel"
+# 1. Required: Multi-arch QEMU (aarch64, x86_64, i386, riscv64) + EDK2 UEFI + qemu-img
+brew install qemu
+
+# 2. Recommended: Live FIFO packet capture streaming & static .pcap inspection
+brew install --cask wireshark
+
+# 3. Recommended: Python 3.10+ & uv for the integrated tcpflowy TCP Visual Dissector
+brew install python uv
+```
+
+*(Note: When installing the Wireshark cask, you do **not** need to install the `ChmodBPF` launch daemon for Etherloom! Because Etherloom taps virtual wires inside its own userspace `PacketFabric` over `/tmp/etherloom/tap_<link>.pcap` FIFO pipes, `Wireshark.app` reads live frames with zero root privileges!)*
+
+---
+
+## 3. Step 2 — Install `Etherloom.app` & Clear Quarantine
+
+1. Download the latest `Etherloom_<version>_aarch64.dmg` (Apple Silicon) or `x64.dmg` (Intel) from **GitHub Releases** and drag **`Etherloom.app`** into **`/Applications`**.
+2. Because open-source community builds are ad-hoc signed (`Signature=adhoc`) without a paid Apple Developer ID notarization ticket, macOS Safari/Chrome attaches the `com.apple.quarantine` extended attribute. Clear it once before first launch:
+
+```zsh os="macOS Host" title="Clear browser quarantine attribute on /Applications/Etherloom.app"
+xattr -dr com.apple.quarantine /Applications/Etherloom.app
+open -a /Applications/Etherloom.app
+```
+
+---
+
+## 4. Step 3 — Verify Readiness in Environment Doctor (`Env Doctor`)
+
+On first launch, click the **`Env Doctor`** status badge in the top-right Studio toolbar. Etherloom runs a parallel non-blocking `2.5s` probe (`src-tauri/src/env_doctor.rs`) across `11` host subsystems and reports exact binary paths, versions, and copy-pasteable remediation commands if anything is missing:
+
+| `Env Doctor` Check | Binary / Firmware Probed | Required For |
+| :--- | :--- | :--- |
+| **Apple HVF Acceleration** | `sysctl kern.hv_support` (`1`) | Near-native CPU speed (`-accel hvf`) on ARM64 / Intel guests |
+| **QEMU ARM64 & Disk Tools** | `qemu-system-aarch64`, `qemu-img` | Alpine, Debian, FreeBSD, OpenBSD, NetBSD, OpenWrt, MikroTik CHR, CoW `.qcow2` |
+| **QEMU x86_64 / i386 / RISC-V** | `qemu-system-x86_64`, `qemu-system-i386`, `qemu-system-riscv64` | Plan 9 (`9front`), VyOS, OPNsense, pfSense, OmniOS, DragonFly, Haiku, FreeDOS |
+| **EDK2 UEFI Firmware** | `edk2-aarch64-code.fd`, `edk2-x86_64-code.fd` | Booting modern UEFI cloud/router images (`Alpine`, `OpenBSD`, `CHR`, `OpenWrt`) |
+| **Wireshark Desktop** | `/Applications/Wireshark.app` | 1-click **Live Wireshark (`mkfifo`)** & **Stop & Open in Wireshark** |
+| **Python 3 + `uv` Runtime** | `python3` (`>= 3.10`), `uv` | Auto-provisioning the isolated `python-env/` for in-app **`tcpflowy`** dissection |
+
+<UnderTheHood title="Why macOS GUI Apps Often Miss Homebrew Binaries — and How Env Doctor Fixes It" tag="src-tauri/src/env_doctor.rs">
+When you launch a `.app` bundle from Finder or Spotlight on macOS (`launchd`), its inherited `$PATH` is stripped down to `/usr/bin:/bin:/usr/sbin:/sbin`—completely omitting `/opt/homebrew/bin`! Rather than failing with cryptic `"command not found"` errors, Etherloom's `resolve_macos_binary()` explicitly probes `/opt/homebrew/bin`, `/usr/local/bin`, `/opt/local/bin` (MacPorts), `~/.cargo/bin`, and `/Applications/Wireshark.app/Contents/MacOS`, caching deterministic absolute paths for every child `qemu-system-*` and `qemu-img` invocation.
+</UnderTheHood>
+
+---
+
+## 5. Launching Your First Guided Lab in 60 Seconds
+
+1. Click **`OS Library`** in the top toolbar → click **Download** next to **Alpine Linux (`~58 MB`)**. Etherloom streams, verifies, and converts `alpine-aarch64-base.qcow2` into a read-only (`0444`) Golden Template automatically.
+2. Click **`Academy`** in the top toolbar → select **Lab 01 — Ethernet, Hubs vs. Switches & ARP** → click **Launch Sandbox**.
+3. Click **Start Lab** to boot all three ARM64 VMs under `Hypervisor.framework` in `~2` seconds, open the right-hand **Lab Guide Drawer**, and click **Send to Serial** on Step 1!

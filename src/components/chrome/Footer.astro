@@ -1,0 +1,52 @@
+---
+import EtherloomLogo from '../brand/EtherloomLogo.astro';
+import { getLocaleFromPath, localePath, type Locale } from '../../i18n/routes';
+import { UI_STRINGS } from '../../i18n/ui';
+
+interface Props {
+  lang?: Locale;
+}
+
+const { lang } = Astro.props;
+const locale: Locale = lang ?? getLocaleFromPath(Astro.url.pathname);
+const t = UI_STRINGS[locale];
+---
+
+<footer class="mt-20 border-t border-loom-border bg-loom-panel" data-pagefind-ignore>
+  <div class="mx-auto max-w-7xl px-4 py-10 sm:px-6 lg:px-8">
+    <div class="flex flex-col justify-between gap-8 md:flex-row md:items-center">
+      <div class="max-w-xl">
+        <EtherloomLogo size={26} />
+        <p class="mt-3 text-sm leading-relaxed text-loom-muted">
+          {t.footerTagline}
+        </p>
+      </div>
+
+      <div class="flex flex-wrap items-center gap-5 font-display text-sm font-semibold text-loom-muted">
+        <a href={localePath('/learn/', locale)} class="hover:text-loom-cyan">{t.navLearn}</a>
+        <a href={localePath('/labs/', locale)} class="hover:text-loom-cyan">{t.navLabs}</a>
+        <a href={localePath('/docs/', locale)} class="hover:text-loom-cyan">{t.navDocs}</a>
+        <a
+          href="https://github.com/diorgulescu/etherloom"
+          target="_blank"
+          rel="noopener noreferrer"
+          class="hover:text-loom-cyan"
+        >
+          GitHub (Etherloom) ↗
+        </a>
+        <a
+          href="https://github.com/diorgulescu/tcpflowy"
+          target="_blank"
+          rel="noopener noreferrer"
+          class="hover:text-loom-cyan"
+        >
+          tcpflowy ↗
+        </a>
+      </div>
+    </div>
+
+    <div class="mt-8 border-t border-loom-border pt-6 font-mono text-xs text-loom-muted">
+      {t.footerLicense}
+    </div>
+  </div>
+</footer>

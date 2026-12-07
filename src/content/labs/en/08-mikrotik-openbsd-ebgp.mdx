@@ -1,0 +1,104 @@
+---
+title: "Multi-Vendor eBGP Peering & Route Failover: MikroTik CHR v7 ↔ OpenBSD (OpenBGPD)"
+subtitle: "Peer AS 65001 (RouterOS v7) with AS 65002 (OpenBGPD) across redundant /30 links under RFC 8212 policies, dissect TCP/179 in tcpflowy, and cut the primary fiber."
+labId: "08-mikrotik-openbsd-ebgp"
+number: 8
+difficulty: "Advanced"
+estimatedMinutes: 35
+---
+
+## Node & Interface Addressing Table
+
+| Node | Guest OS & ASN | Interfaces | IPv4 / Peering Role |
+| :--- | :--- | :--- | :--- |
+| `lan-a` (`node-lan-a`) | Alpine Linux | `eth0` (`52:54:00:80:01:10`) | `192.168.101.10/24` (gw `192.168.101.1`) |
+| `chr-as65001` (`node-chr-as65001`) | MikroTik CHR v7 (`AS 65001`) | `ether1`, `ether2`, `ether3` | `172.16.0.1/30` (Pri), `.101.1/24` (LAN), `172.16.1.1/30` (Bak) |
+| `obsd-as65002` (`node-obsd-as65002`) | OpenBSD `OpenBGPD` (`AS 65002`) | `vio0`, `vio1`, `vio2` | `172.16.0.2/30` (Pri), `.202.1/24` (LAN), `172.16.1.2/30` (Bak) |
+| `lan-b` (`node-lan-b`) | Alpine Linux | `eth0` (`52:54:00:80:03:10`) | `192.168.202.10/24` (gw `192.168.202.1`) |
+
+---
+
+## Step-by-Step Console Walkthrough
+
+### Step 1: Configure Transit `/30` & Customer `/24` Interfaces
+
+```sh node=node-chr-as65001 title="Configure 1-indexed ether1..3 on MikroTik CHR v7 (AS 65001)"
+/system/identity set name=chr-as65001
+/ip/dhcp-client remove [find]
+/ip/address add address=172.16.0.1/30 interface=ether1
+/ip/address add address=192.168.101.1/24 interface=ether2
+/ip/address add address=172.16.1.1/30 interface=ether3
+```
+
+```sh node=node-obsd-as65002 title="Configure vio0..vio2 + IPv4 forwarding on OpenBSD (AS 65002)"
+ifconfig vio0 inet 172.16.0.2 netmask 255.255.255.252 up
+ifconfig vio1 inet 192.168.202.1 netmask 255.255.255.0 up
+ifconfig vio2 inet 172.16.1.2 netmask 255.255.255.252 up
+sysctl net.inet.ip.forwarding=1
+```
+
+```sh node=node-lan-a title="Configure lan-a (192.168.101.10/24)"
+ip addr flush dev eth0
+ip addr add 192.168.101.10/24 dev eth0
+ip link set eth0 up
+ip route replace default via 192.168.101.1
+```
+
+```sh node=node-lan-b title="Configure lan-b (192.168.202.10/24)"
+ip addr flush dev eth0
+ip addr add 192.168.202.10/24 dev eth0
+ip link set eth0 up
+ip route replace default via 192.168.202.1
+```
+
+### Step 2: Arm Capture on `link-ebgp-primary` & Load RFC 8212 BGP Configs
+Start **Record `.pcap`** on **`link-ebgp-primary`** *before* starting BGP so you capture `OPEN` + initial `UPDATE`:
+
+```sh node=node-chr-as65001 title="Configure RouterOS v7 eBGP + RFC 8212 filters on chr-as65001"
+/ip/firewall/address-list add list=bgp-networks address=192.168.101.0/24
+/routing/filter/rule add chain=ebgp-in-pri rule="if (dst == 192.168.202.0/24) { set bgp-local-pref 200; accept; }"
+/routing/filter/rule add chain=ebgp-out-pri rule="if (dst == 192.168.101.0/24) { accept; }"
+/routing/filter/rule add chain=ebgp-in-bak rule="if (dst == 192.168.202.0/24) { set bgp-local-pref 100; accept; }"
+/routing/filter/rule add chain=ebgp-out-bak rule="if (dst == 192.168.101.0/24) { set bgp-path-prepend 2; accept; }"
+
+/routing/bgp/connection add name=to-openbsd-pri as=65001 router-id=172.16.0.1 \
+    local.address=172.16.0.1 local.role=ebgp remote.address=172.16.0.2 remote.as=65002 \
+    output.network=bgp-networks input.filter=ebgp-in-pri output.filter=ebgp-out-pri \
+    hold-time=15s keepalive-time=5s
+/routing/bgp/connection add name=to-openbsd-bak as=65001 router-id=172.16.0.1 \
+    local.address=172.16.1.1 local.role=ebgp remote.address=172.16.1.2 remote.as=65002 \
+    output.network=bgp-networks input.filter=ebgp-in-bak output.filter=ebgp-out-bak \
+    hold-time=15s keepalive-time=5s
+```
+
+```sh node=node-obsd-as65002 title="Write /etc/bgpd.conf (0600 + RFC 8212) & start OpenBGPD"
+cat << 'EOF' > /etc/bgpd.conf
+AS 65002
+router-id 172.16.0.2
+holdtime 15
+network 192.168.202.0/24
+
+neighbor 172.16.0.1 {
+    remote-as 65001
+    set localpref 200
+}
+neighbor 172.16.1.1 {
+    remote-as 65001
+    set localpref 100
+    set prepend-self 2
+}
+allow from ebgp prefix 192.168.101.0/24
+allow to ebgp prefix 192.168.202.0/24
+EOF
+chmod 0600 /etc/bgpd.conf && bgpd -nv -f /etc/bgpd.conf && rcctl -f start bgpd
+sleep 3 && bgpctl show rib
+```
+
+### Step 3: Cut Primary Fiber & Verify `15s` BGP Reconvergence
+Run `ping -c 25 192.168.202.10` on `lan-a` and click **Cut Cable** on **`link-ebgp-primary`**—watch `bgpctl show rib` promote `*>` onto `172.16.1.1` within `15` seconds!
+
+---
+
+## What to Look For in Wireshark & `tcpflowy`
+- **Wireshark Display Filters**: `bgp` (`bgp.type == 1` `OPEN`, `bgp.type == 2` `UPDATE`, `bgp.type == 4` `KEEPALIVE`).
+- **In `tcpflowy` (`TCP/179`)**: Inspect the `16`-byte `0xff..ff` sync marker, 4-byte ASN capability (`65001` ↔ `65002`), exact 19-byte `KEEPALIVE` heartbeats every `5s`, and `NLRI` prefixes!

@@ -1,0 +1,222 @@
+---
+title: "Immortal Gateways — Sub-Second Failover with CARP & pfsync"
+subtitle: "Eliminating single points of failure: virtual MAC/IP election with OpenBSD CARP (IP protocol 112), real-time TCP state replication via pfsync (IP protocol 240), split-brain prevention, and surviving a live cable cut in tcpflowy."
+track: "03-systems-and-routing"
+chapterOrder: 2
+difficulty: "Advanced"
+estimatedMinutes: 35
+linkedLabId: "04-openbsd-carp-pfsync-ha"
+---
+
+import { PacketXRay, UnderTheHood, EtherloomLabCard } from '../../../../components/interactive';
+
+## 1. Why Buying a Second Router Isn't Enough
+
+Every production network engineer eventually experiences the 3:00 AM wake-up call: the power supply inside your edge firewall (`pf-gw`) dies—or someone trips over a patch cord in the wiring closet—and every workstation, database replica, and VoIP call in the building goes dark at once.
+
+So you buy a second identical OpenBSD server (`fw-backup`), rack it next to `fw-master`, and wire both into your LAN switch (`sw-lan`) and WAN switch (`sw-wan`). Problem solved, right?
+
+**Not even close.** The moment you test unplugging `fw-master`, you slam into **two fatal walls**:
+
+1. **Wall #1 — Static Default Gateways & Stale ARP Caches**:
+   Every workstation on your LAN (`10.20.1.50`) has **one** default gateway IP (`10.20.1.1`) configured via DHCP, and its local ARP cache maps `10.20.1.1` to `fw-master`'s network card MAC. If `fw-master` (`10.20.1.2`) vanishes, workstations will never magically start sending traffic to `fw-backup` (`10.20.1.3`)! And even if a script on `fw-backup` hastily assigns `10.20.1.1` to its own physical NIC, workstations with cached ARP entries keep mailing frames to `fw-master`'s dead hardware MAC until their ARP timers expire!
+2. **Wall #2 — Stateful Firewall Amnesia (`TCP RST` Apocalypse)**:
+   Suppose you solve Wall #1 by giving both routers a shared **Virtual IP (`10.20.1.1`)** and a shared **Virtual MAC (`00:00:5e:00:01:0a`)**. Now you unplug `fw-master` while `lan-client` is halfway through a 10-gigabyte PostgreSQL backup or an interactive SSH session (`Seq=144900, Ack=8920`). Five milliseconds later, `lan-client`'s next `PSH, ACK` frame lands smoothly on `fw-backup`. What does `fw-backup` do?
+   Remember Chapter 3.1: `fw-backup` is a **stateful firewall** (`flags S/SA`), and its `pf` state table is **completely empty** because the original `SYN` handshake went through `fw-master` ten minutes ago! Seeing a mid-stream `PSH, ACK` with no matching state, `fw-backup` mercilessly **drops or `RST`s every single active connection in the company!**
+
+True **High Availability (`HA`)** requires **two protocols working as halves of a single brain**:
+- **`CARP` (*Common Address Redundancy Protocol*, IP Protocol `112`)** owns the shared **Virtual IP + Virtual MAC**, electing one `MASTER` while hot-standby `BACKUP` nodes listen for heartbeats.
+- **`pfsync` (IP Protocol `240`)** runs across a dedicated crossover wire (`vio2`), replicating every state creation, TCP sequence-window slide, and NAT port translation from `fw-master`'s RAM into `fw-backup`'s RAM within milliseconds!
+
+### What You Will Prove on the Wire
+- How `CARP` (`224.0.0.18`, `IPv4 TTL = 255`) maps a Virtual Host ID (`vhid`) onto deterministic IEEE virtual MAC `00:00:5e:00:01:<vhid>` so client ARP tables **never** go stale during failover.
+- Why omitting `net.inet.carp.preempt=1` on a multi-interface router creates a catastrophic **split-brain asymmetric blackhole**—and how `carpdemote` enables zero-packet-loss daytime maintenance.
+- How `pfsync` (`IP Protocol 240`) synchronizes live `pf` state trees over `vio2` without creating infinite sync loops (`keep state (no-sync)`).
+- How an active TCP stream survives you literally **cutting `fw-master`'s cable mid-transfer** in **Lab 04**, completing with `COMPLETE (FIN)` and zero `RST`s in **`tcpflowy`**.
+
+---
+
+## 2. Wire Mechanics: `CARP` Election, Split-Brain Prevention & `pfsync`
+
+### 2.1 Anatomy of `CARP` (`IP Protocol 112`) & Virtual MACs
+
+Click the **`Protocol`** (`ipv4_proto`) and **`Time to Live (TTL)`** (`ipv4_ttl`) fields in `<PacketXRay />` below:
+
+<PacketXRay protocol="ipv4" defaultField="ipv4_proto" />
+
+Notice that `CARP` does not run over TCP or UDP—it sits **directly inside IPv4 as Protocol `112`** (and IPv6 Next Header `112`), multicasting advertisements to **`224.0.0.18`** (`ff02::12` on IPv6) with **`IPv4 TTL = 255`**.
+
+Why is **`TTL = 255`** a critical security invariant? Because every router hop decrements `TTL` by `1`! OpenBSD's `ip_carp.c` strictly verifies `ip_ttl == 255` on every incoming CARP packet: if a remote attacker across the Internet tries to route a forged CARP packet toward your firewall to hijack `MASTER` status, the upstream ISP router decrements its `TTL` to `254` (or less), and OpenBSD drops it instantly!
+
+Here is how `fw-master` and `fw-backup` coordinate ownership of the gateway in **Etherloom Lab 04**:
+
+```text
+                                 ┌───────────────────────────────┐
+                        ✂ CUT!   │           fw-master           │  Physical: .1.2 / .100.2
+                     ┌───✕──────▶│ vio0 (carp0)  vio2  vio1(carp1)│────────┐  (advskew 10 = MASTER)
+  ┌────────────┐  ┌──┴───┐       └───────────────┬───────────────┘     ┌──▼───┐  ┌────────────┐
+  │ lan-client │─▶│sw-lan│                       │ link-pfsync         │sw-wan│─▶│  wan-srv   │
+  │10.20.1.50  │  └──┬───┘       ┌───────────────▼───────────────┐     └──▲───┘  │198.51.100.80
+  └────────────┘     └──────────▶│ vio0 (carp0)  vio2  vio1(carp1)│────────┘      └────────────┘
+   Default GW:                    │           fw-backup           │  Physical: .1.3 / .100.3
+   VIP 10.20.1.1                  └───────────────────────────────┘  (advskew 100 → MASTER!)
+   MAC 00:00:5e:00:01:0a               172.16.254.0/30 (Proto 240)
+```
+
+Trace the exact math and Layer 2 mechanics:
+1. **Deterministic Virtual MAC (`00:00:5e:00:01:<vhid>`)**:
+   - When you create `carp0` with **`vhid 10`** (`0x0a` in hex) on `vio0`, OpenBSD binds the IANA-assigned virtual MAC **`00:00:5e:00:01:0a`**. On the WAN side (`carp1`, **`vhid 20`** = `0x14`), it binds **`00:00:5e:00:01:14`**.
+   - When `lan-client` ARPs for `10.20.1.1`, whichever firewall is currently `MASTER` replies *"10.20.1.1 is at `00:00:5e:00:01:0a`."*
+2. **Election Frequency (`advbase` & `advskew`)**:
+   - A CARP speaker transmits heartbeats at an interval controlled by two numbers:
+     `Advertisement Interval (seconds) = advbase + (advskew / 256)`
+   - Lower interval means **more frequent heartbeats**, and **the router shouting fastest wins `MASTER`!**
+   - With default `advbase = 1`, `fw-master` (`advskew 10`) advertises every `1 + 10/256 = 1.039 s`, while `fw-backup` (`advskew 100`) waits a timeout of `3 × (1 + 100/256) ≈ 4.17 s` (or ~`1.4 s` skewed takeover window once silence exceeds master's cadence). As long as `fw-backup` hears valid HMAC-signed heartbeats from a peer with lower `advskew`, it stays quietly in `BACKUP`.
+3. **What Happens on `sw-lan` the Millisecond `fw-backup` Takes Over**:
+   - Once `fw-master`'s LAN cable (`link-master-lan`) is severed, `fw-backup` stops hearing heartbeats on `vio0`, transitions `carp0` to **`MASTER`**, and immediately blasts a **CARP Advertisement + Gratuitous ARP** sourced from **`00:00:5e:00:01:0a`** out of `fw-backup:vio0` (plugged into `sw-lan` port `p3`).
+   - Remember Chapter 1.2! `sw-lan` inspects the **Ethernet Source MAC** (`00:00:5e:00:01:0a`) arriving on `p3` and atomically updates its CAM table: `00:00:5e:00:01:0a → port p3`! `lan-client` doesn't even notice the router changed!
+
+### 2.2 The Split-Brain Trap — Why `net.inet.carp.preempt=1` Is Mandatory
+
+Look closely at the topology diagram above and ask yourself: *What happens if `link-master-lan` (`vio0`) is cut, **while `link-master-wan` (`vio1`) stays plugged in**—and `net.inet.carp.preempt` was left at its default `0`?!*
+
+- On the **LAN**, `fw-backup` stops hearing `vhid 10` heartbeats and promotes `carp0` to **`MASTER`**.
+- On the **WAN**, `fw-master`'s `vio1` cable is still completely healthy! Without group preemption, `fw-master` keeps broadcasting `vhid 20` heartbeats on `sw-wan` and **remains `MASTER` on `carp1` (`198.51.100.1`)**!
+- **Total Asymmetric Blackhole**: Outbound packets from `lan-client` go into `fw-backup` and out to `wan-srv`. When `wan-srv` replies to default gateway `198.51.100.1`, `sw-wan` delivers the reply to **`fw-master`**—whose LAN cable (`vio0`) is severed, so `fw-master` drops every single reply into the void!
+
+Setting **`sysctl net.inet.carp.preempt=1`** prevents split-brain via **interface group demotion counters** (`ifconfig -g carp`):
+1. Every OpenBSD `carp` interface automatically belongs to the `carp` interface group.
+2. The instant physical link state on `fw-master:vio0` drops (`no carrier`), the kernel increments `fw-master`'s **`carp` group demote counter by `+1`** ( effectively treating its `advskew` as `240+` across *all* `carp` interfaces!).
+3. Because `net.inet.carp.preempt=1` is enabled on `fw-backup`, `fw-backup` sees `fw-master`'s demoted WAN advertisement on `vio1` (`advskew 240 > 100`) and **immediately preempts `carp1` on the WAN too**, keeping LAN and WAN `MASTER` ownership locked on the same physical box!
+
+### 2.3 State Brain-Cloning via `pfsync` (`IP Protocol 240`)
+
+How does `fw-backup` already know the exact TCP sequence window of `lan-client`'s live stream when the cable snaps?
+- **`pfsync0`** binds to a dedicated point-to-point interface (`syncdev vio2`, `172.16.254.0/30`) and emits **`IP Protocol 240`** datagrams (to multicast `224.0.0.240` or unicast `syncpeer 172.16.254.2`).
+- Whenever `fw-master` creates a state (`SYN`), updates TCP sequence numbers beyond compressed thresholds, or closes a state (`FIN`), `pfsync0` bundles compressed state descriptors and ships them across `vio2` within milliseconds. When a rebooted firewall comes back online, `pfsync0` automatically requests a **bulk table snapshot** before allowing `carp` to clear its startup demotion counter!
+- Notice two vital rules in `/etc/pf.conf`:
+  1. Never run unencrypted `pfsync` on a public or user-facing VLAN—an attacker who injects forged `IP proto 240` packets can insert arbitrary firewall pass states! Always isolate `vio2` on a dedicated crossover wire (or inside a `wg0` / `ipsec` tunnel).
+  2. Always mark the `carp` and `pfsync` rules themselves with **`keep state (no-sync)`** so `pfsync` does not waste bandwidth replicating its own state updates!
+
+---
+
+## 3. Clean-Room History & Cryptographic Internals
+
+<UnderTheHood title="How CARP Was Born Clean-Room in OpenBSD Because Cisco Patented HSRP/VRRP — and HMAC-SHA1 Auth" tag="OpenBSD sys/netinet/ip_carp.c">
+Why does OpenBSD have `CARP` (`IP Protocol 112`—the exact same IANA protocol number as `VRRP`!) instead of just shipping an IETF `VRRP` daemon?
+
+In the late 1990s, when the IETF standardized **VRRP (`RFC 2338` / `RFC 3768`)**, Cisco Systems notified the IETF that VRRP infringed Cisco patents covering **HSRP (*Hot Standby Router Protocol*)** unless implementers accepted restrictive patent terms incompatible with BSD/ISC open-source freedom.
+
+Rather than risk legal encumbrance on OpenBSD users, OpenBSD developers (**Ryan McBride**, **Niklas Hallqvist**, **Marco Pfatschbacher**, and **Theo de Raadt**) studied the patent claims and engineered **`CARP`** from scratch in October 2003 (`OpenBSD 3.5`) to be **provably patent-free *and* cryptographically superior** to VRRPv2:
+- Early VRRP either sent passwords **in cleartext** on the LAN or dropped authentication completely in RFC 3768!
+- By contrast, every single `struct carp_header` (`36 bytes`) carries a **64-bit strictly monotonic replay counter (`carp_counter[2]`)** and a **160-bit (`20-byte`) `HMAC-SHA1` cryptographic MAC (`carp_md[20]`)** keyed from your `pass` secret, interface IPv4/IPv6 VIP list, and `vhid`. Even if an adversary captures a legitimate `MASTER` heartbeat on the LAN switch and replays it `10 ms` later, `sc_counter` rejects the replayed frame!
+</UnderTheHood>
+
+---
+
+## 4. Production Multi-OS HA Configurations: OpenBSD vs. Linux
+
+### 4.1 OpenBSD Persistent HA Cluster (`fw-master` & `fw-backup`) + Zero-Packet-Loss Maintenance
+
+In production OpenBSD systems, `/etc/hostname.<if>` files configure `vio0..2`, `carp0..1`, and `pfsync0` cleanly at boot alongside `/etc/sysctl.conf`:
+
+```sh os="OpenBSD (/etc/hostname.* & /etc/pf.conf)" title="Persistent CARP + pfsync configuration on fw-master (OpenBSD)"
+# /etc/sysctl.conf
+net.inet.ip.forwarding=1
+net.inet.carp.preempt=1
+
+# /etc/hostname.vio0  (LAN physical leg; fw-backup uses .1.3)
+inet 10.20.1.2 255.255.255.0 NONE description "LAN-Underlay"
+
+# /etc/hostname.vio1  (WAN physical leg; fw-backup uses .100.3)
+inet 198.51.100.2 255.255.255.0 NONE description "WAN-Underlay"
+
+# /etc/hostname.vio2  (Dedicated /30 pfsync wire; fw-backup uses .254.2)
+inet 172.16.254.1 255.255.255.252 NONE description "HA-State-Sync"
+
+# /etc/hostname.carp0 (LAN VIP; fw-backup uses advskew 100)
+inet 10.20.1.1 255.255.255.0 NONE vhid 10 pass s3cr3tL00mHA carpdev vio0 advskew 10
+
+# /etc/hostname.carp1 (WAN VIP; fw-backup uses advskew 100)
+inet 198.51.100.1 255.255.255.0 NONE vhid 20 pass s3cr3tL00mHA carpdev vio1 advskew 10
+
+# /etc/hostname.pfsync0 (Unicast syncpeer avoids multicast chatter!)
+syncdev vio2 syncpeer 172.16.254.2 up
+```
+
+And here is how senior OpenBSD engineers perform a **zero-downtime kernel upgrade** in the middle of a workday without cutting a single cable—by manually raising `fw-master`'s `carpdemote` counter:
+
+```sh node=node-fw-master title="Graceful daytime failover via carpdemote & live state inspection"
+# Check current CARP group demotion counter & interface roles
+ifconfig -g carp
+# carp: carp demote count 0
+
+# Gracefully hand MASTER over to fw-backup in <50ms BEFORE rebooting fw-master!
+ifconfig -g carp carpdemote 50
+ifconfig carp | grep carp:
+#         carp: BACKUP carpdev vio0 vhid 10 advbase 1 advskew 10
+#         carp: BACKUP carpdev vio1 vhid 20 advbase 1 advskew 10
+
+# Reclaim MASTER cleanly once maintenance finishes:
+ifconfig -g carp -carpdemote 50
+```
+
+### 4.2 Equivalent Linux HA Stack (`keepalived` VRRP + `conntrackd`)
+
+On **Debian / RHEL / Alpine Linux**, the kernel splits these two jobs across two userspace daemons talking to Netlink:
+1. **`keepalived`** speaks IETF **VRRP (`IP Protocol 112`)** to manage virtual IPs and link-tracking groups (`track_interface`).
+2. **`conntrackd`** hooks into `nf_conntrack` via `libnetfilter_conntrack`, replicating state creations/updates over UDP or TCP to the backup node's kernel state table (`conntrackd -c` commits the external cache into active kernel `nf_conntrack` on VRRP promotion!):
+
+```sh os="Linux (/etc/keepalived/keepalived.conf)" title="Equivalent synchronized VRRP + conntrackd failover group on Linux"
+vrrp_sync_group VG_EDGE_FIREWALL {
+    # Equivalent to OpenBSD net.inet.carp.preempt=1 atomic failover!
+    group {
+        VI_LAN
+        VI_WAN
+    }
+    notify_master "/etc/conntrackd/primary-backup.sh primary"
+    notify_backup "/etc/conntrackd/primary-backup.sh backup"
+    notify_fault  "/etc/conntrackd/primary-backup.sh fault"
+}
+
+vrrp_instance VI_LAN {
+    state MASTER
+    interface eth0
+    virtual_router_id 10
+    priority 200          # Backup uses priority 100 (higher wins in VRRP!)
+    advert_int 1
+    use_vmac              # Creates macvlan 00:00:5e:00:01:0a just like CARP!
+    virtual_ipaddress {
+        10.20.1.1/24
+    }
+}
+
+vrrp_instance VI_WAN {
+    state MASTER
+    interface eth1
+    virtual_router_id 20
+    priority 200
+    advert_int 1
+    use_vmac
+    virtual_ipaddress {
+        198.51.100.1/24
+    }
+}
+```
+
+*(Watch out for the classic multi-OS gotcha when switching between BSD and Linux: in **OpenBSD `CARP`**, **lower `advskew` wins** (`10` beats `100` because `advskew` adds delay!); in **Linux/Cisco `VRRP`**, **higher `priority` wins** (`200` beats `100`)!)*
+
+---
+
+## 5. Hands-On Etherloom Chaos Exercise: Cut `fw-master`'s Cable Live!
+
+<EtherloomLabCard labId="lab-04-openbsd-carp-ha" />
+
+### Verify It Yourself on the Wire
+1. **Boot Lab 04 (`04-openbsd-carp-pfsync-ha`)** and configure `lan-client`, `wan-srv`, `fw-master` (`advskew 10`), and `fw-backup` (`advskew 100`) with `carp0`, `carp1`, and `pfsync0`.
+2. **Tap Both Control & Data Wires**:
+   - Open **Live Wireshark** on **`link-pfsync`** (`fw-master:vio2 ── fw-backup:vio2`) with filter `ip.proto == 240`, and start **Record `.pcap`** on **`link-client-lan`**.
+3. **Cut the Cable Mid-Stream**: Start the 10-second `TICK_1..TICK_10` TCP responder on `wan-srv:7000`, connect from `lan-client` (`nc 198.51.100.80 7000`), and right after `TICK_3` prints, click **`link-master-lan`** on the canvas and click **Cut Cable**!
+   - Watch **`sw-lan`'s MAC Table** flip `00:00:5e:00:01:0a` from port `p2` to `p3`, and watch `TICK_5..TICK_10` continue in `lan-client`'s terminal without dropping the connection!
+   - Stop the `.pcap` on `link-client-lan` and verify **`COMPLETE (FIN)`** (zero `RST`s, at most 1–2 brief `RETRANS` frames during the ~1.4s election) in **`tcpflowy`**.
+4. **Break & Diagnose (Prove Why `pfsync` Matters!)**: Reconnect `link-master-lan` so `fw-master` reclaims `MASTER`. Now, on `fw-backup`, disable state replication (`ifconfig pfsync0 down && pfctl -F state`). Start a brand-new `nc 198.51.100.80 7000` stream through `fw-master`, then **cut `link-master-lan` again** after `TICK_2`! Watch the stream freeze dead: even though `CARP` promoted `fw-backup` to `MASTER` in `1.4s`, `fw-backup`'s `pflog0` blocks every mid-stream `ACK` because `pfsync0` never cloned the session state!

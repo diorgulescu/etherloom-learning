@@ -1,0 +1,210 @@
+---
+title: "Ce se întâmplă în secunda în care deschizi MacBook-ul (DORA și rezoluția DNS)"
+subtitle: "Urmărirea fiecărui pachet de la pornirea la rece (0.0.0.0) — secvența DHCP Discover/Offer/Request/Ack, sondele ARP anti-conflict, DNS recursiv vs. autoritativ și propriul server dnsmasq în Etherloom."
+track: "01-foundations"
+chapterOrder: 5
+difficulty: "Beginner"
+estimatedMinutes: 25
+linkedLabId: "01-ethernet-hubs-switches-arp"
+---
+
+import { PacketXRay, UnderTheHood, EtherloomLabCard } from '../../../../components/interactive';
+
+## 1. Trezirea cu amnezie completă în rețea
+
+Deschizi capacul MacBook-ului într-un hotel, într-un aeroport sau într-un birou nou și privești pictograma Wi-Fi: în mai puțin de **400 de milisecunde**, conexiunea se stabilizează și browserul încarcă prima pagină web.
+
+Oprește-te o secundă și privește câtă coregrafie de protocoale s-a desfășurat în acea jumătate de secundă! La milisecunda `0` — exact când legătura radio sau cablul Ethernet a trecut în starea `UP` — laptopul tău suferea de amnezie totală. Cunoștea **un singur detaliu fizic**: propria adresă MAC pe 48 de biți (`52:54:00:10:01:02`). **Nu știa**:
+1. Ce **adresă IPv4** are voie să folosească în acea rețea,
+2. Ce **mască de rețea (`subnet mask`)** îi definește vecinii locali,
+3. Ce **adresă IP are `gateway`-ul implicit** (și ce adresă MAC deține acesta!) pentru ieșirea spre Internet, și nici
+4. Ce **server DNS** poate traduce numele `"etherloom.github.io"` într-o adresă IP rutabilă!
+
+Niciunul dintre mecanismele studiate până acum nu poate porni fără aceste patru informații în RAM. În acest capitol final al Modulului 01 punem cap la cap tot ce ai învățat — difuzarea broadcast Ethernet, învățarea MAC pe switch, ARP și încapsularea IP/UDP — urmărind pachet cu pachet pornirea la rece (`DHCP DORA` → `Sondă ARP DAD` → `ARP Gateway` → `DNS` → `TCP/HTTP`), iar la final ridicăm propriul nostru server **DHCP + DNS** cu `dnsmasq` direct în Etherloom!
+
+---
+
+## 2. Pasul 1: Evadarea din `0.0.0.0` prin secvența DHCP `DORA` (`RFC 2131`)
+
+Cum poate un calculator neconfigurat să trimită un pachet UDP/IPv4 ca să ceară o adresă IP *înainte să dețină măcar o adresă IP*?
+
+Protocolul **DHCP (*Dynamic Host Configuration Protocol*)** rezolvă acest paradox de inițializare folosind două adrese IPv4 speciale împreună cu porturile UDP **`68`** (client) și **`67`** (server), într-un dialog în patru pași memorat universal sub acronimul **`D-O-R-A`** (*Discover, Offer, Request, Acknowledge*):
+
+```text
+  Nod nou (MAC ..:01:02)                           Switch Local                           Server DHCP (10.0.10.2)
+  IP: 0.0.0.0 (Neconfigurat!)                                                             MAC: 52:54:00:10:00:02
+           │                                                                                        │
+           │  1. DHCP DISCOVER • Eth Dst=ff:ff:ff:ff:ff:ff • IP: 0.0.0.0:68 ──▶ 255.255.255.255:67  │
+           │     XID=0x3903f326 • "Există vreun server DHCP disponibil pentru MAC ..:01:02?"        │
+           ├───────────────────────────────────────────────────────────────────────────────────────▶│
+           │  2. DHCP OFFER    • Propunere IP=10.0.10.100 • Opt 1=/24 • Opt 3=.10.1 • Opt 6=.10.2   │
+           │◀───────────────────────────────────────────────────────────────────────────────────────┤
+           │  3. DHCP REQUEST  • Eth Dst=ff:ff:ff:ff:ff:ff • IP: 0.0.0.0:68 ──▶ 255.255.255.255:67  │
+           │     Opt 50 (IP cerut=10.0.10.100) + Opt 54 (Server ID=10.0.10.2)                       │
+           ├───────────────────────────────────────────────────────────────────────────────────────▶│
+           │  4. DHCP ACK      • Alocare confirmată! Opt 51 (Lease=3600s, T1=1800s, T2=3150s)       │
+           │◀───────────────────────────────────────────────────────────────────────────────────────┤
+           │  5. SONDĂ ARP     • Cine are 10.0.10.100? Spune-i lui 0.0.0.0 (Verificare RFC 5227!)   │
+           ├──────────────────────────────────────▶ (0 răspunsuri = adresa 10.0.10.100/24 e liberă!)│
+```
+
+Analizează cu atenție **două întrebări cheie** care fac diferența dintre memorarea mecanică și înțelegerea de inginer:
+
+### 2.1 De ce există patru pachete (`DORA`) în loc de doar două (`Discover → Offer`)?
+
+De ce nu își configurează clientul adresa `10.0.10.100` imediat ce primește `DHCPOFFER` — de ce mai trimite al treilea pachet (`DHCPREQUEST`) tot către adresa de **broadcast `255.255.255.255`** și tot cu `IP Sursă = 0.0.0.0`?
+
+Fiindcă în rețelele de producție există adesea **două servere DHCP redundante** pe același VLAN! Când laptopul strigă `DHCPDISCOVER`, **ambele** servere îi rezervă câte o adresă și răspund cu un `Offer` (`10.0.10.100` de la Serverul A și `10.0.10.205` de la Serverul B). Difuzând `DHCPREQUEST` pe broadcast cu **Opțiunea `54` (`Server Identifier = 10.0.10.2`)** și **Opțiunea `50` (`Requested IP = 10.0.10.100`)**, un singur pachet îndeplinește simultan două roluri:
+1. Îi cere oficial Serverului A să finalizeze alocarea (`DHCPACK`).
+2. Îl anunță politicos pe Serverul B: *„Am ales oferta Serverului A — poți elibera imediat adresa `10.0.10.205` înapoi în plaja ta disponibilă!”*
+
+Verifică poziția câmpurilor `Source IP` și `Destination IP` în `<PacketXRay />` — pe durata pașilor `Discover` și `Request`, sursa este `0.0.0.0` (`00 00 00 00`), iar destinația este adresa de difuzare limitată `255.255.255.255` (`ff ff ff ff`, pe care routerele nu o înaintează niciodată în alte subrețele!):
+
+<PacketXRay protocol="ipv4" defaultField="ipv4_src" />
+
+### 2.2 Interiorul pachetului DHCP: „Magic Cookie” și opțiunile esențiale
+
+Istoric, DHCP a fost construit ca o extensie compatibilă peste protocolul **`BOOTP`** din 1985 (motiv pentru care în Wireshark atât filtrul `dhcp`, cât și filtrul clasic `bootp` afișează pachetele DHCP!). După un antet fix de 236 de octeți care conține adresa MAC a clientului (`chaddr`), adresa oferită (`yiaddr` — *„Your IP Address”*) și un identificator aleator de tranzacție pe 32 de biți (`xid`), urmează cei 4 octeți faimoși **Magic Cookie `63:82:53:63`** (`99.130.83.99` în zecimal) și lista de opțiuni `TLV` (*Type-Length-Value*):
+
+| Cod Opțiune | Nume opțiune | Valoare exemplu | De ce are nevoie sistemul tău de ea |
+| :-: | :--- | :--- | :--- |
+| **`53`** | DHCP Message Type | `1`=Discover, `2`=Offer, `3`=Request, `5`=ACK | Indică etapa exactă din `DORA` (plus `4`=Decline, `7`=Release). |
+| **`1`** | Subnet Mask | `255.255.255.0` (`/24`) | Stabilește ce IP-uri sunt vecini locali (ARP) și ce IP-uri cer rutare prin `gateway`. |
+| **`3`** | Router (`Default Gateway`) | `10.0.10.1` | Instalează automat ruta implicită `default via 10.0.10.1` în tabela de rutare! |
+| **`6`** | Domain Name Server | `10.0.10.2, 1.1.1.1` | Configurează serverele DNS în `/etc/resolv.conf` (sau `scutil --dns` pe macOS). |
+| **`51`** | IP Address Lease Time | `3600` secunde (`1` oră) | La pragul **`T1` (`50%` = `30m`)**, clientul reînnoiește chiria direct prin **unicast**, fără broadcast! |
+
+### 2.3 Verificarea de siguranță înaintea activării: sonda ARP anti-conflict (`RFC 5227`)
+
+Chiar și după primirea confirmării `DHCPACK`, un sistem de operare corect (macOS, Linux, BSD, Windows) **nu** activează orbește adresa `10.0.10.100`! Ce s-ar întâmpla dacă un coleg ar fi setat deja manual `10.0.10.100` pe o imprimantă?
+
+Clientul emite mai întâi 1–3 **sonde ARP (`ARP Probes`)** având `SPA = 0.0.0.0` și `TPA = 10.0.10.100`. Dacă imprimanta răspunde, clientul trimite imediat serverului un mesaj **`DHCPDECLINE` (Opțiunea `53 = 4`)** pentru a marca adresa ca ocupată și reia procesul `DORA`! Dacă pe fir este liniște, sistemul își atașează adresa `10.0.10.100/24`, trimite un Gratuitous ARP și rezolvă imediat prin ARP adresa MAC a noului său **`gateway` implicit (`10.0.10.1`)**.
+
+---
+
+## 3. Pasul 2: Traducerea numelor în adrese IP prin DNS (`RFC 1035`)
+
+Acum laptopul tău are adresa `10.0.10.100/24`, cunoaște MAC-ul `gateway`-ului (`10.0.10.1`) și știe adresa serverului DNS (`10.0.10.2` sau `1.1.1.1`). Tastezi `curl http://openbsd.org` și apeși `Enter`.
+
+### 3.1 Resolver local (`Stub`) vs. Resolver recursiv vs. Ierarhia autoritativă
+
+Mulți începători își imaginează „un singur server DNS central”. În realitate, **DNS (*Domain Name System*)** este o bază de date ierarhică distribuită global, citită **de la dreapta la stânga** — observă punctul invizibil al rădăcinii de la finalul numelui `www.openbsd.org.`!
+
+```text
+  Laptopul tău               Resolver Recursiv            1. Server Root "."       2. Server TLD ".org."    3. NS "openbsd.org."
+  (Stub Resolver)            (10.0.10.2 / ISP)            (a.root-servers.net)     (a0.org.afilias-nst)      (ns.openbsd.org)
+       │                             │                              │                        │                       │
+       │  Cerere UDP/53 (RD=1):      │                              │                        │                       │
+       │  "Ce IP A are openbsd.org?" │ [Nu e în cache! Parcurge:]   │                        │                       │
+       ├────────────────────────────▶├──── 1. Întreabă Root (.) ───▶│                        │                       │
+       │                             │◀─── Trimitere: întreabă .org ┤                        │                       │
+       │                             ├──── 2. Întreabă TLD .org ────────────────────────────▶│                       │
+       │                             │◀─── Trimitere: întreabă ns.openbsd.org ───────────────┤                       │
+       │                             ├──── 3. Întreabă serverul autoritativ ────────────────────────────────────────▶│
+       │                             │◀─── Răspuns autoritativ: A = 199.185.178.80 (TTL = 86400s) ───────────────────┤
+       │  Răspuns UDP/53 (RA=1):     │ [Salvează în cache 86400s!]  │                        │                       │
+       │  199.185.178.80             │                              │                        │                       │
+       │◀────────────────────────────┤                              │                        │                       │
+```
+
+1. **Stub Resolver (sistemul tău de operare)**: Funcția `getaddrinfo()` verifică mai întâi `/etc/hosts` și cache-ul local, apoi trimite un singur pachet **`UDP` pe portul `53`** cu fanionul **`RD = 1` (*Recursion Desired*)** către serverul DNS primit prin DHCP: *„Parcurge tu toată ierarhia și adu-mi rezultatul final.”*
+2. **Resolverul recursiv (`dnsmasq` / Unbound / `1.1.1.1`)**: Dacă răspunsul se află deja în memoria cache (în limita `TTL`-ului înregistrării DNS), răspunde în sub o milisecundă! Dacă lipsește din cache, execută **interogări iterative** (`RD = 0`) pe trei trepte:
+   - **Serverele Rădăcină (`Root .` — 13 clustere logice `a..m.root-servers.net` distribuite prin BGP Anycast)**: Răspund cu o trimitere (`NS referral`) către registrul domeniului `.org.`.
+   - **Serverele `TLD` (*Top-Level Domain*: `.org.`, `.ro.`, `.com.`)**: Răspund cu trimiterea `NS` către serverele de nume ale organizației (`ns.openbsd.org`).
+   - **Serverul autoritativ (`Authoritative Name Server`)**: Deține zona oficială și returnează înregistrarea **`A`** (IPv4 pe 32 biți), **`AAAA`** (IPv6 pe 128 biți), **`CNAME`** (alias), **`MX`** (mail) sau **`TXT`**!
+
+<UnderTheHood title="De ce folosește DNS implicit UDP pe portul 53 — și când comută automat pe TCP portul 53" tag="RFC 1035 & EDNS0">
+De ce a fost proiectat DNS peste **UDP (`portul 53`)** și nu peste TCP? Pentru latență minimă și zero stare pe server! O interogare DNS pe UDP necesită **exact `2` pachete** (`1` cerere, `1` răspuns = `1 × RTT`), fără `three-way handshake` și fără mii de conexiuni rămase în `TIME_WAIT` pe serverele rădăcină.
+
+Totuși, RFC 1035 limita răspunsurile UDP la **`512` octeți** (extinși azi la `1.232`–`4.096` octeți prin **EDNS0**, RFC 6891). Ori de câte ori un răspuns — de exemplu o semnătură criptografică **DNSSEC** voluminoasă — depășește limita sigură pe UDP, serverul setează bitul **`TC = 1` (*Truncated*)** în antetul DNS. Văzând `TC = 1`, sistemul tău deschide automat o conexiune **TCP pe portul `53`** pentru a descărca răspunsul complet!
+</UnderTheHood>
+
+<UnderTheHood title="Appliance-urile Zero-VM din Etherloom vs. rularea unui daemon real dnsmasq / dhcpd" tag="Ecosistemul Etherloom">
+În Etherloom ai la dispoziție **două metode complementare** pentru a testa DHCP și DNS:
+1. **Echipamente integrate fără VM (`dhcp_appliance.rs` și `nat_gateway.rs`)**: Poți trage direct pe canvas nodul **Dual-Stack DHCPv4/v6 Server** sau **Host NAT Gateway** — scrise în Rust în interiorul `PacketFabric`, capabile să răspundă la DHCPv4 `DORA`, IPv6 `SLAAC` (`RDNSS`), DHCPv6 și interogări DNS pe `:53` consumând **`0 MB` de RAM suplimentar**!
+2. **Servere reale în mașini virtuale (`dnsmasq` pe Linux, `dhcpd` + `unbound` pe OpenBSD)**: Pornești un nod Alpine sau OpenBSD de `256 MB` și configurezi manual propriul serviciu DHCP+DNS pentru control total asupra opțiunilor și zonelor locale!
+</UnderTheHood>
+
+---
+
+## 4. Exemple CLI multi-OS: inspectarea pachetului DHCP pe macOS, `dig +trace` și `dnsmasq`
+
+### 4.1 Afișarea ultimului pachet `DHCPACK` primit direct pe MacBook!
+
+Puțini utilizatori știu că macOS include o comandă nativă care afișează **exact ultimul pachet `DHCPACK`** primit pe interfața `en0`, cu toate opțiunile decodificate:
+
+```zsh os="macOS Host" title="Afișează pachetul DHCPACK și resolverele DNS active pe macOS"
+ipconfig getpacket en0
+scutil --dns | head -n 20
+```
+
+```text
+op = BOOTREPLY
+yiaddr = 192.168.1.42
+siaddr = 192.168.1.1
+chaddr = a6:83:e7:41:09:c2
+options:
+Options count is 7
+dhcp_message_type (uint8): ACK 0x5
+server_identifier (ip): 192.168.1.1
+lease_time (uint32): 0xe10
+subnet_mask (ip): 255.255.255.0
+router (ip_mult): {192.168.1.1}
+domain_name_server (ip_mult): {1.1.1.1, 9.9.9.9}
+```
+
+### 4.2 Urmărirea live a arborelui global DNS (`dig +trace`)
+
+Pe macOS, Debian sau Alpine (`apk add bind-tools`), comanda `dig +trace` ocolește cache-ul furnizorului tău și coboară treaptă cu treaptă de la rădăcina `.` până la serverul autoritativ:
+
+```zsh os="macOS / Linux" title="Parcurge ierarhia globală DNS de la Root (.) până la înregistrarea A finală"
+dig +trace +nodnssec openbsd.org A
+```
+
+### 4.3 Construirea unui server local `DHCP + DNS` cu `dnsmasq` în Etherloom
+
+În **Laboratorul 01** (după mutarea nodurilor pe switch-ul `sw-1`), poți transforma în zece secunde nodul `h1` (`10.0.1.1/24`) într-un server complet DHCP și DNS autoritativ pentru `h2` și `h3`:
+
+```sh node=node-h1 title="Pornește un server DHCP + DNS local (portal.lab) pe Alpine h1"
+ip addr flush dev eth0 && ip addr add 10.0.1.1/24 dev eth0 && ip link set eth0 up
+apk add --no-cache dnsmasq
+
+# Rulăm dnsmasq în prim-plan (--no-daemon) afișând fiecare pas DORA și fiecare cerere DNS!
+dnsmasq --no-daemon --interface=eth0 --bind-interfaces \
+  --dhcp-range=10.0.1.100,10.0.1.150,255.255.255.0,1h \
+  --dhcp-option=3,10.0.1.1 \
+  --dhcp-option=6,10.0.1.1 \
+  --address=/portal.lab/10.0.1.1 \
+  --log-dhcp --log-queries
+```
+
+Apoi pe nodul **`h2`**, șterge orice IP static, cere o adresă de la zero cu `udhcpc` și rezolvă numele `portal.lab`:
+
+```sh node=node-h2 title="Declanșează secvența completă DORA + rezoluția DNS de pe nodul h2"
+ip addr flush dev eth0 && ip link set eth0 up
+udhcpc -i eth0 -n -q
+cat /etc/resolv.conf
+nslookup portal.lab 10.0.1.1
+ping -c 1 portal.lab
+```
+
+---
+
+## 5. Exercițiu practic pe fir în Etherloom: captura cronologică a pornirii la rece
+
+Deschide **Laboratorul 01** (conectat la `sw-1` sau adăugând direct de pe paleta din stânga echipamentul **Dual-Stack DHCPv4/v6 Server** în portul `p4` al lui `sw-1`!) pentru a surprinde întreaga secvență:
+
+<EtherloomLabCard labId="01-ethernet-hubs-switches-arp" />
+
+### Verifică singur pe fir
+
+1. **Pornește serverul**: Rulează `dnsmasq` pe `h1` (`10.0.1.1/24`) conform comenzii de mai sus — sau atașează nodul nativ **`DHCPv4/v6 Server`** din Etherloom la `sw-1`.
+2. **Atașează Wireshark pe firul lui `h2` înainte de alocarea IP**: Deschide **Live Wireshark** pe cablul lui `h2` cu filtrul de afișare:
+   `bootp || arp || dns || icmp`
+3. **Execută pornirea la rece pe `h2`**: Golește `eth0`, rulează `udhcpc -i eth0` și apoi `ping -c 1 portal.lab`. Urmărește în Wireshark ordinea exactă a pachetelor:
+   - **Pachetele 1–4 (`bootp`)**: `DHCP Discover` (`0.0.0.0 → 255.255.255.255`) → `DHCP Offer` → `DHCP Request` → `DHCP ACK`! Deschide secțiunea DHCP în Wireshark și verifică secvența Magic Cookie `63:82:53:63` și opțiunile `1`, `3`, `6`, `51`, `53` și `54`.
+   - **Pachetul 5 (`arp`)**: Sonda ARP care verifică absența unui conflict de adresă IP!
+   - **Pachetele 6–7 (`dns`)**: Cererea `UDP/53` `Standard query A portal.lab` și răspunsul `10.0.1.1` împerecheate prin Transaction ID!
+   - **Pachetele 8–11 (`arp` + `icmp`)**: Rezoluția ARP pentru `10.0.1.1`, urmată de `ICMP Echo Request/Reply`!
+
+Felicitări — ai finalizat **Modulul 01 (`Principii fundamentale`)**! Nimic din ceea ce se întâmplă între ridicarea capacului laptopului și trimiterea primului pachet în rețea nu mai este o cutie neagră. În **Modulul 02 (`Ingineria fundamentală a rețelelor`)**, trecem la aritmetica vizuală CIDR, rutare între subrețele multiple, trunk-uri VLAN `802.1Q`, NAT cu stare și disecția avansată a fluxurilor TCP în `tcpflowy`.

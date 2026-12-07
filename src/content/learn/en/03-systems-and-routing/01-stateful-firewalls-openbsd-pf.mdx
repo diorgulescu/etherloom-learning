@@ -1,0 +1,272 @@
+---
+title: "Philosophy & Practice of Stateful Packet Filtering (OpenBSD pf & nftables)"
+subtitle: "Why stateless ACLs fail on real networks, how kernel state tables track TCP sequence windows and UDP/ICMP flows, last-match-wins in OpenBSD pf vs. Linux nftables hooks, and block drop vs. block return in tcpflowy."
+track: "03-systems-and-routing"
+chapterOrder: 1
+difficulty: "Intermediate"
+estimatedMinutes: 30
+linkedLabId: "03-openbsd-pf-stateful-nat"
+---
+
+import { PacketXRay, UnderTheHood, AttackDefenseSplit, EtherloomLabCard } from '../../../../components/interactive';
+
+## 1. The Stateless Bouncer's Dilemma
+
+Imagine you are hired to guard the front door of an engineering office (`192.168.10.0/24`) connected to the public Internet (`203.0.113.0/24`). Management hands you a simple policy: *"Employees inside may browse any HTTPS website on the Internet, but strangers on the Internet must never initiate connections into our LAN."*
+
+If your router only has a **stateless packet filter**—the kind of memoryless Access Control List (`ACL`) built into early 1990s routers, which inspects every packet in complete isolation without remembering anything that happened five milliseconds ago—you immediately hit a wall:
+
+1. When `lan-host` (`192.168.10.10`, ephemeral port `54112`) connects to `wan-srv` (`203.0.113.80`, port `443`), your outbound rule permits `192.168.10.0/24 → any port 443`.
+2. Half a millisecond later, `wan-srv` replies from **`203.0.113.80:443 → 192.168.10.10:54112`**. Because a stateless filter has amnesia, it has no idea that `lan-host` asked for this packet!
+3. Desperate to let web replies back in, 1990s administrators wrote rules like *"Permit any inbound TCP packet from source port `443` (or carrying the `ACK` flag) to destination ports `1024–65535`."*
+4. Within hours, attackers realized that if they simply bound their own scanner's **source port to `443`** (`nmap -g 443`) or stamped the **`ACK` bit** onto raw probes (`nmap -sA`), the stateless ACL waved them straight past the perimeter onto every high port in the company!
+
+A **stateful packet filter**—pioneered in UNIX production engineering by **OpenBSD's `pf` (*Packet Filter*)** and implemented in modern Linux via **`nftables` (`nf_conntrack`)** and NetBSD via **`npf`**—solves this permanently by giving the kernel a high-speed, cryptographically disciplined memory:
+
+- Your ruleset is consulted **only once per connection**: on the very first connection-opening packet (a pure TCP `SYN` matching `flags S/SA`).
+- If a `pass` rule approves that `SYN`, the kernel inserts a **state entry** into an in-memory lookup structure recording the 5-tuple, direction, NAT translation (if any), and the **exact 32-bit TCP sequence and receive-window bounds** of both peers.
+- Every subsequent packet of that conversation (`SYN,ACK`, `PSH,ACK`, `FIN`, retransmissions, and even legitimate **ICMP error messages** quoting that flow!) hits the **state table first**—bypassing the 200-line ruleset in nanoseconds—until the connection closes cleanly or ages out!
+
+### What You Will Prove on the Wire
+- Why `flags S/SA` is enabled implicitly on every OpenBSD `pf` `pass` rule, and how state tracking handles **TCP sequence windows**, **"stateless" UDP conversations**, and **related ICMP errors**.
+- How OpenBSD `pf`'s **last-matching-rule-wins** model (plus `quick`, macros, dynamic interface parentheses `($wan_if)`, and runtime `table <bruteforce>`) compares side by side with **Linux `nftables`** netfilter hooks.
+- The exact wire-level difference between **`block drop`** (silent blackhole → `SYN_TIMEOUT`) and **`block return`** (`TCP RST, ACK` / `ICMP Port Unreachable` → instant `RESET`) inside **`tcpflowy`**.
+- How to read live binary firewall telemetry in real time with `tcpdump -nettti pflog0` and `pfctl -ss`.
+
+---
+
+## 2. Inside the State Machine: TCP Windows, UDP Timers & Related ICMP
+
+### 2.1 Strict `flags S/SA` & Sequence-Window Enforcement
+
+How does a stateful firewall avoid being tricked by forged mid-stream packets? Click **`TCP Control Flags`** (`tcp_flags`) and **`Sequence Number`** (`tcp_seq`) in `<PacketXRay />` below:
+
+<PacketXRay protocol="tcp" defaultField="tcp_flags" />
+
+In OpenBSD `pf`, writing a simple rule like `pass in on $lan_if proto tcp from ($lan_if:network) to any` implicitly expands to **`flags S/SA keep state`**:
+- The mask notation **`S/SA`** means *"inspect **only** the `SYN` (`S`) and `ACK` (`A`) bits; require `SYN = 1` and `ACK = 0`"* (leaving `ECE`/`CWR` congestion-notification bits free to negotiate cleanly!).
+- An unsolicited `SYN,ACK`, bare `ACK`, `FIN`, or `Xmas` (`FIN+PSH+URG`) packet arriving without an existing state entry fails `S/SA`, fails the state lookup, and is dropped cold.
+- Even better: unlike naive "connection trackers" that only check the 4-tuple `(SrcIP, SrcPort, DstIP, DstPort)`, OpenBSD `pf` and Linux `nf_conntrack` (with `nf_conntrack_tcp_be_liberal = 0`) track **both peers' 32-bit `SEQ`, `ACK`, and scaled `Window` (`rwnd × 2^WS`)** on every single packet! If an off-path attacker guesses your IP and port and blasts forged `TCP RST` packets with random `SEQ` numbers to kill your BGP or SSH session, `pf` checks `SEQ` against the live receive window, sees it is out-of-window, increments its `bad-offset` counter (`pfctl -si`), and drops the spoofed `RST` before it ever reaches the socket!
+
+<AttackDefenseSplit
+  title="Out-of-State ACK/FIN Probes vs. Strict Stateful Flag Enforcement (flags S/SA)"
+  vectorTag="Firewall Design"
+  attackTitle="Stateless ACL Bypass (nmap -sA / -g 443)"
+  defenseTitle="Stateful S/SA + Sequence-Window Tracking"
+>
+  <div slot="attack">
+    <p class="mb-2">Against a legacy stateless router ACL that blindly allows inbound packets with the <code>ACK</code> bit set or source port <code>443</code>:</p>
+    <ul class="list-disc pl-5 space-y-1.5">
+      <li>Attacker crafts a raw TCP segment with <code>Flags = ACK (0x10)</code>, <code>SrcPort = 443</code>, <code>DstPort = 5432</code> (PostgreSQL).</li>
+      <li>The stateless ACL sees <code>ACK == 1</code>, assumes it belongs to an employee's web download, and forwards it into the internal LAN!</li>
+      <li>The internal server replies with <code>TCP RST</code>, proving to the attacker that host <code>192.168.10.10</code> is alive and reachable behind the router.</li>
+    </ul>
+  </div>
+  <div slot="defense">
+    <p class="mb-2">Against OpenBSD <code>pf</code> (implicit <code>flags S/SA keep state</code>) or Linux <code>nftables</code> (<code>ct state established,related</code>):</p>
+    <ul class="list-disc pl-5 space-y-1.5">
+      <li><strong>Step 1 (State Lookup):</strong> Kernel hashes <code>(AttackerIP:443 ↔ 192.168.10.10:5432, proto 6)</code> against the active state tree—<strong>0 matches</strong>.</li>
+      <li><strong>Step 2 (Ruleset Evaluation):</strong> Because <code>Flags = 0x10 (ACK)</code> fails <code>flags S/SA</code> (<code>SYN</code> is not set!), no <code>pass</code> rule can create a new state.</li>
+      <li><strong>Result:</strong> Dropped at ingress on <code>vio1</code> and logged on <code>pflog0</code>; zero packets ever touch the internal wire!</li>
+    </ul>
+  </div>
+</AttackDefenseSplit>
+
+### 2.2 How Does a "Stateful" Firewall Track Stateless UDP and ICMP?
+
+Beginners often ask a great question: *"UDP has no `SYN` handshake or `FIN` teardown—how can a firewall track UDP 'state'?!"*
+
+Both `pf` and `nftables` synthesize **virtual timer-driven pseudo-states** keyed on the 5-tuple:
+1. **UDP Pseudo-Sessions**: When `lan-host` (`192.168.10.10:51902`) sends a DNS query (`UDP`) to `9.9.9.9:53`, `pf` creates a state `192.168.10.10:51902 -> 9.9.9.9:53 SINGLE:NO_TRAFFIC` with a short `udp.first` timer (`60s` default). The instant `9.9.9.9:53` replies to `:51902`, the state transitions to `MULTIPLE:MULTIPLE` (`60s` sliding idle timeout; or `udp.single = 30s` once unidirectional). Any UDP packet from *any other* IP or port is rejected!
+2. **ICMP Echo (`ping`)**: Keyed using the 16-bit **ICMP `Identifier` (`id`)** field! Outbound `Echo Request (Type 8, id=0x4a12)` permits *only* a matching inbound `Echo Reply (Type 0, id=0x4a12)` before `icmp.first` (`20s`) expires.
+3. **Related ICMP Errors (`Path MTU Discovery` & `traceroute`)**: What happens when your outbound TCP segment (`203.0.113.1:61042 → 198.51.100.80:443`, `DF=1`) hits an intermediate router (`198.51.100.254`) with a smaller `1420`-byte tunnel MTU? That router sends back **ICMP Type 3 Code 4 (`Fragmentation Needed`)** from *its own IP* (`198.51.100.254`), which you never talked to! Because RFC 792 requires every ICMP error to embed the **original offending IP header + first 8 bytes of the L4 header** inside its payload, `pf` and `nf_conntrack` (`ct state related`) parse that *inner* quoted TCP header, verify that `203.0.113.1:61042 → 198.51.100.80:443` is an active TCP state (and even check the quoted TCP `SEQ` number!), translate the inner + outer IPs if NAT is active, and deliver the PMTUD signal safely to `lan-host`!
+
+### 2.3 Evaluation Models: OpenBSD `pf` vs. Linux `nftables`
+
+Before writing production rules, burn this crucial architectural difference into muscle memory:
+
+```text
+  OPENBSD pf (/etc/pf.conf)                      LINUX nftables (/etc/nftables.conf)
+  ─────────────────────────                      ───────────────────────────────────
+  1. State table lookup runs FIRST!              1. Netfilter Hooks (prerouting → input /
+     (Hit? Pass immediately in O(log N)!)           forward → output → postrouting)
+  2. Miss? Evaluate rules TOP → BOTTOM:          2. Inside a chain, rules run TOP → BOTTOM,
+     • LAST MATCHING RULE WINS!                     and FIRST TERMINAL VERDICT WINS!
+     • Keyword `quick` short-circuits            3. Therefore line 1 of `forward` / `input`
+       immediately (first-match escape hatch).      MUST explicitly say:
+     • Start with `block log all` at top,           `ct state established,related accept`!
+       then carve specific `pass` rules below!
+```
+
+Why did OpenBSD's designers choose **last-matching-rule-wins** for `pf`? Because network security policies naturally move from **general to specific**:
+1. Line 1 sets the global posture: `block log all` (*deny everything*).
+2. Line 2 passes your general internal subnet: `pass in on $lan_if from 192.168.10.0/24 to any`.
+3. Line 3 restricts one untrusted IoT printer inside that subnet: `block in on $lan_if from 192.168.10.250 to any`. Because line 3 comes *later* and matches `.10.250`, it cleanly overrides line 2! Meanwhile, emergency perimeter drops—like `antispoof quick for $wan_if` or `block in quick from <bruteforce>`—use **`quick`** at the very top so hostile packets abort ruleset evaluation on line 1 without wasting a single extra CPU cycle.
+
+### 2.4 `block drop` vs. `block return` — What `tcpflowy` Sees on the Wire
+
+When a firewall decides to block a packet, it has two fundamentally different ways to say *"No"*:
+
+| Policy | Wire Behavior on Blocked `TCP SYN` / `UDP` | What the Sender / `tcpflowy` Experiences | Where Engineers Deploy It |
+| :--- | :--- | :--- | :--- |
+| **`block drop`** *(OpenBSD default)* | **Total radio silence** (`0` packets sent back). | Sender's kernel waits `1s`, retransmits `SYN`, waits `2s`, `4s`… (`SYN_TIMEOUT` after `30–75s`). Slows port scanners down `100×` and leaks zero reflection traffic! | **Untrusted WAN edges** (`vio1` facing the Internet). |
+| **`block return`** | Immediately transmits **`TCP RST, ACK`** (for TCP) or **`ICMP Destination/Port Unreachable`** (for UDP). | **`RESET (RST)`** (`Connection refused`) in `< 1 ms`! | **Internal LAN / DMZ interfaces** (`vio0`) so misconfigured microservices fail immediately instead of hanging threads on 60-second connect timeouts! |
+
+*(Pro tip: in OpenBSD `pf`, you get the best of both worlds simultaneously—set global `set block-policy drop` for the WAN, and write `block return in on $lan_if` on internal interfaces!)*
+
+---
+
+## 3. Kernel Internals: State Trees, Hash Buckets & `pflog0`
+
+<UnderTheHood title="OpenBSD pf Red-Black State Trees (pf_state_key) vs. Linux nf_conntrack RCU Hash Buckets" tag="OpenBSD sys/net/pf.c & Linux nf_conntrack">
+Why can a modest OpenBSD or Linux VM sustain hundreds of thousands of stateful firewall lookups per second without breaking a sweat—and how do they defend against algorithmic complexity attacks?
+
+1. **OpenBSD `sys/net/pf.c` (`struct pf_state` & Dual `pf_state_key`)**:
+   - OpenBSD stores state keys inside balanced **Red-Black Trees (`RB_TREE`)** rather than plain un-keyed hash tables. Even if an adversary crafts thousands of connections designed to collide on a naive hash function, Red-Black tree lookup is strictly bounded to worst-case **`O(log₂ N)`** (`~17` pointer comparisons for `100,000` active states!).
+   - Whenever NAT is active, a single `struct pf_state` attaches **two** `pf_state_key` nodes (`SK_WIRE` = pre-NAT tuple on the external wire; `SK_STACK` = post-NAT internal tuple). Thus, inbound WAN reply packets find both their firewall permission *and* their reverse-NAT destination in a **single** tree lookup!
+2. **Linux `net/netfilter/nf_conntrack_core.c`**:
+   - Linux stores `struct nf_conn` dual-direction tuples (`IP_CT_DIR_ORIGINAL` and `IP_CT_DIR_REPLY`) inside a lockless **RCU (*Read-Copy-Update*) hash table** hashed via **SipHash-2-4** with a secret random kernel boot seed—giving `O(1)` average lookups on multi-core CPUs while resisting hash-flooding attacks.
+3. **Zero-Text-Formatting Telemetry (`pflog0`)**:
+   - Formatting `syslog` ASCII strings inside an interrupt handler during a `SYN` flood can Bring a router to its knees! Instead, OpenBSD's `log` keyword copies the packet header plus a compact binary `struct pfloghdr` (rule number, action `block`/`pass`, direction `in`/`out`, interface `vio1`) straight onto the **`pflog0` BPF pseudo-device**, where `pflogd` or `tcpdump -nettti pflog0` decodes it safely in userspace!
+</UnderTheHood>
+
+---
+
+## 4. Production Multi-OS Configurations & Live Telemetry
+
+### 4.1 OpenBSD `/etc/pf.conf` + `pfctl` & `pflog0` Inspection
+
+Here is a battle-tested edge ruleset for `pf-gw` (`vio0` LAN `192.168.10.1/24`, `vio1` WAN `203.0.113.1/24`) combining **dynamic interface parentheses**, **runtime tables** (`<bruteforce>`), **SSH rate-limiting**, **NAT**, and **per-side block policies**:
+
+```sh os="OpenBSD pf (/etc/pf.conf)" title="Production stateful firewall + anti-bruteforce table on OpenBSD"
+lan_if = "vio0"
+wan_if = "vio1"
+web_dmz = "192.168.10.10"
+
+# Runtime hash/radix table in kernel RAM (modifiable live via pfctl -t without reload!)
+table <bruteforce> persist
+table <rfc1918> const { 10/8, 172.16/12, 192.168/16 }
+
+set skip on lo
+set block-policy drop
+set loginterface $wan_if
+
+# Normalize fragmented packets & randomize IPv4 IDs
+match in all scrub (no-df random-id max-mss 1460)
+
+# Outbound Masquerading NAT
+match out on $wan_if inet from ($lan_if:network) to any nat-to ($wan_if:0)
+
+# 1. Default-deny baseline (WAN drops silently; LAN returns fast RST/ICMP!)
+block log all
+block return in on $lan_if all
+
+# 2. Immediate short-circuit perimeter hygiene (`quick` aborts further evaluation)
+antispoof quick for { $lan_if, $wan_if }
+block in quick on $wan_if from { <bruteforce>, <rfc1918> } to any
+
+# 3. Rate-limited SSH to gateway: >10 SYNs in 10s banishes source IP & flushes states!
+pass in on $wan_if inet proto tcp from any to ($wan_if) port 22 \
+    flags S/SA keep state \
+    (max-src-conn 15, max-src-conn-rate 10/10, overload <bruteforce> flush global)
+
+# 4. Port-forward WAN :8080 -> internal app :8080
+pass in on $wan_if inet proto tcp from any to ($wan_if) port 8080 rdr-to $web_dmz port 8080
+pass out on $lan_if inet proto tcp from any to $web_dmz port 8080
+
+# 5. Allow LAN outbound TCP/UDP/ICMP statefully
+pass in on $lan_if inet proto { tcp, udp, icmp } from ($lan_if:network) to any
+pass out on $wan_if inet proto { tcp, udp, icmp } from ($wan_if) to any
+```
+
+Validate syntax (`-nf`), load (`-f`), inspect per-rule packet/byte hit counters (`-vvsr`), and watch blocked packets live on **`pflog0`**:
+
+```sh node=node-pf-gw title="Syntax-check, inspect rule counters, and read live pflog0 telemetry"
+pfctl -nf /etc/pf.conf && pfctl -f /etc/pf.conf
+
+# Show active states & per-rule packet/byte/state counters
+pfctl -ss
+pfctl -vvsr | head -n 14
+
+# Watch blocked packets live with rule numbers, action, and interface!
+tcpdump -n -e -ttt -i pflog0
+# 00:00:00.000000 rule 0/0(match): block in on vio1: 203.0.113.80.49812 > 203.0.113.1.9999: Flags [S], seq 289104411, win 64240
+
+# Manage the <bruteforce> table at runtime without touching /etc/pf.conf:
+pfctl -t bruteforce -T show
+pfctl -t bruteforce -T delete 203.0.113.99
+```
+
+### 4.2 Equivalent Linux `/etc/nftables.conf` (Debian / Alpine)
+
+Compare the exact same stateful posture in modern **Linux `nftables`** (which replaced legacy `iptables`, `ip6tables`, `arptables`, and `ebtables` behind a single atomic netlink VM):
+
+```sh os="Linux nftables (/etc/nftables.conf)" title="Equivalent stateful firewall + dynamic meter set in Linux nftables"
+#!/usr/sbin/nft -f
+flush ruleset
+
+define LAN_IF = eth0
+define WAN_IF = eth1
+define LAN_NET = 192.168.10.0/24
+define WEB_DMZ = 192.168.10.10
+
+table inet filter {
+    set bruteforce {
+        type ipv4_addr
+        flags dynamic, timeout
+        timeout 1h
+    }
+
+    chain input {
+        type filter hook input priority filter; policy drop;
+
+        iifname "lo" accept
+        ct state vmap { established : accept, related : accept, invalid : drop }
+        ip saddr @bruteforce drop
+
+        # Rate-limited SSH (banish >10 SYNs/10s into @bruteforce)
+        iifname $WAN_IF tcp dport 22 ct state new \
+            add @bruteforce { ip saddr limit rate over 10/minute burst 10 packets } drop
+        iifname $WAN_IF tcp dport 22 ct state new accept
+
+        # Fast polite rejection for internal LAN clients
+        iifname $LAN_IF reject with icmpx type admin-prohibited
+    }
+
+    chain forward {
+        type filter hook forward priority filter; policy drop;
+
+        ct state vmap { established : accept, related : accept, invalid : drop }
+        iifname $LAN_IF oifname $WAN_IF ip saddr $LAN_NET accept
+        iifname $WAN_IF oifname $LAN_IF ip daddr $WEB_DMZ tcp dport 8080 ct state new accept
+    }
+}
+
+table ip nat {
+    chain prerouting {
+        type nat hook prerouting priority dstnat;
+        iifname $WAN_IF tcp dport 8080 dnat to $WEB_DMZ:8080
+    }
+    chain postrouting {
+        type nat hook postrouting priority srcnat;
+        oifname $WAN_IF ip saddr $LAN_NET masquerade
+    }
+}
+```
+
+*(On **NetBSD**, the native stateful engine **`npf` (`/etc/npf.conf`)** blends OpenBSD `pf`'s readable grammar with multiprocessor `stateful` groups: `group "external" on $wan_if { pass stateful out final all; pass stateful in final family inet4 proto tcp to $wan_if port ssh; }` inspected via `npfctl show` and `npfctl stats`!)*
+
+---
+
+## 5. Hands-On Etherloom Wire Exercise: `block return` vs. `block drop`
+
+<EtherloomLabCard labId="lab-03-openbsd-pf-nat" />
+
+### Verify It Yourself on the Wire
+1. **Launch Lab 03 (`03-openbsd-pf-stateful-nat`)** and configure `lan-host`, `pf-gw`, and `wan-srv` through Step 2 (`set block-policy return` + `block log all`).
+2. **Start Recording `.pcap`** on **`link-pf-wan`** (`pf-gw:vio1 ── wan-srv:eth0`), and in `pf-gw`'s console run `tcpdump -nettti pflog0`.
+3. **Test `block return`**: From `wan-srv`, probe blocked port `:9999` (`nc -zv -w 2 203.0.113.1 9999`). Notice `nc` fails **instantly** with `Connection refused`, while `pflog0` prints `rule 0/0(match): block in on vio1`!
+4. **Break & Compare (`block drop`)**: On `pf-gw`, change `set block-policy return` to **`set block-policy drop`**, reload with `pfctl -f /etc/pf.conf`, and run `nc -zv -w 3 203.0.113.1 9999` again from `wan-srv`. Notice `nc` now hangs for the full `3` seconds before printing `Operation timed out`!
+5. **Dissect Both Attempts Side by Side in `tcpflowy`**: Stop the capture on **`link-pf-wan`** and open **`tcpflowy`**:
+   - Attempt `#1` (`block return`) shows `SYN` answered in `< 0.3 ms` by **`[RST, ACK]`** (`State: RESET`).
+   - Attempt `#2` (`block drop`) shows `SYN` followed by **`[RETRANS] SYN`** at `+1.0s` and `+3.0s` with **zero replies** from `pf-gw` (`State: SYN_TIMEOUT`)!

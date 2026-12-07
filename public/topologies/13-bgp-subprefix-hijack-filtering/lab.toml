@@ -1,0 +1,193 @@
+# Etherloom Guided Academy Lab Manifest (GPL-3.0-or-later)
+schema_version = 1
+id = "13-bgp-subprefix-hijack-filtering"
+number = 13
+title = "BGP Route Origin Validation (RPKI roa-set) & MANRS Prefix Filtering"
+subtitle = "Understand Longest-Prefix Match (/24 vs /23) precedence in eBGP and secure transit routers with MANRS prefix sets and RFC 6811 RPKI roa-set."
+difficulty = "Advanced"
+estimated_minutes = 35
+tags = ["eBGP Security","RPKI ROA","MANRS","OpenBGPD"]
+required_os_profiles = ["mikrotik-chr","openbsd","alpine-linux"]
+
+[[steps]]
+id = "step-1"
+title = "Establish Baseline eBGP Between Origin AS 65002 & ISP AS 65001"
+summary = "Originate 198.51.100.0/23 from MikroTik CHR v7 to OpenBSD OpenBGPD."
+highlight_links = ["link-eye-isp","link-isp-legit"]
+
+[[steps]]
+id = "step-2"
+title = "Compare /24 vs. /23 Longest-Prefix Match in the FIB"
+summary = "Observe how an unfiltered /24 announcement takes FIB precedence over /23."
+highlight_links = ["link-isp-rogue","link-eye-isp"]
+
+[[steps]]
+id = "step-3"
+title = "Deploy RPKI roa-set (ovs invalid) & Per-Neighbor Prefix Lists"
+summary = "Enforce cryptographic origin validation and strict MANRS customer prefix sets."
+highlight_links = ["link-isp-legit","link-isp-rogue"]
+
+[[steps]]
+id = "step-4"
+title = "Verify ovs: invalid Rejection & Clean FIB Convergence"
+summary = "Confirm bgpctl show rib detail rejects unauthorized sub-prefixes and restores routing."
+highlight_links = ["link-eye-isp","link-isp-legit"]
+
+[topology]
+schema_version = 1
+name = "Lab 13 — Control-Plane Hijack: Rogue Sub-Prefix eBGP Interception & RPKI Route Filtering"
+notes = "Air-gapped Track 04 Sandbox: Eyeball Client -> Transit ISP (AS 65001) <-> Legit Origin (AS 65002 /23) & Rogue Hijacker (AS 65066 /24)"
+
+[[topology.nodes]]
+id = "node-client-eye"
+name = "client-eye"
+kind = "vm"
+guest_family = "linux"
+os_profile_id = "alpine-linux"
+arch = "aarch64"
+nic_model = "virtio-net-pci"
+firmware = "uefi"
+disk_bus = "virtio-blk"
+disk_size_gb = 4
+vcpus = 1
+memory_mb = 256
+display_mode = "vnc"
+notes = "ISP customer workstation querying 198.51.100.80 (10.130.0.10/24)"
+position = { x = 55.0, y = 195.0 }
+
+[[topology.nodes.ports]]
+id = "node-client-eye-p0"
+index = 0
+label = "eth0"
+nic_model = "virtio-net-pci"
+mac = "52:54:00:d0:01:10"
+ip_label = "10.130.0.10/24"
+
+[[topology.nodes]]
+id = "node-isp-as65001"
+name = "isp-as65001"
+kind = "vm"
+guest_family = "openbsd"
+os_profile_id = "openbsd"
+arch = "aarch64"
+nic_model = "virtio-net-pci"
+firmware = "uefi"
+disk_bus = "virtio-blk"
+disk_size_gb = 8
+vcpus = 2
+memory_mb = 512
+display_mode = "vnc"
+notes = "Transit ISP AS 65001 — OpenBSD OpenBGPD (RIB/FIB + RPKI roa-set)"
+position = { x = 395.0, y = 180.0 }
+
+[[topology.nodes.ports]]
+id = "node-isp-as65001-p0"
+index = 0
+label = "vio0"
+nic_model = "virtio-net-pci"
+mac = "52:54:00:d0:01:01"
+ip_label = "10.130.0.1/24"
+
+[[topology.nodes.ports]]
+id = "node-isp-as65001-p1"
+index = 1
+label = "vio1"
+nic_model = "virtio-net-pci"
+mac = "52:54:00:d0:13:01"
+ip_label = "172.16.13.1/30"
+
+[[topology.nodes.ports]]
+id = "node-isp-as65001-p2"
+index = 2
+label = "vio2"
+nic_model = "virtio-net-pci"
+mac = "52:54:00:d0:66:01"
+ip_label = "172.16.66.1/30"
+
+[[topology.nodes]]
+id = "node-legit-as65002"
+name = "legit-as65002"
+kind = "vm"
+guest_family = "linux"
+os_profile_id = "mikrotik-chr"
+arch = "aarch64"
+nic_model = "virtio-net-pci"
+firmware = "uefi"
+disk_bus = "virtio-blk"
+disk_size_gb = 2
+vcpus = 2
+memory_mb = 256
+display_mode = "vnc"
+notes = "Legitimate Origin AS 65002 — MikroTik CHR v7 originating 198.51.100.0/23"
+position = { x = 790.0, y = 70.0 }
+
+[[topology.nodes.ports]]
+id = "node-legit-as65002-p0"
+index = 0
+label = "ether1"
+nic_model = "virtio-net-pci"
+mac = "52:54:00:d0:13:02"
+ip_label = "172.16.13.2/30"
+
+[[topology.nodes.ports]]
+id = "node-legit-as65002-p1"
+index = 1
+label = "ether2"
+nic_model = "virtio-net-pci"
+mac = "52:54:00:d0:23:01"
+ip_label = "198.51.100.1/23"
+
+[[topology.nodes]]
+id = "node-rogue-as65066"
+name = "rogue-as65066"
+kind = "vm"
+guest_family = "openbsd"
+os_profile_id = "openbsd"
+arch = "aarch64"
+nic_model = "virtio-net-pci"
+firmware = "uefi"
+disk_bus = "virtio-blk"
+disk_size_gb = 8
+vcpus = 1
+memory_mb = 512
+display_mode = "vnc"
+notes = "Rogue Peer AS 65066 — announces unauthorized 198.51.100.0/24 sub-prefix"
+position = { x = 790.0, y = 315.0 }
+
+[[topology.nodes.ports]]
+id = "node-rogue-as65066-p0"
+index = 0
+label = "vio0"
+nic_model = "virtio-net-pci"
+mac = "52:54:00:d0:66:02"
+ip_label = "172.16.66.2/30"
+
+[[topology.links]]
+id = "link-eye-isp"
+source_node = "node-client-eye"
+source_port = "node-client-eye-p0"
+target_node = "node-isp-as65001"
+target_port = "node-isp-as65001-p0"
+admin_up = true
+impairments = { latency_ms = 2, jitter_ms = 0, loss_percent = 0.0 }
+notes = "Eyeball Access LAN (10.130.0.0/24)"
+
+[[topology.links]]
+id = "link-isp-legit"
+source_node = "node-isp-as65001"
+source_port = "node-isp-as65001-p1"
+target_node = "node-legit-as65002"
+target_port = "node-legit-as65002-p0"
+admin_up = true
+impairments = { latency_ms = 5, jitter_ms = 0, loss_percent = 0.0 }
+notes = "Legitimate eBGP Peering (172.16.13.0/30 — Originates 198.51.100.0/23)"
+
+[[topology.links]]
+id = "link-isp-rogue"
+source_node = "node-isp-as65001"
+source_port = "node-isp-as65001-p2"
+target_node = "node-rogue-as65066"
+target_port = "node-rogue-as65066-p0"
+admin_up = true
+impairments = { latency_ms = 10, jitter_ms = 0, loss_percent = 0.0 }
+notes = "Rogue eBGP Peering (172.16.66.0/30 — Hijacks 198.51.100.0/24!)"

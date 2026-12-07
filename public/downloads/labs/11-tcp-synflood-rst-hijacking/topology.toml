@@ -1,0 +1,183 @@
+# Etherloom Network Topology (GPL-3.0-or-later)
+# Air-gapped Track 04 Security & Forensics Lab (11-tcp-synflood-rst-hijacking)
+
+schema_version = 1
+name = "Lab 11 — Weaponizing TCP State: SYN Floods, RST Injection & Hijacking vs. OpenBSD pf synproxy"
+notes = "Air-gapped Track 04 Sandbox: Legit Client + TCP Attacker -> WAN Switch -> OpenBSD pf-fw -> DMZ Server"
+
+[[nodes]]
+id = "node-legit-client"
+name = "legit-client"
+kind = "vm"
+guest_family = "linux"
+os_profile_id = "alpine-linux"
+arch = "aarch64"
+nic_model = "virtio-net-pci"
+firmware = "uefi"
+disk_bus = "virtio-blk"
+disk_size_gb = 4
+vcpus = 1
+memory_mb = 256
+display_mode = "vnc"
+notes = "Legitimate WAN customer (198.51.100.10/24)"
+position = { x = 60.0, y = 75.0 }
+
+[[nodes.ports]]
+id = "node-legit-client-p0"
+index = 0
+label = "eth0"
+nic_model = "virtio-net-pci"
+mac = "52:54:00:b0:01:10"
+ip_label = "198.51.100.10/24"
+
+[[nodes]]
+id = "node-attacker-tcp"
+name = "attacker-tcp"
+kind = "vm"
+guest_family = "linux"
+os_profile_id = "debian-linux"
+arch = "aarch64"
+nic_model = "virtio-net-pci"
+firmware = "uefi"
+disk_bus = "virtio-blk"
+disk_size_gb = 8
+vcpus = 1
+memory_mb = 512
+display_mode = "vnc"
+notes = "White-hat TCP state auditor (198.51.100.66/24)"
+position = { x = 60.0, y = 320.0 }
+
+[[nodes.ports]]
+id = "node-attacker-tcp-p0"
+index = 0
+label = "eth0"
+nic_model = "virtio-net-pci"
+mac = "52:54:00:b0:01:66"
+ip_label = "198.51.100.66/24"
+
+[[nodes]]
+id = "node-sw-wan"
+name = "sw-wan"
+kind = "l2_switch"
+notes = "Simulated WAN segment switch (198.51.100.0/24)"
+position = { x = 335.0, y = 195.0 }
+
+[[nodes.ports]]
+id = "node-sw-wan-p0"
+index = 0
+label = "p1"
+mac = "02:e1:11:00:01:01"
+
+[[nodes.ports]]
+id = "node-sw-wan-p1"
+index = 1
+label = "p2"
+mac = "02:e1:11:00:01:02"
+
+[[nodes.ports]]
+id = "node-sw-wan-p2"
+index = 2
+label = "p3"
+mac = "02:e1:11:00:01:03"
+
+[[nodes.ports]]
+id = "node-sw-wan-p3"
+index = 3
+label = "p4"
+mac = "02:e1:11:00:01:04"
+
+[[nodes]]
+id = "node-pf-fw"
+name = "pf-fw"
+kind = "vm"
+guest_family = "openbsd"
+os_profile_id = "openbsd"
+arch = "aarch64"
+nic_model = "virtio-net-pci"
+firmware = "uefi"
+disk_bus = "virtio-blk"
+disk_size_gb = 8
+vcpus = 2
+memory_mb = 512
+display_mode = "vnc"
+notes = "OpenBSD pf synproxy & modulate-state perimeter firewall"
+position = { x = 575.0, y = 185.0 }
+
+[[nodes.ports]]
+id = "node-pf-fw-p0"
+index = 0
+label = "vio0"
+nic_model = "virtio-net-pci"
+mac = "52:54:00:b0:01:01"
+ip_label = "198.51.100.1/24"
+
+[[nodes.ports]]
+id = "node-pf-fw-p1"
+index = 1
+label = "vio1"
+nic_model = "virtio-net-pci"
+mac = "52:54:00:b0:20:01"
+ip_label = "10.110.20.1/24"
+
+[[nodes]]
+id = "node-dmz-srv"
+name = "dmz-srv"
+kind = "vm"
+guest_family = "linux"
+os_profile_id = "alpine-linux"
+arch = "aarch64"
+nic_model = "virtio-net-pci"
+firmware = "uefi"
+disk_bus = "virtio-blk"
+disk_size_gb = 4
+vcpus = 1
+memory_mb = 256
+display_mode = "vnc"
+notes = "Protected DMZ TCP service (10.110.20.80/24 :8080 & :2323)"
+position = { x = 855.0, y = 195.0 }
+
+[[nodes.ports]]
+id = "node-dmz-srv-p0"
+index = 0
+label = "eth0"
+nic_model = "virtio-net-pci"
+mac = "52:54:00:b0:20:80"
+ip_label = "10.110.20.80/24"
+
+[[links]]
+id = "link-legit-wan"
+source_node = "node-legit-client"
+source_port = "node-legit-client-p0"
+target_node = "node-sw-wan"
+target_port = "node-sw-wan-p0"
+admin_up = true
+impairments = { latency_ms = 5, jitter_ms = 0, loss_percent = 0.0 }
+
+[[links]]
+id = "link-attacker-wan"
+source_node = "node-attacker-tcp"
+source_port = "node-attacker-tcp-p0"
+target_node = "node-sw-wan"
+target_port = "node-sw-wan-p1"
+admin_up = true
+impairments = { latency_ms = 2, jitter_ms = 0, loss_percent = 0.0 }
+
+[[links]]
+id = "link-fw-wan"
+source_node = "node-sw-wan"
+source_port = "node-sw-wan-p2"
+target_node = "node-pf-fw"
+target_port = "node-pf-fw-p0"
+admin_up = true
+impairments = { latency_ms = 0, jitter_ms = 0, loss_percent = 0.0 }
+notes = "Untrusted WAN Ingress Wire (Spoofed SYN flood lands here)"
+
+[[links]]
+id = "link-fw-dmz"
+source_node = "node-pf-fw"
+source_port = "node-pf-fw-p1"
+target_node = "node-dmz-srv"
+target_port = "node-dmz-srv-p0"
+admin_up = true
+impairments = { latency_ms = 0, jitter_ms = 0, loss_percent = 0.0 }
+notes = "Protected DMZ Backend Wire (Verify 0 spoofed SYNs with synproxy!)"

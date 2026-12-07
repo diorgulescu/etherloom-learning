@@ -1,0 +1,77 @@
+---
+title: "Ethernet, hub-uri vs. switch-uri și ARP sub microscop"
+subtitle: "Compară inundarea cadrelor pe un hub L1 cu învățarea adreselor MAC pe un switch L2 (IEEE 802.1D) și rezoluția broadcast ARP."
+labId: "01-ethernet-hubs-switches-arp"
+number: 1
+difficulty: "Beginner"
+estimatedMinutes: 20
+---
+
+## Tabelul nodurilor și adresării interfețelor
+
+| Nod | Sistem de operare / Echipament | Interfață | Adresă MAC | IPv4 / Rol în topologie |
+| :--- | :--- | :--- | :--- | :--- |
+| `h1` (`node-h1`) | Alpine Linux (`aarch64` HVF) | `eth0` | `52:54:00:10:01:01` | `10.0.1.1/24` (Emițător) |
+| `h2` (`node-h2`) | Alpine Linux (`aarch64` HVF) | `eth0` | `52:54:00:10:01:02` | `10.0.1.2/24` (Receptor `:9000`) |
+| `h3` (`node-h3`) | Alpine Linux (`aarch64` HVF) | `eth0` | `52:54:00:10:01:03` | `10.0.1.3/24` (Observator pasiv) |
+| `hub-1` (`node-hub1`) | Repetor L1 (`PacketFabric`) | `p1..p4` | `02:e1:01:00:01:00..03` | Copiază fiecare cadru pe toate celelalte porturi |
+| `sw-1` (`node-sw1`) | Switch L2 IEEE 802.1D | `p1..p4` | `02:e1:01:00:02:00..03` | Tabelă dinamică de învățare MAC (CAM) |
+
+---
+
+## Ghid practic pas cu pas în consolă
+
+### Pasul 1: Pornirea nodurilor `h1`–`h3` și configurarea subrețelei `10.0.1.0/24`
+Apasă **Start Lab** în Etherloom Studio și configurează interfața `eth0` pe toate cele trei mașini Alpine:
+
+```sh node=node-h1 title="Configurare h1 (10.0.1.1/24)"
+ip addr flush dev eth0
+ip addr add 10.0.1.1/24 dev eth0
+ip link set eth0 up
+ip -br link show eth0
+```
+
+```sh node=node-h2 title="Configurare h2 (10.0.1.2/24)"
+ip addr flush dev eth0
+ip addr add 10.0.1.2/24 dev eth0
+ip link set eth0 up
+```
+
+```sh node=node-h3 title="Configurare h3 (10.0.1.3/24 — nod martor)"
+ip addr flush dev eth0
+ip addr add 10.0.1.3/24 dev eth0
+ip link set eth0 up
+```
+
+### Pasul 2: Captura scurgerii cadrelor unicast pe `hub-1`
+1. Pornește **Record `.pcap`** (sau **Live Wireshark**) pe cablul nodului martor **`h3` (`link-h3-hub`)**.
+2. Trimite pachete ICMP și un scurt mesaj TCP exclusiv între `h1` și `h2`:
+
+```sh node=node-h2 title="Pornire ascultător TCP pe h2:9000"
+sh -c 'echo "HELLO_FROM_H2" | nc -l -p 9000 &'
+```
+
+```sh node=node-h1 title="Golire cache ARP, ping către h2 și conexiune TCP"
+ip neigh flush all
+ping -c 2 10.0.1.2
+sh -c 'echo "VISIBLE_ON_HUB_PORT_3" | nc -w 1 10.0.1.2 9000'
+```
+
+3. Apasă **Stop & Dissect with `tcpflowy`** pe **`link-h3-hub`** — observă că firul lui `h3` a interceptat întreaga conversație TCP dintre `h1` și `h2`!
+
+### Pasul 3: Mutarea cablurilor pe switch-ul L2 `sw-1`
+1. Șterge cele trei cabluri din `hub-1` și reconectează `h1:eth0 → sw-1:p1`, `h2:eth0 → sw-1:p2` și `h3:eth0 → sw-1:p3`.
+2. Pornește **Record `.pcap`** pe noul cablu al lui `h3`, golește cache-ul ARP pe `h1` și repetă comanda `ping`:
+
+```sh node=node-h1 title="Golire ARP și ping către h2 prin switch-ul L2 sw-1"
+ip neigh flush all
+ping -c 3 10.0.1.2
+ip neigh show dev eth0
+```
+
+---
+
+## Ce să urmărești în Wireshark și `tcpflowy`
+- **Filtre Wireshark recomandate**: `arp || icmp || tcp.port == 9000` și `eth.dst == ff:ff:ff:ff:ff:ff`.
+- **Pe `hub-1` (`link-h3-hub`)**: Nodul martor `h3` primește `100%` din cadrele unicast `ARP Reply`, `ICMP` și `TCP` (`VISIBLE_ON_HUB_PORT_3` vizibil în clar în `tcpflowy`!).
+- **Pe `sw-1` (portul `p3`)**: Nodul `h3` vede **un singur cadru** — întrebarea broadcast `ARP Request` (`Dst MAC = ff:ff:ff:ff:ff:ff`). Zero răspunsuri `ARP Reply` și zero pachete `ICMP` ajung pe `p3`, deoarece tabela MAC a lui `sw-1` a învățat instantaneu `52:54:00:10:01:01 → p1` și `52:54:00:10:01:02 → p2`!

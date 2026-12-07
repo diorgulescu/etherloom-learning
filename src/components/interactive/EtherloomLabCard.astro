@@ -1,0 +1,299 @@
+---
+import { getLabById, LABS_CATALOG } from '../../data/labs';
+import { getLocaleFromPath, localePath, withBase, type Locale } from '../../i18n/routes';
+import { formatDifficulty, UI_STRINGS } from '../../i18n/ui';
+
+interface Props {
+  labId: string;
+  highlightLinks?: string[];
+  variant?: 'inline' | 'hero';
+  lang?: Locale;
+}
+
+const { labId, highlightLinks = [], variant = 'inline', lang } = Astro.props;
+const locale: Locale = lang ?? getLocaleFromPath(Astro.url.pathname);
+const t = UI_STRINGS[locale];
+const lab = getLabById(labId) ?? LABS_CATALOG[0];
+
+const wireColors: Record<string, string> = {
+  cyan: '#22D3EE',
+  emerald: '#10B981',
+  indigo: '#818CF8',
+  amber: '#F59E0B',
+  rose: '#F43F5E',
+};
+
+const roleStroke: Record<string, string> = {
+  host: '#22D3EE',
+  router: '#818CF8',
+  switch: '#10B981',
+  hub: '#F59E0B',
+  attacker: '#F43F5E',
+};
+
+const badgeTone: Record<string, string> = {
+  cyan: 'border-cyan-400/35 bg-cyan-500/10 text-loom-cyan',
+  emerald: 'border-emerald-400/35 bg-emerald-500/10 text-loom-emerald',
+  indigo: 'border-indigo-400/35 bg-indigo-500/10 text-loom-indigo',
+  amber: 'border-amber-400/35 bg-amber-500/10 text-loom-amber',
+  rose: 'border-rose-400/35 bg-rose-500/10 text-loom-rose',
+};
+
+const nodeById = new Map(lab.nodes.map((n) => [n.id, n]));
+const tomlDownloadHref = withBase(`/topologies/${lab.id}/topology.toml`);
+const labGuideHref = localePath(`/labs/${lab.id}`, locale);
+const deepLinkHref = `etherloom://open-lab?id=${encodeURIComponent(lab.id)}`;
+
+const nodeW = 136;
+const nodeH = 44;
+---
+
+<div class="not-prose my-7 overflow-hidden rounded-2xl border border-loom-border bg-loom-card shadow-loom-card">
+  <!-- Header Metadata -->
+  <div class="flex flex-wrap items-start justify-between gap-3 border-b border-loom-border bg-loom-panel px-4 py-3.5 sm:px-5">
+    <div class="min-w-0 flex-1">
+      <div class="flex flex-wrap items-center gap-2 font-mono text-xs">
+        <span class="rounded-md border border-cyan-400/40 bg-cyan-500/15 px-2 py-0.5 font-bold text-loom-cyan">
+          LAB {lab.number}
+        </span>
+        <span class="rounded-md border border-loom-border bg-loom-card px-2 py-0.5 font-medium text-loom-ink">
+          {formatDifficulty(lab.difficulty, locale)}
+        </span>
+        <span class="text-loom-muted">~{lab.estimatedMinutes} min</span>
+        <span class="text-loom-muted">• {lab.ramSummary}</span>
+      </div>
+      <h4 class="mt-1.5 font-display text-base font-bold text-loom-ink sm:text-lg">
+        {lab[locale].title}
+      </h4>
+      <p class="mt-0.5 text-xs leading-relaxed text-loom-muted sm:text-sm">
+        {lab[locale].subtitle}
+      </p>
+    </div>
+
+    <!-- OS Badges -->
+    <div class="flex flex-wrap items-center gap-1.5">
+      {
+        lab.osBadges.map((b) => (
+          <span
+            class:list={[
+              'inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 font-mono text-[11px] font-semibold',
+              badgeTone[b.tone] ?? badgeTone.cyan,
+            ]}
+          >
+            <span>{b.label}</span>
+            {b.detail && <span class="opacity-75">({b.detail})</span>}
+          </span>
+        ))
+      }
+    </div>
+  </div>
+
+  <!-- Inline Woven Patchbay SVG Topology -->
+  <div class="relative overflow-x-auto bg-[#090E18] px-3 py-3">
+    <svg
+      viewBox="0 0 680 210"
+      class="mx-auto block h-auto w-full min-w-[520px] max-w-[680px] select-none"
+      role="img"
+      aria-label={`Topology diagram for ${lab[locale].title}`}
+    >
+      <defs>
+        <pattern id={`grid-${lab.id}`} width="24" height="24" patternUnits="userSpaceOnUse">
+          <path d="M 24 0 L 0 0 0 24" fill="none" stroke="#1E2D45" stroke-width="0.6" opacity="0.55" />
+        </pattern>
+      </defs>
+      <rect width="680" height="210" rx="10" fill={`url(#grid-${lab.id})`} />
+
+      <!-- Virtual Wires -->
+      {
+        lab.wires.map((wire) => {
+          const src = nodeById.get(wire.from);
+          const dst = nodeById.get(wire.to);
+          if (!src || !dst) return null;
+
+          const highlighted =
+            highlightLinks.length === 0 || highlightLinks.includes(wire.id);
+          const stroke = wireColors[wire.tone || 'cyan'] || '#22D3EE';
+
+          // Offset parallel links cleanly (e.g. Lab 08 primary vs backup)
+          const samePairCount = lab.wires.filter(
+            (w) =>
+              (w.from === wire.from && w.to === wire.to) ||
+              (w.from === wire.to && w.to === wire.from)
+          );
+          const pairOffset =
+            samePairCount.length > 1
+              ? samePairCount.indexOf(wire) === 0
+                ? -14
+                : 14
+              : 0;
+
+          const x1 = src.x;
+          const y1 = src.y + pairOffset;
+          const x2 = dst.x;
+          const y2 = dst.y + pairOffset;
+          const midX = (x1 + x2) / 2;
+          const midY = (y1 + y2) / 2;
+          const d = `M ${x1} ${y1} C ${midX} ${y1}, ${midX} ${y2}, ${x2} ${y2}`;
+
+          return (
+            <g opacity={highlighted ? '1' : '0.45'}>
+              <path
+                d={d}
+                fill="none"
+                stroke="#090E18"
+                stroke-width="6"
+                stroke-linecap="round"
+              />
+              <path
+                d={d}
+                fill="none"
+                stroke={stroke}
+                stroke-width={highlighted ? '2.6' : '1.8'}
+                stroke-dasharray={wire.dashed ? '6 4' : undefined}
+                stroke-linecap="round"
+              />
+              {wire.label && (
+                <g transform={`translate(${midX}, ${midY - (pairOffset ? pairOffset * 0.4 : 0)})`}>
+                  <rect
+                    x={-Math.max(42, wire.label.length * 3.4)}
+                    y="-9"
+                    width={Math.max(84, wire.label.length * 6.8)}
+                    height="18"
+                    rx="5"
+                    fill="#0D1321"
+                    stroke={stroke}
+                    stroke-width="1"
+                  />
+                  <text
+                    x="0"
+                    y="3.5"
+                    text-anchor="middle"
+                    fill="#E2E8F0"
+                    font-family="JetBrains Mono Variable, monospace"
+                    font-size="9.2"
+                    font-weight="600"
+                  >
+                    {wire.label}
+                  </text>
+                </g>
+              )}
+            </g>
+          );
+        })
+      }
+
+      <!-- Topology Nodes with Ring-Jack Ports -->
+      {
+        lab.nodes.map((node) => {
+          const stroke = roleStroke[node.role] || '#22D3EE';
+          const left = node.x - nodeW / 2;
+          const top = node.y - nodeH / 2;
+          return (
+            <g>
+              <rect
+                x={left}
+                y={top}
+                width={nodeW}
+                height={nodeH}
+                rx="8"
+                fill="#162032"
+                stroke={stroke}
+                stroke-width="1.5"
+              />
+              <!-- Left & Right Hollow Ring-Jack Handles -->
+              <circle cx={left} cy={node.y} r="4.2" fill="#090E18" stroke={stroke} stroke-width="2.2" />
+              <circle cx={left + nodeW} cy={node.y} r="4.2" fill="#090E18" stroke={stroke} stroke-width="2.2" />
+
+              <text
+                x={node.x}
+                y={node.y - 4}
+                text-anchor="middle"
+                fill="#F8FAFC"
+                font-family="Space Grotesk Variable, sans-serif"
+                font-size="11"
+                font-weight="700"
+              >
+                {node.name}
+              </text>
+              <text
+                x={node.x}
+                y={node.y + 11}
+                text-anchor="middle"
+                fill="#94A3B8"
+                font-family="JetBrains Mono Variable, monospace"
+                font-size="8.8"
+              >
+                {node.sublabel}
+              </text>
+            </g>
+          );
+        })
+      }
+    </svg>
+  </div>
+
+  <!-- Wire Signature Strip -->
+  <div class="border-t border-loom-border bg-loom-panel/65 px-4 py-2.5 font-mono text-xs text-loom-muted sm:px-5">
+    <span class="font-semibold text-loom-emerald">⚡ Wire Proof: </span>
+    <span>{lab[locale].wireSignature}</span>
+  </div>
+
+  <!-- Action Bar -->
+  <div class="flex flex-wrap items-center justify-between gap-3 border-t border-loom-border bg-loom-panel px-4 py-3 sm:px-5">
+    <div class="flex flex-wrap items-center gap-2.5">
+      <!-- Deep-Link CTA with Accessible Tooltip -->
+      <div class="group relative inline-flex">
+        <a
+          href={deepLinkHref}
+          class="inline-flex items-center gap-2 rounded-lg bg-cyan-500 px-3.5 py-1.5 font-display text-xs font-bold text-slate-950 shadow-sm transition-colors hover:bg-cyan-400"
+        >
+          <svg viewBox="0 0 16 16" fill="none" class="h-3.5 w-3.5" aria-hidden="true">
+            <path d="M5 3L13 8L5 13V3Z" fill="currentColor" />
+          </svg>
+          <span>{t.labOpenInApp}</span>
+        </a>
+        <div
+          role="tooltip"
+          class="pointer-events-none invisible absolute bottom-full left-0 z-20 mb-2 w-72 rounded-lg border border-loom-border bg-loom-card p-2.5 font-sans text-xs leading-snug text-loom-ink opacity-0 shadow-lg transition-all group-hover:visible group-hover:opacity-100 group-focus-within:visible group-focus-within:opacity-100"
+        >
+          {t.labDeepLinkTooltip}
+        </div>
+      </div>
+
+      <!-- Download topology.toml -->
+      <a
+        href={tomlDownloadHref}
+        download={`${lab.id}-topology.toml`}
+        class="inline-flex items-center gap-1.5 rounded-lg border border-loom-border bg-loom-card px-3 py-1.5 font-mono text-xs font-semibold text-loom-ink transition-colors hover:border-cyan-400/50 hover:text-loom-cyan"
+      >
+        <svg viewBox="0 0 16 16" fill="none" class="h-3.5 w-3.5" aria-hidden="true">
+          <path d="M8 2V10.5M8 10.5L4.5 7M8 10.5L11.5 7M3 13.5H13" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" />
+        </svg>
+        <span>{t.labDownloadToml}</span>
+      </a>
+
+      {
+        lab.track === '04-security-and-whitehat' && (
+          <a
+            href={withBase(`/topologies/${lab.id}/${lab.id}-bundle.zip`)}
+            download={`${lab.id}-bundle.zip`}
+            class="inline-flex items-center gap-1.5 rounded-lg border border-emerald-400/40 bg-emerald-500/10 px-3 py-1.5 font-mono text-xs font-semibold text-loom-emerald transition-colors hover:bg-emerald-500/20"
+          >
+            <span>{locale === 'ro' ? 'Pachet Lab (.zip)' : 'Lab Bundle (.zip)'}</span>
+          </a>
+        )
+      }
+    </div>
+
+    {
+      variant === 'inline' && (
+        <a
+          href={labGuideHref}
+          class="font-display text-xs font-semibold text-loom-cyan hover:underline"
+        >
+          {t.labViewGuide} →
+        </a>
+      )
+    }
+  </div>
+</div>

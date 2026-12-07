@@ -1,0 +1,82 @@
+---
+title: "Instalare și primii pași pe macOS (Apple Silicon & Intel)"
+subtitle: "Instalează QEMU multi-arhitectură, Wireshark și Python/uv prin Homebrew, elimină atributul Gatekeeper quarantine și verifică toate dependențele cu Environment Doctor."
+order: 1
+---
+
+import { UnderTheHood } from '../../../components/interactive';
+
+## 1. Cerințe de sistem și filosofia Zero-Root
+
+**Etherloom** este un studio open-source (`GPL-3.0-or-later`) de orchestrare a rețelelor virtuale și analiză de pachete construit nativ pentru **Apple Silicon (`M1` / `M2` / `M3` / `M4`)** și **Mac-uri Intel (`x86_64`)** cu **macOS 13 Ventura** sau mai nou (**Sonoma, Sequoia, macOS 26+**).
+
+Spre deosebire de simulatoarele clasice care cer mașini virtuale Linux intermediare greoaie, extensii de kernel (`.kext`), demoni privilegiați `vmnet` sau modificarea permisiunilor `/dev/bpf*`, **Etherloom rulează 100% în spațiul utilizator obișnuit**:
+- **Zero cereri `sudo` / `root`** la instalare sau în timpul rulării laboratoarelor.
+- **Accelerație hardware nativă Apple `Hypervisor.framework` (`-accel hvf`)** pentru sistemele `aarch64` pe Apple Silicon (pornirea Alpine Linux sau OpenWrt durează `~1,8` secunde!).
+- **Emulare multi-fir `MTTCG` (`-accel tcg,thread=multi`)** pentru oaspeții `x86_64`, `i386` (`FreeDOS + mTCP`) și `riscv64`.
+
+| Componentă | Minim | Recomandat | Rol operațional |
+| :--- | :--- | :--- | :--- |
+| **Versiune macOS** | macOS 13 (Ventura) | macOS 14+ | Acces neprivilegiat la API-ul `Hypervisor.framework` (`HVF`) |
+| **Procesor (CPU)** | Apple `M1` sau Intel `VT-x` | Apple `M1 Pro` / `M2` / `M3` / `M4` | Virtualizare hardware ARM64 + emulare paralelă TCG |
+| **Memorie RAM** | `8 GB` | `16 GB+` | Un laborator tipic cu 4 noduri consumă `768 MB – 1,5 GB` RAM total |
+| **Spațiu disc intern** | `500 MB` liberi | `2 GB+` liberi | `~/Library/Application Support/Etherloom` + mediul `python-env/` |
+| **Bibliotecă imagini OS** | `4 GB` liberi | `20–40 GB+` (SSD intern sau USB-C) | Stochează șabloanele `templates/`, `isos/` și proiectele `projects/` |
+
+---
+
+## 2. Pasul 1 — Instalarea pachetelor gazdă prin Homebrew
+
+Etherloom detectează automat utilitarele din `/opt/homebrew/bin` (Apple Silicon), `/usr/local/bin` (Intel) și `/Applications`. Deschide **Terminal.app** și instalează pachetele necesare:
+
+```zsh os="Gazdă macOS (Homebrew)" title="Instalare QEMU, Wireshark și Python/uv pe Apple Silicon sau Intel"
+# 1. Obligatoriu: QEMU multi-arhitectură (aarch64, x86_64, i386, riscv64) + firmware UEFI EDK2
+brew install qemu
+
+# 2. Recomandat: Captură live prin conducte FIFO și inspecția fișierelor .pcap în Wireshark
+brew install --cask wireshark
+
+# 3. Recomandat: Python 3.10+ și uv pentru disectorul vizual integrat tcpflowy
+brew install python uv
+```
+
+*(Notă importantă: La instalarea Wireshark **nu** ai nevoie de serviciul privilegiat `ChmodBPF` pentru Etherloom! Deoarece toate firele virtuale trec prin motorul `PacketFabric` din spațiul utilizator, `Wireshark.app` primește cadrele live prin conducte POSIX `/tmp/etherloom/tap_<link>.pcap` fără niciun privilegiu `root`!)*
+
+---
+
+## 3. Pasul 2 — Instalarea `Etherloom.app` și deblocarea Gatekeeper
+
+1. Descarcă imaginea `.dmg` corespunzătoare arhitecturii tale (`aarch64` pentru Apple Silicon sau `x64` pentru Intel) din **GitHub Releases** și trage **`Etherloom.app`** în **`/Applications`**.
+2. Deoarece pachetele open-source sunt semnate local (`Signature=adhoc`), macOS atașează la descărcarea din browser atributul extins `com.apple.quarantine`. Elimină-l o singură dată în Terminal înainte de prima lansare:
+
+```zsh os="Gazdă macOS" title="Eliminarea atributului quarantine pe /Applications/Etherloom.app"
+xattr -dr com.apple.quarantine /Applications/Etherloom.app
+open -a /Applications/Etherloom.app
+```
+
+---
+
+## 4. Pasul 3 — Verificarea mediului cu Environment Doctor (`Env Doctor`)
+
+La prima deschidere, apasă pe indicatorul **`Env Doctor`** din bara superioară. Etherloom verifică în paralel (`src-tauri/src/env_doctor.rs`) toate cele `11` componente ale sistemului gazdă și afișează căile exacte, versiunile și comenzile de remediere dacă lipsește ceva:
+
+| Verificare `Env Doctor` | Binar / Firmware verificat | Necesar pentru |
+| :--- | :--- | :--- |
+| **Accelerația Apple HVF** | `sysctl kern.hv_support` (`1`) | Viteză nativă hardware (`-accel hvf`) pentru mașinile ARM64 / Intel |
+| **QEMU ARM64 & `qemu-img`** | `qemu-system-aarch64`, `qemu-img` | Alpine, Debian, FreeBSD, OpenBSD, NetBSD, OpenWrt, MikroTik CHR, discuri `.qcow2` |
+| **QEMU x86_64 / i386 / RISC-V** | `qemu-system-x86_64`, `qemu-system-i386`, `qemu-system-riscv64` | Plan 9 (`9front`), VyOS, OPNsense, pfSense, OmniOS, DragonFly, Haiku, FreeDOS |
+| **Firmware UEFI EDK2** | `edk2-aarch64-code.fd`, `edk2-x86_64-code.fd` | Pornirea imaginilor moderne UEFI (`Alpine`, `OpenBSD`, `CHR`, `OpenWrt`) |
+| **Wireshark Desktop** | `/Applications/Wireshark.app` | Funcțiile 1-clic **Live Wireshark (`mkfifo`)** și **Stop & Open in Wireshark** |
+| **Python 3 + `uv`** | `python3` (`>= 3.10`), `uv` | Crearea automată a mediului izolat `python-env/` pentru disectorul **`tcpflowy`** |
+
+<UnderTheHood title="De ce aplicațiile grafice macOS nu văd implicit calea /opt/homebrew/bin — și cum o rezolvă Env Doctor" tag="src-tauri/src/env_doctor.rs">
+Când lansezi o aplicație `.app` din Finder sau Spotlight pe macOS (`launchd`), variabila `$PATH` moștenită conține doar `/usr/bin:/bin:/usr/sbin:/sbin` — omițând complet `/opt/homebrew/bin`! Funcția `resolve_macos_binary()` din Etherloom caută direct în `/opt/homebrew/bin`, `/usr/local/bin`, `/opt/local/bin` (MacPorts) și `/Applications/Wireshark.app/Contents/MacOS`, reținând căile absolute deterministe pentru fiecare proces `qemu-system-*` și `qemu-img`.
+</UnderTheHood>
+
+---
+
+## 5. Primul laborator pornit în 60 de secunde
+
+1. Apasă **`OS Library`** în bara de sus → apasă **Download** în dreptul **Alpine Linux (`~58 MB`)**. Etherloom descarcă, verifică suma SHA-256 și pregătește automat șablonul protejat la scriere (`0444`) `alpine-aarch64-base.qcow2`.
+2. Apasă **`Academy`** → alege **Lab 01 — Ethernet, Hubs vs. Switches & ARP** → apasă **Launch Sandbox**.
+3. Apasă **Start Lab** pentru a porni toate cele trei noduri în `~2` secunde sub `Hypervisor.framework` și folosește butoanele **Send to Serial** din panoul lateral!

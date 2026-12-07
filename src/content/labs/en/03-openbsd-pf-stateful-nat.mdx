@@ -1,0 +1,89 @@
+---
+title: "Stateful Firewalls & NAT with OpenBSD pf"
+subtitle: "Write /etc/pf.conf from scratch on an OpenBSD gateway: default-deny policy, nat-to masquerading, rdr-to port forwarding, and dual-wire tcpflowy verification."
+labId: "03-openbsd-pf-stateful-nat"
+number: 3
+difficulty: "Intermediate"
+estimatedMinutes: 30
+---
+
+## Node & Interface Addressing Table
+
+| Node | Guest OS *(BSD Firewall Family)* | Interface | Hardware MAC | IPv4 / Role |
+| :--- | :--- | :--- | :--- | :--- |
+| `lan-host` (`node-lan-host`) | Alpine Linux (`aarch64` HVF) | `eth0` | `52:54:00:30:10:10` | `192.168.10.10/24` (gw `192.168.10.1`, `:8080`) |
+| `pf-gw` (`node-pf-gw`) | OpenBSD (`pf`) *(or NetBSD `npf`)* | `vio0` / `vio1` | `..:10:01` / `..:20:01` | `192.168.10.1/24` (LAN) ↔ `203.0.113.1/24` (WAN) |
+| `wan-srv` (`node-wan-srv`) | Alpine Linux (`aarch64` HVF) | `eth0` | `52:54:00:30:20:80` | `203.0.113.80/24` (**No** route to `192.168.10.0/24`!) |
+
+---
+
+## Step-by-Step Console Walkthrough
+
+### Step 1: Configure Private LAN, `pf-gw`, and Simulated Public WAN
+Notice `wan-srv` intentionally has **no** route back to RFC 1918 `192.168.10.0/24`:
+
+```sh node=node-lan-host title="Configure lan-host (192.168.10.10/24) & :8080 internal listener"
+ip addr flush dev eth0
+ip addr add 192.168.10.10/24 dev eth0
+ip link set eth0 up
+ip route replace default via 192.168.10.1
+sh -c 'while true; do printf "HTTP/1.1 200 OK\r\nContent-Length: 25\r\n\r\nPORT_FORWARDED_TO_LAN_10!" | nc -l -p 8080; done' &
+```
+
+```sh node=node-pf-gw title="Configure OpenBSD pf-gw interfaces & IPv4 forwarding"
+ifconfig vio0 inet 192.168.10.1 netmask 255.255.255.0 up
+ifconfig vio1 inet 203.0.113.1 netmask 255.255.255.0 up
+sysctl net.inet.ip.forwarding=1
+```
+
+```sh node=node-wan-srv title="Configure wan-srv (203.0.113.80/24 — no RFC1918 route!) & :80 HTTP server"
+ip addr flush dev eth0
+ip addr add 203.0.113.80/24 dev eth0
+ip link set eth0 up
+sh -c 'while true; do printf "HTTP/1.1 200 OK\r\nContent-Length: 17\r\n\r\nHELLO_FROM_WAN_80" | nc -l -p 80; done' &
+```
+
+### Step 2: Author `/etc/pf.conf` (Default Deny + `nat-to` + `rdr-to`)
+
+```sh node=node-pf-gw title="Write, syntax-check, and load /etc/pf.conf on pf-gw"
+cat << 'EOF' > /etc/pf.conf
+lan_if = "vio0"
+wan_if = "vio1"
+internal_app = "192.168.10.10"
+
+set skip on lo
+set block-policy return
+
+block log all
+match out on $wan_if inet from ($lan_if:network) to any nat-to ($wan_if:0)
+
+pass in on $lan_if inet proto { tcp, udp, icmp } from ($lan_if:network) to any
+pass out on $wan_if inet proto { tcp, udp, icmp } from ($wan_if) to any
+
+pass in on $wan_if inet proto tcp from any to ($wan_if) port 8080 rdr-to $internal_app port 8080
+pass out on $lan_if inet proto tcp from any to $internal_app port 8080
+EOF
+pfctl -nf /etc/pf.conf && pfctl -f /etc/pf.conf && pfctl -e
+```
+
+### Step 3: Record Both Wires & Test NAT, Port-Forwarding, and Blocked Ports
+Start **Record `.pcap`** on **`link-lan-pf`** and **`link-pf-wan`**, then run:
+
+```sh node=node-lan-host title="Outbound masqueraded HTTP GET from lan-host -> wan-srv:80"
+sh -c 'printf "GET /nat-check HTTP/1.1\r\nHost: 203.0.113.80\r\n\r\n" | nc -w 1 203.0.113.80 80'
+```
+
+```sh node=node-wan-srv title="Test blocked port :9999 vs port-forwarded :8080 from WAN"
+nc -zv -w 1 203.0.113.1 9999 || true
+sh -c 'printf "GET /dmz HTTP/1.1\r\nHost: 203.0.113.1:8080\r\n\r\n" | nc -w 1 203.0.113.1 8080'
+```
+
+```sh node=node-pf-gw title="Inspect live 5-tuple NAT state bindings"
+pfctl -ss
+```
+
+---
+
+## What to Look For in Wireshark & `tcpflowy`
+- **Dual-Wire NAT Proof**: On `link-lan-pf`, outbound flow shows `192.168.10.10:<ephem> → 203.0.113.80:80`; on `link-pf-wan`, `pf-gw` rewrote the source to `203.0.113.1:<nat_port>` (`wan-srv` never saw `192.168.10.10`!).
+- **Blocked `:9999` vs. Forwarded `:8080`**: `:9999` immediately shows **`RESET (RST)`** on `link-pf-wan` (`0` frames on `link-lan-pf`!), while `:8080` translates `Dst IP` to `192.168.10.10:8080` and returns `PORT_FORWARDED_TO_LAN_10!`.

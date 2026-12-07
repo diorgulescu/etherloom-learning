@@ -1,0 +1,77 @@
+---
+title: "Custom ISO Templates, Dual Console, virtio-9p & Lab Authoring"
+subtitle: "Install custom BSD/Linux ISOs with Guided Template Setup, master the detachable Dual-Console dock + Plan 9 3-button mouse helper, share macOS folders via virtio-9p, and author new labs."
+order: 4
+---
+
+import { UnderTheHood } from '../../../components/interactive';
+
+## 1. Installing Custom OS Templates (`Guided Template Setup`)
+
+In addition to ready-to-boot cloud images (`Alpine`, `Debian`, `FreeBSD`, `NetBSD`, `OpenWrt`, `MikroTik CHR`, `9front`, `FreeDOS`), Etherloom lets you build reusable Copy-on-Write Golden Templates from **official installer ISOs / IMGs** (`OpenBSD install76.img`, `VyOS` rolling ISOs, `pfSense CE`, or your own custom `.iso`):
+
+1. Open **`OS Library`** → select **OpenBSD** (or **VyOS** / **Import Local ISO**) → click **Launch Guided Template Setup**.
+2. Etherloom creates a fresh writable target disk in `.staging/`, attaches the installer media, boots the VM with hardware `HVF` / `MTTCG`, and opens the interactive console automatically.
+3. Run the guest OS's normal installer onto the target virtual disk (`sd0` / `vda`) and type `halt -p` / `poweroff` when finished.
+4. **Automatic Golden Promotion**: The moment QEMU exits cleanly (`FinalizeTemplateOnExit`), Etherloom detaches the installer ISO, moves the installed `.qcow2` into `templates/<slug>-<arch>-base.qcow2`, and locks permissions to **`0444` (read-only)** so every future node spawns instant `196 KB` Copy-on-Write overlays from your clean install!
+
+---
+
+## 2. Detachable Dual-Console Workspace & Activity Monitor (`⌘⇧M`)
+
+Double-clicking any running node opens its console inside the **Bottom Dock**—which can also be popped out into a freely moveable, 8-way resizable floating window:
+
+- **Zero-Buffered Serial Console (`@xterm/xterm`)**: Connects over a local Unix domain socket (`/tmp/etherloom/serial_<id>.sock`) directly to `ttyS0` / `ttyAMA0` / `com0`—ideal for copy-pasting multi-line `pf.conf` / `RouterOS` configs or clicking **Send to Serial** inside Guided Labs.
+- **Embedded UEFI `ramfb` / VGA Screen (`@novnc/novnc`)**: Connects over an Origin-validated `127.0.0.1` WebSocket proxy to QEMU's graphical framebuffer—required for **Plan 9 (`9front` `rio`/`acme`)**, **Haiku OS**, **FreeDOS VGA**, and UEFI boot menus.
+  - **MacBook Trackpad 3-Button Helper**: Plan 9's `rio` window manager uses **Middle-Click (`Button 2`)** and **Right-Click (`Button 3`)** chords extensively. Use the top-right **`[Native]` / `[Middle (Btn 2)]` / `[Right (Btn 3)]`** selector pill in the VNC toolbar to sweep and manage `rio` windows effortlessly on a single-piece MacBook trackpad!
+- **Real-Time Activity Monitor (`⌘⇧M`)**: Samples macOS `proc_pid_rusage` (`ri_phys_footprint`), RSS, guest CPU %, CoW `.qcow2` disk growth, and per-port `PacketFabric` RX/TX packet rates with live sparklines.
+
+---
+
+## 3. Zero-NIC Host Folder Sharing (`virtio-9p` `shared/`)
+
+Need to move a `50 MB` `.pcap` file, custom script, or Suricata ruleset between your MacBook and an **air-gapped** guest VM *without* connecting the VM to the Internet (`nat_gateway`)?
+
+1. Open the node's **Inspector** panel (while stopped) and enable **`Share Project shared/ Folder (virtio-9p)`** (`enable_host_9p_share = true`), or click **Reveal `shared/` in Finder** (`<project>.etherloom/shared/`).
+2. Inside the booted Linux guest, mount the `hostshare` tag over `virtio-9p` (`9P2000.L`):
+
+```sh os="Alpine / Debian Guest VM" title="Mount the macOS project shared/ folder via virtio-9p (zero network required!)"
+mkdir -p /mnt/host
+mount -t 9p -o trans=virtio,version=9p2000.L,msize=1048576 hostshare /mnt/host
+ls -la /mnt/host
+```
+
+<UnderTheHood title="Why virtio-9p Keeps Air-Gapped Security Labs 100% Isolated" tag="QEMU virtfs & Security">
+Because `virtio-9p-pci` operates as a PCI VirtIO filesystem channel (`mount_tag=hostshare`) mapped strictly to `<project>.etherloom/shared/` with `security_model=mapped-xattr`, the guest VM gains zero IP routes, zero DNS sockets, and zero access to any parent directory on your Mac—making it ideal for dropping Suricata `.rules` or collecting forensic artifacts out of air-gapped Track 04 labs!
+</UnderTheHood>
+
+---
+
+## 4. Authoring & Contributing Custom Guided Labs (`lab.toml` + `guide.md`)
+
+Instructors and contributors can create new Guided Academy Labs by placing a folder `<NN>-<slug>/` containing **`lab.toml`** and **`guide.md`** inside `{active_storage_root}/labs/` (or `labs/` in the Etherloom repository):
+
+```toml os="Custom Lab (lab.toml)" title="Minimal Guided Lab manifest structure"
+schema_version = 1
+id = "14-freebsd-vnet-jails-ospf"
+number = 14
+title = "FreeBSD VNET Jails & Dynamic OSPF Routing"
+subtitle = "Carve lightweight kernel network stacks on FreeBSD 14 and peer OSPF across epair(4) virtual wires."
+difficulty = "Intermediate"
+estimated_minutes = 25
+tags = ["FreeBSD", "VNET", "OSPF"]
+required_os_profiles = ["freebsd", "alpine-linux"]
+
+[[steps]]
+id = "step-1"
+title = "Configure vtnet0 & Create Two VNET Jails"
+summary = "Bring up epair0a/0b virtual wires and verify isolated routing tables."
+highlight_links = ["link-fbsd-alp"]
+
+[topology]
+schema_version = 1
+name = "Lab 14 — FreeBSD VNET Jails"
+# ... [[topology.nodes]] and [[topology.links]] (exportable from Studio -> Save Project!)
+```
+
+Inside `guide.md`, annotate any fenced shell block with **`node=<node_id>`** and **`title="..."`**—Etherloom's Academy Drawer automatically renders a 1-click **Send to Serial** button targeting that exact running VM's serial console and tracks `- [ ]` step completion checkboxes!

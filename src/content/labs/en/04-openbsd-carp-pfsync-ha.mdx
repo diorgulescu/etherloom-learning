@@ -1,0 +1,101 @@
+---
+title: "High-Availability Failover with OpenBSD CARP + pfsync"
+subtitle: "Build an active/backup OpenBSD cluster sharing virtual MAC/IP ownership via CARP (IP proto 112) and live TCP state replication over pfsync (IP proto 240)—then cut the master cable mid-stream!"
+labId: "04-openbsd-carp-pfsync-ha"
+number: 4
+difficulty: "Advanced"
+estimatedMinutes: 35
+---
+
+## Node & Interface Addressing Table
+
+| Node | Guest OS / Appliance | Interfaces | Virtual / Physical Addressing |
+| :--- | :--- | :--- | :--- |
+| `lan-client` (`node-lan-client`) | Alpine Linux | `eth0` (`52:54:00:40:01:50`) | `10.20.1.50/24` (default gw = VIP `10.20.1.1`) |
+| `fw-master` (`node-fw-master`) | OpenBSD (`advskew 10`) | `vio0`, `vio1`, `vio2` | `.1.2/24`, `198.51.100.2/24`, `172.16.254.1/30` (`pfsync0`) |
+| `fw-backup` (`node-fw-backup`) | OpenBSD (`advskew 100`) | `vio0`, `vio1`, `vio2` | `.1.3/24`, `198.51.100.3/24`, `172.16.254.2/30` (`pfsync0`) |
+| `carp0` / `carp1` (Shared VIPs) | OpenBSD `CARP` | `vhid 10` / `vhid 20` | `10.20.1.1` (`00:00:5e:00:01:0a`) / `198.51.100.1` (`..:14`) |
+| `wan-srv` (`node-wan-srv`) | Alpine Linux | `eth0` (`52:54:00:40:99:80`) | `198.51.100.80/24` (default gw = VIP `198.51.100.1`) |
+
+---
+
+## Step-by-Step Console Walkthrough
+
+### Step 1: Configure Endpoints & Physical Underlay Links (+ `carp.preempt=1`)
+
+```sh node=node-lan-client title="Configure lan-client pointing at CARP VIP 10.20.1.1"
+ip addr flush dev eth0
+ip addr add 10.20.1.50/24 dev eth0
+ip link set eth0 up
+ip route replace default via 10.20.1.1
+```
+
+```sh node=node-wan-srv title="Configure wan-srv pointing at CARP VIP 198.51.100.1"
+ip addr flush dev eth0
+ip addr add 198.51.100.80/24 dev eth0
+ip link set eth0 up
+ip route replace default via 198.51.100.1
+```
+
+```sh node=node-fw-master title="Configure vio0..vio2 + carp.preempt=1 on fw-master"
+ifconfig vio0 inet 10.20.1.2 netmask 255.255.255.0 up
+ifconfig vio1 inet 198.51.100.2 netmask 255.255.255.0 up
+ifconfig vio2 inet 172.16.254.1 netmask 255.255.255.252 up
+sysctl net.inet.ip.forwarding=1
+sysctl net.inet.carp.preempt=1
+```
+
+```sh node=node-fw-backup title="Configure vio0..vio2 + carp.preempt=1 on fw-backup"
+ifconfig vio0 inet 10.20.1.3 netmask 255.255.255.0 up
+ifconfig vio1 inet 198.51.100.3 netmask 255.255.255.0 up
+ifconfig vio2 inet 172.16.254.2 netmask 255.255.255.252 up
+sysctl net.inet.ip.forwarding=1
+sysctl net.inet.carp.preempt=1
+```
+
+### Step 2: Bring Up `carp0`, `carp1`, `pfsync0`, and Stateful `pf`
+
+```sh node=node-fw-master title="Create CARP (advskew 10 = MASTER) + pfsync0 on fw-master"
+ifconfig carp0 create vhid 10 pass etherloomha carpdev vio0 advskew 10 inet 10.20.1.1 netmask 255.255.255.0 up
+ifconfig carp1 create vhid 20 pass etherloomha carpdev vio1 advskew 10 inet 198.51.100.1 netmask 255.255.255.0 up
+ifconfig pfsync0 syncdev vio2 up
+cat << 'EOF' > /etc/pf.conf
+set skip on lo
+block all
+pass quick on vio2 proto pfsync keep state (no-sync)
+pass quick on { vio0, vio1 } proto carp keep state (no-sync)
+pass inet proto { tcp, udp, icmp } from 10.20.1.0/24 to 198.51.100.0/24 keep state
+EOF
+pfctl -f /etc/pf.conf && pfctl -e
+```
+
+```sh node=node-fw-backup title="Create CARP (advskew 100 = BACKUP) + pfsync0 on fw-backup"
+ifconfig carp0 create vhid 10 pass etherloomha carpdev vio0 advskew 100 inet 10.20.1.1 netmask 255.255.255.0 up
+ifconfig carp1 create vhid 20 pass etherloomha carpdev vio1 advskew 100 inet 198.51.100.1 netmask 255.255.255.0 up
+ifconfig pfsync0 syncdev vio2 up
+cat << 'EOF' > /etc/pf.conf
+set skip on lo
+block all
+pass quick on vio2 proto pfsync keep state (no-sync)
+pass quick on { vio0, vio1 } proto carp keep state (no-sync)
+pass inet proto { tcp, udp, icmp } from 10.20.1.0/24 to 198.51.100.0/24 keep state
+EOF
+pfctl -f /etc/pf.conf && pfctl -e
+```
+
+### Step 3: Cut `fw-master`'s Cable Mid-TCP-Transfer!
+Start **Record `.pcap`** on **`link-client-lan`**, stream 10 ticks on `wan-srv:7000`, connect from `lan-client`, and click **Cut Cable** on **`link-master-lan`** right after `TICK_3`:
+
+```sh node=node-wan-srv title="Start 10-second streaming TCP responder on wan-srv:7000"
+sh -c 'i=1; while [ $i -le 10 ]; do echo "TICK_$i_VIA_HA_CLUSTER"; sleep 1; i=$((i+1)); done | nc -l -p 7000 &'
+```
+
+```sh node=node-lan-client title="Connect live TCP stream & cut link-master-lan after TICK_3!"
+nc 198.51.100.80 7000
+```
+
+---
+
+## What to Look For in Wireshark & `tcpflowy`
+- **Wireshark Display Filters**: `ip.proto == 112` (`CARP` multicast `224.0.0.18` with `ip.ttl == 255`) and `ip.proto == 240` (`pfsync` state sync on `link-pfsync`).
+- **In `tcpflowy` (`link-client-lan`)**: Conversation `10.20.1.50 ↔ 198.51.100.80:7000` finishes **`COMPLETE (FIN)`** with **zero `RST`s**, reconstructing all 10 `TICK_1..TICK_10` lines across physical router failover!

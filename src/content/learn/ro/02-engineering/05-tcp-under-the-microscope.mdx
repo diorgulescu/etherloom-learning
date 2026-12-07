@@ -1,0 +1,186 @@
+---
+title: "TCP sub microscop — Three-Way Handshake, aritmetica SEQ/ACK, ferestre glisante și pierderi în tcpflowy"
+subtitle: "Comparație UDP vs. TCP, de ce SEQ numără octeți de date și nu pachete, scalarea ferestrei (BDP), închiderea FIN vs. RST și disecția unei legături cu latență 80ms și pierderi 5% în tcpflowy."
+track: "02-engineering"
+chapterOrder: 5
+difficulty: "Intermediate"
+estimatedMinutes: 32
+linkedLabId: "05-tcp-handshakes-window-loss"
+---
+
+import { PacketXRay, UnderTheHood, EtherloomLabCard } from '../../../../components/interactive';
+
+## 1. Cum construiești un flux sigur de octeți peste cărți poștale nesigure
+
+Oprește-te o clipă asupra unei realități fundamentale despre Nivelul 2 (Ethernet) și Nivelul 3 (IP): **niciunul dintre ele nu garantează că pachetul tău va ajunge vreodată la destinație.**
+
+Orice router aglomerat de pe un traseu cu 12 hop-uri prin Europa poate arunca Pachetul #17 dintr-o descărcare de 100 de pachete fără să anunțe nici emițătorul, nici receptorul. Pachetul #18 poate ocoli pe o rută alternativă și sosi înaintea Pachetului #16. Modelul IP poartă numele de **livrare de tip *best-effort*** — iar tocmai lipsa verificărilor costisitoare la Nivelul 3 permite routerelor de nucleu să comute terabiți pe secundă.
+
+Deasupra acestei fundații imprevizibile, **Nivelul 4 (`Transport`)** pune la dispoziția aplicațiilor două filosofii complet opuse:
+
+| Criteriu | **UDP (`RFC 768` — Antet de 8 octeți)** | **TCP (`RFC 9293` — Antet de 20–60 octeți)** |
+| :--- | :--- | :--- |
+| **Abstracție oferită** | **Datagrame discrete** (`1 send()` = `1` pachet) | **Flux continuu de octeți (`byte stream`)** |
+| **Cost de inițiere** | **`0` RTT** — trimite date din primul pachet | **`1` RTT** (`SYN → SYN,ACK → ACK`) |
+| **Pierderi și ordine** | Fără recuperare în kernel (aplicația decide) | Numerotare `SEQ`/`ACK`, reordonare și retransmitere automată |
+| **Controlul ritmului** | Trimite instantaneu cât cere aplicația | **Controlul fluxului (`rwnd`)** + **Controlul congestiei (`cwnd`)** |
+| **Utilizare ideală** | DNS (`:53`), WireGuard (`:51820`), QUIC/HTTP3, VoIP | SSH, HTTP/1.1 & HTTP/2, BGP (`:179`), baze de date, `9P2000` |
+
+Imaginează-ți că trimiți prin poștă un manuscris de 500 de pagini, câte o pagină pe o carte poștală, peste un ocean unde 5% dintre cărțile poștale sunt luate de vânt. **TCP** rezolvă impecabil problema **numerotând fiecare caracter individual din manuscris**, păstrând în memorie o copie a paginilor neconfirmate și negociind permanent câte pagini pot zbura simultan pe fir (**fereastra glisantă / `sliding window`**).
+
+---
+
+## 2. Mecanica internă TCP: Handshake, aritmetica `SEQ`/`ACK` pe octeți și închiderea sesiunii
+
+Explorează câmpurile `Sequence Number`, `Acknowledgment Number`, `TCP Flags`, `Window Size` și `Options` în `<PacketXRay />` de mai jos înainte să urmărim calculele pe fir:
+
+<PacketXRay protocol="tcp" defaultField="tcp_seq" />
+
+### 2.1 Inițierea în trei pași (`Three-Way Handshake`) și rolul `ISN`
+
+Înainte de a transmite un singur octet util al aplicației, clientul și serverul își sincronizează două contoare independente pe 32 de biți printr-un schimb de trei segmente:
+
+```text
+  tcp-client (10.50.0.10:54112)                            tcp-server (10.50.0.20:9090)
+        │                                                                │
+        │  1. [SYN]      Seq brut=0x9a410c20 (Seq rel=0), Len=0          │
+        │     Opțiuni: MSS=1460, SACK_PERM, WS=7 (×128), TSval           │
+        ├───────────────────────────────────────────────────────────────▶│
+        │  2. [SYN, ACK] Seq brut=0x3f809100 (Seq rel=0), Ack=1, Len=0   │
+        │     Opțiuni: MSS=1460, SACK_PERM, WS=7 (×128), TSval/TSecr     │
+        │◀───────────────────────────────────────────────────────────────┤
+        │  3. [ACK]      Seq rel=1, Ack rel=1, Len=0    [ESTABLISHED!]   │
+        ├───────────────────────────────────────────────────────────────▶│
+```
+
+Trei detalii din aceste trei linii lămuresc jumătate dintre întrebările pe care ți le pui când privești o captură în Wireshark sau `tcpflowy`:
+1. **Numărul inițial de secvență aleator criptografic (`ISN — Initial Sequence Number`)**: Niciuna dintre părți nu pornește pe fir de la valoarea `0`! Fiecare kernel generează `ISN`-ul printr-o funcție criptografică peste `(IP Sursă, Port Sursă, IP Dest, Port Dest, cheie_secretă) + ceas` (RFC 6528), astfel încât un atacator extern să nu poată ghici numărul de secvență pentru a injecta pachete false. Pentru lizibilitate, **`tcpflowy` și Wireshark scad automat `ISN`-ul inițial și îți afișează numere relative curate (`0, 1, 1449...`)**!
+2. **„Octetul fantomă” consumat de `SYN` și `FIN`**: Observă că segmentul `#1` are **`Len = 0`** (zero octeți de date), și totuși segmentul `#2` confirmă **`Ack = 1`**! De ce? Fiindcă atât fanionul **`SYN`**, cât și fanionul **`FIN`** consumă **exact `1` poziție în spațiul numerelor de secvență**, garantând astfel că deschiderea și închiderea conexiunii sunt confirmate fiabil!
+3. **Opțiunile negociate exclusiv în `SYN` (`MSS`, `Window Scale`, `SACK`)**: Dimensiunea maximă a segmentului (`MSS = 1460` pe Ethernet cu MTU `1500`: `1500 − 20B IPv4 − 20B TCP = 1460`, respectiv `1448` octeți de date când opțiunea TCP Timestamps ocupă 12 octeți!), confirmările selective (`SACK_PERM`) și factorul `Window Scale` pot fi negociate **doar** în primele două pachete `SYN` / `SYN,ACK`.
+
+### 2.2 De ce `SEQ` numără *octeți de date*, și NU pachete!
+
+Mulți începători se așteaptă ca `Seq` să crească din `1` în `1` (`1, 2, 3...`) la fiecare pachet trimis. **Fals!** Câmpul `SEQ` reprezintă **indexul primului octet de payload din acel segment**, iar câmpul **`ACK` indică următorul octet cumulativ așteptat de receptor**:
+- Dacă după `Seq=1, Ack=1` clientul trimite șirul `"SALUT"` (`5` octeți), segmentul are **`Seq = 1, Len = 5`** (ocupând pozițiile `1, 2, 3, 4, 5`).
+- Serverul răspunde cu **`Ack = 6`** (*„Am primit fără goluri toți octeții până la `5` inclusiv; trimite-mi în continuare începând cu octetul `6`!”*).
+- Dacă apoi clientul emite două segmente pline de câte `1.448` octeți unul după altul, primul poartă **`Seq = 6, Len = 1448`**, iar al doilea poartă **`Seq = 1454, Len = 1448`** (`6 + 1448 = 1454`)!
+
+### 2.3 Închiderea politicoasă în 4 pași (`FIN` + `TIME_WAIT`) vs. întreruperea bruscă (`RST`)
+
+O conexiune TCP este formată din **două conducte unidirecționale independente** (`Client → Server` și `Server → Client`):
+- **Închiderea ordonată (`FIN`)**: Fiecare parte își închide propriul sens de scriere cu `FIN, ACK` (`+1` număr de secvență). Partea care inițiază închiderea activă rămâne la final în starea **`TIME_WAIT`** (~`60` de secunde = `2 × MSL`) pentru a absorbi eventualele pachete întârziate pe Internet.
+- **Resetarea imediată (`RST`)**: Nu cere confirmare și distruge instantaneu starea conexiunii! Apare în trei situații clare: (1) conectare la un port închis pe care nu ascultă niciun proces, (2) respingere activă din firewall (`block return` în OpenBSD `pf` / `REJECT` în `nftables`), sau (3) închiderea forțată a unui socket care mai avea date necitite în buffer.
+
+---
+
+## 3. Fereastra glisantă, produsul `BDP` și pierderile de pachete în `tcpflowy`
+
+### 3.1 Controlul fluxului (`rwnd`), scalarea ferestrei (`RFC 7323`) și calculul `BDP`
+
+Dacă pe legătura transcontinentală din **Laboratorul 05** (`RTT = 160 ms`, adică `80 ms` pe sens) `tcp-client` s-ar opri după fiecare segment de `1.448` octeți ca să aștepte confirmarea `ACK`, viteza maximă ar fi ridicolă: `1.448 B / 0,160 s ≈ 9 KB/s`!
+
+Pentru a utiliza la maximum o fibră rapidă cu latență mare, volumul de octeți trimiși și încă neconfirmați aflați simultan „în zbor pe cablu” trebuie să acopere **produsul lățime de bandă × întârziere (`BDP — Bandwidth-Delay Product`)**:
+
+```text
+  BDP = Lățime de bandă × RTT
+```
+
+Pe o legătură de `100 Mbps` cu `RTT = 160 ms`, `BDP = 12,5 MB/s × 0,160 s = 2.000.000 octeți` (`~2 MB` simultan pe fir)! Însă câmpul clasic `Window Size` din antetul TCP are doar **16 biți** (`maxim 65.535` octeți = `64 KB`)! Extensia **RFC 7323 (`Window Scaling`)** rezolvă această limitare negociind în pachetul `SYN` un exponent de multiplicare `WS` (`0..14`): cu **`WS = 7`**, valoarea din antet se înmulțește cu `2⁷ = 128`, extinzând fereastra până la **`1 GiB`**!
+
+Distinge întotdeauna cele **două ferestre ale TCP** — emițătorul transmite în limita `min(rwnd, cwnd)`:
+1. **Fereastra de recepție (`rwnd` — Controlul fluxului)**: Anunțată explicit în fiecare antet TCP de către receptor pentru a-și proteja propria memorie RAM. Dacă aplicația receptoare nu mai citește din socket, `rwnd` scade la **`0` (`TCP ZeroWindow`)**, punând emițătorul pe pauză fără pierderi!
+2. **Fereastra de congestie (`cwnd` — Controlul congestiei)**: Calculată *intern* în kernelul emițătorului (**CUBIC**, **NewReno** sau **BBR**) pentru a proteja routerele intermediare de suprasolicitare!
+
+### 3.2 Ce se întâmplă pe un fir cu `80 ms` latență și `5%` pierderi (`Laboratorul 05`)
+
+Urmărește acum exact ce îți arată disectorul vizual **`tcpflowy`** din Etherloom când transmiți `128 KB` pe cablul **`link-lossy-wan`** (`80 ms` latență + `5%` pierdere de pachete):
+
+```text
+  tcp-client (10.50.0.10)            link-lossy-wan (80ms, 5% loss)            tcp-server (10.50.0.20)
+        │                                                                            │
+        │ ── [PSH,ACK] Seq=1    Len=1448 ──────✕  PIERDUT PE FIR (5% LOSS)!          │
+        │ ── [PSH,ACK] Seq=1449 Len=1448 ───────────────────────────────────────────▶│ [Gol la 1..1448! Păstrează 1449..2896]
+        │ ◀─ [ACK]     Ack=1 (Dup ACK #1 • SACK=1449-2897) ──────────────────────────┤ "Tot octetul 1 îl aștept!"
+        │ ── [PSH,ACK] Seq=2897 Len=1448 ───────────────────────────────────────────▶│
+        │ ◀─ [ACK]     Ack=1 (Dup ACK #2 • SACK=1449-4345) ──────────────────────────┤
+        │ ── [PSH,ACK] Seq=4345 Len=1448 ───────────────────────────────────────────▶│
+        │ ◀─ [ACK]     Ack=1 (Dup ACK #3 • SACK=1449-5793) ──────────────────────────┤
+  [3× Dup ACK == FAST RETRANSMIT! Înjumătățește cwnd și retrimite Seq=1 pe loc!]     │
+        │ ══ [RETRANS] Seq=1    Len=1448 ═══════════════════════════════════════════▶│ [Gol umplut! Predă 1..5792 aplicației!]
+        │ ◀─ [ACK]     Ack=5793 (Salt cumulativ!) ───────────────────────────────────┤
+```
+
+Observă eleganța mecanismului **Fast Retransmit + `SACK` (`Selective Acknowledgment`, RFC 2018)**:
+- Deoarece `Seq=1` s-a pierdut, dar `Seq=1449`, `2897` și `4345` au sosit, `tcp-server` nu are voie să avanseze confirmarea cumulativă `Ack` dincolo de `1` — așa că pentru *fiecare* pachet sosit după gol trimite imediat o **confirmare duplicată (`Duplicate ACK = 1`)**, atașând în opțiunea `SACK` blocurile pe care le are deja salvate!
+- Când primește **3 confirmări duplicate**, `tcp-client` nu mai așteaptă expirarea cronometrului lent `RTO` — retrimite pe loc *doar* segmentul lipsă `Seq=1..1448` (**Fast Retransmit**), dar își reduce fereastra `cwnd` considerând pierderea drept semn de congestie.
+- Această reducere repetată a lui `cwnd` este descrisă de celebra **ecuație Mathis**:
+
+```text
+  BW_max ≤ MSS / (RTT × √p)
+```
+
+La `RTT = 0,160 s` și `p = 0,05` (`5%` pierderi), debitul unei singure conexiuni TCP clasice scade dramatic la ~`40 KB/s` (`~320 Kbps`), indiferent cât de rapidă este placa de rețea! Iar la `15%` pierderi, chiar și pachetele retransmise se pot pierde, declanșând **Exponential Backoff pe `RTO`** (pauze care se dublează: `0,4s → 0,8s → 1,6s → 3,2s`)!
+
+<UnderTheHood title="Evoluția controlului congestiei: algoritmi bazați pe pierdere (NewReno / CUBIC) vs. BBR" tag="Stive TCP în Linux & BSD">
+Algoritmii clasici — **NewReno** (implicit în OpenBSD) și **CUBIC** (implicit în Linux și FreeBSD 14+) — interpretează *orice* pachet pierdut drept o coadă plină într-un router, tăind agresiv `cwnd`.
+
+Algoritmul **BBR (*Bottleneck Bandwidth and Round-trip propagation time*)** măsoară continuu rata reală de livrare și `RTT`-ul minim al căii, menținând un debit ridicat chiar și pe legături WAN sau radio cu `1–5%` pierderi aleatoare!
+</UnderTheHood>
+
+---
+
+## 4. Comparație CLI multi-OS: inspectarea stării TCP și a `cwnd` în Linux și BSD
+
+Când diagnostichezi o conexiune lentă în producție, poți citi direct din kernel valorile curente pentru `cwnd`, `RTT` și numărul de retransmiteri:
+
+### 4.1 Pe Linux (`ss -ti` și `sysctl`)
+
+```sh os="Linux (Alpine / Debian)" title="Afișează în timp real cwnd, RTT, MSS și octeții retransmiși per socket pe Linux"
+# -t = TCP, -i = metrici interne TCP din kernel (cwnd, rtt, wscale, retrans!)
+ss -tni
+sysctl net.ipv4.tcp_congestion_control net.ipv4.tcp_window_scaling net.ipv4.tcp_sack
+```
+
+```text
+State   Recv-Q  Send-Q   Local Address:Port    Peer Address:Port
+ESTAB   0       36200    10.50.0.10:54112      10.50.0.20:9090
+	 cubic wscale:7,7 rto:364 rtt:161.4/2.1 mss:1448 cwnd:10 bytes_retrans:5792
+```
+
+### 4.2 Pe FreeBSD, OpenBSD și NetBSD: telemetria stivei TCP
+
+```sh os="FreeBSD / OpenBSD / NetBSD" title="Verifică socket-urile active, algoritmul de congestie și contoarele de retransmitere în BSD"
+# FreeBSD: listare socket-uri TCP + algoritmul de congestie activ (cubic / newreno)
+sockstat -4c
+sysctl net.inet.tcp.cc.algorithm net.inet.tcp.rfc1323
+netstat -sp tcp | grep -E "data packets|retransmit|duplicate ack"
+
+# OpenBSD: inspectare cozi Send-Q/Recv-Q, stări TCP și statistici SACK / retransmiteri
+netstat -na -f inet -p tcp
+sysctl net.inet.tcp.rfc1323 net.inet.tcp.sack
+netstat -s -p tcp | grep -E "retransmit|completely duplicate|out-of-order"
+
+# NetBSD: socket-uri active și modulul de control al congestiei
+sockstat -4 -c
+sysctl net.inet.tcp.congctl.selected
+```
+
+---
+
+## 5. Exercițiu practic pe fir în Etherloom: disecție vizuală în `tcpflowy`
+
+Deschide **Laboratorul 05** în Etherloom — unde cablul `link-lossy-wan` este preconfigurat cu **`80 ms` latență pe sens (`160 ms` RTT)** și **`5%` pierderi de pachete** — pentru a urmări vizual fiecare retransmitere în **`tcpflowy`**:
+
+<EtherloomLabCard labId="lab-05-tcp-dissection" />
+
+### Verifică singur pe fir
+
+1. **Măsoară `RTT`-ul de `160 ms`**: Pornește `tcp-client` (`10.50.0.10/24`) și `tcp-server` (`10.50.0.20/24`) și verifică latența dus-întors cu `ping -c 5 10.50.0.20`.
+2. **Transmite `128 KB` și disecă în `tcpflowy`**: Activează **Record `.pcap`** pe **`link-lossy-wan`**, transmite fluxul de `128 KB` pe portul `9090` și apasă **Stop & Dissect with `tcpflowy`**.
+3. **Analizează diagrama `Sequence Timeline`**:
+   - Urmărește inițierea `SYN → SYN,ACK → ACK` și saltul ferestrei după aplicarea factorului `Window Scale`.
+   - Identifică insignele roșii **`OUT-OF-ORDER`** și **`RETRANS`**, iar chiar deasupra lor observă șirul de confirmări **`Duplicate ACK`** blocate pe numărul octetului lipsă!
+   - În fila **Stream Payload & DPI**, verifică faptul că toți cei `131.072` de octeți au fost livrați fără erori aplicației!
+4. **Demonstrează ecuația Mathis pe viu**: Mută cursorul **Packet Loss** de pe `link-lossy-wan` la **`0%`**, apoi la **`15%`**, repetând transferul de `128 KB` și comparând durata totală și pauzele de `RTO` în `tcpflowy`!
+
+Felicitări pentru finalizarea **Modulului 02 (`Ingineria fundamentală a rețelelor`)**! Știi acum să proiectezi subrețele CIDR direct în binar, să construiești routere pe Linux și BSD, să segmentezi switch-uri prin trunk-uri VLAN `802.1Q`, să urmărești tabele de stări NAT și să diagnostichezi pierderi TCP sub microscop. În **Modulul 03 (`Sisteme de operare, firewall-uri și protocoale Internet`)**, urcăm la firewall-uri cu stare (`OpenBSD pf`), clustere HA cu failover sub o secundă (`CARP + pfsync`), rutare globală `eBGP` (`MikroTik CHR ↔ OpenBSD`), tuneluri `WireGuard` și stive `/net` distribuite în Plan 9!

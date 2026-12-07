@@ -1,0 +1,170 @@
+---
+title: "Inside the Living System — Processes, Signals & Reading Logs"
+subtitle: "How programs come alive via fork() and exec(), why exit code 0 means success, how to read ps aux and top, steer background jobs, send polite SIGTERM vs SIGKILL signals, and watch live logs with tail -f."
+track: "00-unix-and-terminal"
+chapterOrder: 5
+difficulty: "Beginner"
+estimatedMinutes: 23
+linkedLabId: "lab-00-unix-terminal-sandbox"
+---
+
+import { UnderTheHood, EtherloomLabCard } from '../../../../components/interactive';
+
+## 1. Programs on Disk vs. Living Processes in RAM
+
+On your SSD, `/bin/ls` or `/usr/sbin/sshd` is an inert file—just cold bytes of machine code sitting quietly on flash storage, like a cake recipe printed in a cookbook. The instant you ask the kernel to run that file, it becomes a **process**: a living execution instance in RAM with its own private virtual memory space, open file descriptors (`0`, `1`, `2`, plus network sockets), security credentials (`UID`/`GID`), environment variables, and a unique integer badge called its **Process ID (`PID`)**.
+
+If three engineers open SSH connections to the same FreeBSD router at the same time, there is still only **one** `/usr/sbin/sshd` binary on disk—but **four** separate `sshd` processes in RAM, each carrying its own distinct `PID`!
+
+### The Family Tree Starting at `PID 1`, Exit Codes (`$?`), and `PATH`
+
+Every process on a UNIX system has a parent—recorded as its **Parent Process ID (`PPID`)**—tracing all the way back to **`PID 1`**, the very first userspace process launched by the kernel at the end of boot:
+
+```text
+  Kernel Boot ──► PID 1: init / OpenRC (Alpine) / systemd (Debian) / BSD init + /etc/rc
+                    ├──► PID 312: syslogd         (Background log collector daemon)
+                    ├──► PID 448: sshd            (Listening for incoming SSH on TCP :22)
+                    └──► PID 510: login ──► PID 518: -sh (Your interactive shell!)
+                                              └──► PID 842: ping 10.0.0.20 (PPID = 518)
+```
+
+Notice those background services whose names end in the letter **`d`** (`syslogd`, `sshd`, `bgpd`, `ntpd`): in UNIX terminology, a long-running background service detached from any interactive terminal is called a **daemon** (the direct counterpart of "Windows Services" in `services.msc`).
+
+<UnderTheHood title="How UNIX Gives Birth to Every Process: fork() + execve() & Why Exit Code 0 Means Success">
+  How does your shell (`PID 518`) actually launch `ping` (`PID 842`)? Through one of the cleanest two-step dances in computer science:
+  1. **`fork()`**: The shell asks the kernel to **clone itself**, creating child process `PID 842` (`PPID = 518`) using fast Copy-on-Write page tables. Between `fork()` and `execve()`, the child inherits its parent's current directory (`pwd`), environment variables, and file descriptors—which is the exact moment the shell rewires `fd 0` / `fd 1` if you asked for redirection or a pipe!
+  2. **`execve("/bin/ping", ...)`**: Child `PID 842` replaces its memory image with the `/bin/ping` binary while keeping its `PID` (`842`) and rewired streams!
+  3. **`exit(status)` & `waitpid()`**: When `ping` finishes, it hands an integer **exit status (`0–255`)** back to its parent shell, stored automatically in the special variable **`$?`**. Why does **`0` mean success** while `1..255` mean failure? Because there is only **one** way for a command to succeed completely (`0` problems!), whereas there are dozens of distinct failure reasons (`1` = general failure/no match, `2` = bad syntax, `127` = command not found, `130` = interrupted by `Ctrl+C`!).
+</UnderTheHood>
+
+### Environment Variables & How the Shell Finds Commands (`PATH`)
+
+Every process also inherits a dictionary of `KEY=VALUE` strings called **environment variables**. How did your shell know that typing `ls` meant `/bin/ls` without you typing the full path? It searched each colon-separated directory listed inside **`$PATH`** from left to right!
+
+```sh node=node-alpine-box title="Inspect PID, PPID, exit codes ($?), and environment variables ($PATH)"
+# 1. Print your current shell's PID ($$) and check how $? tracks success (0) vs failure (!= 0):
+echo "My shell PID is: $$"
+ls /etc/hosts >/dev/null
+echo "Exit code after valid command: $?"
+
+ls /nonexistent-folder 2>/dev/null
+echo "Exit code after failed command: $?"
+
+# 2. Inspect PATH and use 'which' (or POSIX 'command -v') to see which binary runs:
+echo "$PATH"
+command -v ls ip vi
+
+# 3. Export a custom environment variable so child processes inherit it:
+export LAB_STUDENT="alex"
+sh -c 'echo "Child shell inherited LAB_STUDENT=$LAB_STUDENT"'
+```
+
+---
+
+## 2. Observing & Controlling Processes: `ps aux`, `top`, and Job Control
+
+Whenever a server feels sluggish, a port is mysteriously occupied, or a command freezes, Windows users press `Ctrl+Shift+Esc` for Task Manager and Mac users press `⌘Space → Activity Monitor`. In any UNIX terminal—even over a minimal serial console—you have two surgical X-ray tools: **`ps` (*process status*)** and **`top`** (or colorful **`htop`**).
+
+### Reading `ps aux` & `top` Without Guessing
+
+The BSD-style flag bundle **`ps aux`** (`a` = all users' terminal processes, `u` = user-oriented resource columns, `x` = include background daemons without a terminal!) works identically across **Alpine (full `ps` / BusyBox `ps`), Debian, FreeBSD, OpenBSD, NetBSD, and macOS**:
+
+```sh node=node-freebsd-box title="Take a snapshot of every running process on FreeBSD"
+ps aux | head -n 12
+```
+
+Here is how to decode the columns you see in `ps aux` and `top` (press **`q`** to quit `top` anytime!):
+
+- **`USER` & `PID`**: Which account owns the process and its unique numeric Process ID.
+- **`%CPU` & Load Averages (`load average: 0.15, 0.08, 0.04`)**: The three load numbers at the top of `top` (or `uptime`) show average runnable demand over the last **1, 5, and 15 minutes**. On a `1-vCPU` VM, `1.00` means 100% busy with zero queue; on a `4-core` host, `4.00` means all 4 cores are full.
+- **`VSZ` (`VIRT`) vs. `RSS` (`RES`)**: Beginners often panic at huge `VSZ` numbers! **`VSZ`** (*Virtual Size*) is merely reserved address space (including shared libraries and unmapped pages). **`RSS` (*Resident Set Size*)** is the **actual physical RAM** currently occupied by that process!
+- **`STAT` (Process State Letter)**:
+  - **`R` (*Running / Runnable*)**: Actively executing on a CPU core right now.
+  - **`S` / `I` (*Interruptible Sleep / Idle*)**: Calmly waiting for a keystroke, timer, or network packet (`99%` of daemons spend their lives in `S`, using `0.0%` CPU!).
+  - **`D` (*Uninterruptible Disk Sleep*)**: Waiting inside the kernel for hardware storage/NFS I/O to finish.
+  - **`T` (*Stopped / Traced*)**: Paused in RAM (for instance, because you pressed `Ctrl+Z`!).
+  - **`Z` (*Zombie*)**: A process that has *already exited* (`0` bytes of RAM used!), whose tiny exit-code entry remains in the process table only until its buggy parent calls `wait()`.
+
+### Foreground vs. Background Jobs (`&`, `Ctrl+Z`, `jobs`, `bg`, `fg`, `tmux`)
+
+You only have one serial console window open, yet you want to run a TCP listener (`nc -lk 8080`) *and* keep typing other commands in the same shell. UNIX **job control** makes multitasking effortless:
+
+- **Append `&` at the end of a command** (`sleep 120 &`) to start it immediately in the **background**, giving your prompt right back and printing `[1] <PID>`.
+- **Already started a slow foreground command?** Press **`Ctrl+Z`** (*SIGTSTP*) to **pause (freeze)** it cleanly, then type **`bg`** to let it keep running in the background—or **`fg`** to bring it back to the foreground!
+- **`jobs`**: Lists every background/stopped job owned by your current shell session.
+- **Surviving SSH disconnects**: If your SSH window closes, child processes receive `SIGHUP`. Prefix critical long tasks with **`nohup cmd &`**—or run inside **`tmux`** (*terminal multiplexer*, pre-installed in **OpenBSD's base system** and installable everywhere else!), which keeps multiple panes and sessions alive on the server even if you close your laptop!
+
+---
+
+## 3. Signals: Why `kill` Really Means *"Send a Polite Message"*
+
+Newcomers understandably flinch at the dramatic name of the **`kill`** command! In 1970s Bell Labs shorthand, `kill` was actually the general-purpose system call (`kill(pid, sig)`) for **sending any tiny asynchronous notification—called a POSIX signal—to a process**.
+
+Most signals do not "murder" anything violently—they ask the program nicely to clean up, reload its config, or stop! Memorize these **four essential signals** and you will handle stuck services like a seasoned SRE:
+
+| Signal Name | Number | How You Trigger It | What the Process & Kernel Actually Do |
+| :--- | :---: | :--- | :--- |
+| **`SIGHUP`** (*Hangup*) | **`1`** | `kill -HUP <PID>` | Tells daemons (`sshd`, `syslogd`, `bgpd`, `nginx`) to **re-read their `/etc` config file** on the fly with **zero downtime**! |
+| **`SIGINT`** (*Interrupt*) | **`2`** | Pressing **`Ctrl+C`** | Polite keyboard interrupt telling a foreground tool (`ping`, `tcpdump`) to print its final summary statistics and exit cleanly. |
+| **`SIGTERM`** (*Terminate*) | **`15`** | **`kill <PID>`** *(Default!)* | **Polite shutdown request!** Allows the process to flush open files, commit database transactions, close TCP sockets (`FIN`), and remove lockfiles. |
+| **`SIGKILL`** (*Sure Kill*) | **`9`** | `kill -9 <PID>` | **Last-resort kernel eviction!** The process **cannot catch or ignore `9`**—the kernel tears down its memory and descriptors immediately without letting the app save state. |
+
+**Golden Rule of Operations**: Always try plain **`kill <PID>` (`SIGTERM 15`) first**, wait two seconds (`ps -p <PID>`), and reach for **`kill -9 <PID>` (`SIGKILL 9`) ONLY** if the process is genuinely wedged and ignores `SIGTERM`! *(Bonus tip: `pkill nc` or `killall nc` lets you signal processes by name, though always double-check with `pgrep -l nc` first!)*
+
+```sh node=node-alpine-box title="Practice background jobs, PID lookup, and polite SIGTERM (15)"
+# 1. Launch a harmless 300-second background job with '&':
+sleep 300 &
+jobs
+
+# 2. Locate its exact PID in the process table:
+ps aux | grep "[s]leep 300"
+
+# 3. Terminate it politely with default SIGTERM (15) using $! (PID of last background job):
+kill "$!"
+sleep 1
+jobs
+```
+
+*(Clever UNIX trick in line 2 above: writing `grep "[s]leep"` matches the text `sleep`, while preventing `grep` from matching its own command string `[s]leep` in `ps aux`!)*
+
+---
+
+## 4. System Detective Work: Reading Logs (`dmesg`, `/var/log/`, `tail -f`, and `journalctl`)
+
+When a network interface refuses to come up, an SSH key gets rejected, or a firewall silently drops your connection, guessing at random changes wastes hours. Experienced engineers never guess—they open the **system logs** and let the kernel and daemons tell them the exact line and reason!
+
+### 1. The Kernel Ring Buffer (`dmesg`)
+
+From the very first millisecond of boot—long before disk filesystems or logging daemons even start—the kernel records every detected CPU feature, VirtIO disk (`vda` / `vtbd0`), network card MAC address (`eth0` / `vtnet0` / `vio0`), and link-state change inside an in-RAM circular buffer inspected with **`dmesg`**:
+
+```sh node=node-freebsd-box title="Inspect hardware & network card discovery inside the kernel ring buffer"
+dmesg | grep -iE "vtnet|eth|ether|memory" | head -n 15
+```
+
+### 2. Plain-Text `/var/log/` (`syslogd`) vs. Debian `systemd` (`journalctl`)
+
+Once the system finishes booting, you will encounter two logging architectures across UNIX families:
+
+- **Classic Plain-Text `syslogd` (`FreeBSD`, `OpenBSD`, `NetBSD`, `Alpine Linux`, `OpenWrt`)**: Every event is written straight into crisp plain-text files inside **`/var/log/`** that work immediately with `less`, `grep`, `awk`, and **`tail -f`**:
+  - `/var/log/messages`: General system, kernel, and service events.
+  - `/var/log/auth.log` (or `/var/log/authlog` on OpenBSD): Every SSH login, failed password, `sudo`, and `doas` invocation!
+  - `/var/log/daemon` (or `/var/log/daemon.log`): Background routing (`bgpd`) and DHCP/DNS service events.
+  - `/var/log/pflog`: Binary `pcap`-formatted packet log written by OpenBSD `pflogd`—readable directly via `tcpdump -nettr /var/log/pflog`!
+- **`systemd-journald` (`Debian`, `Ubuntu`, `Fedora`)**: Stores structured, indexed binary logs queried with **`journalctl`**:
+  - `journalctl -xe`: Jump to recent errors with explanatory context.
+  - `journalctl -u ssh -f`: Follow (`-f`) logs strictly for the `ssh` service unit in real time.
+  - `journalctl -k`: Equivalent to `dmesg` (kernel messages only).
+
+### The Two-Terminal Debugging Superpower: Live `tail -f`
+
+Whenever you troubleshoot a network service or firewall rule in Etherloom, open a second shell tab (or use `logger` to test it right now!) and run **`tail -f /var/log/messages`**. The `-f` (*follow*) flag keeps the file open and prints every new log line on screen the exact millisecond an event occurs (`Ctrl+C` stops watching safely):
+
+```sh node=node-freebsd-box title="Inject a custom syslog event with 'logger' and watch /var/log/messages"
+# Write a timestamped test entry to syslogd and read the newest 5 lines:
+logger -t lab00 "Testing live syslog pipeline from FreeBSD shell!"
+tail -n 5 /var/log/messages
+```
+
+<EtherloomLabCard labId="lab-00-unix-terminal-sandbox" />
+
+You now control files, editors, streams, pipelines, processes, signals, and logs! In **Chapter 06**—the grand finale of Track 00—we bring every single one of those skills onto the network wire: inspecting interfaces, routing tables, open TCP/UDP sockets (`ss` vs. `sockstat` vs. `fstat`), probing ports with `nc`, and capturing real packets with `tcpdump` as we cross the bridge into **Track 01**!

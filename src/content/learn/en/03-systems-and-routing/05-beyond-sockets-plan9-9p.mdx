@@ -1,0 +1,207 @@
+---
+title: "Everything is a File — Distributed /net Stacks with Plan 9 (9front) & 9P2000"
+subtitle: "Why UNIX's creators threw away BSD socket(), dialing TCP with plain file open/read/write on /net/tcp/clone, dissecting all 14 message pairs of 9P2000, borrowing a remote gateway's TCP/IP stack without NAT, and mounting 9P from Linux v9fs."
+track: "03-systems-and-routing"
+chapterOrder: 5
+difficulty: "Intermediate"
+estimatedMinutes: 32
+linkedLabId: "09-plan9-9p2000-remote-net"
+---
+
+import { PacketXRay, UnderTheHood, EtherloomLabCard } from '../../../../components/interactive';
+
+## 1. The Day UNIX Broke Its Greatest Promise
+
+In 1973, **Ken Thompson** and **Dennis Ritchie** made UNIX famous at Bell Labs with one unifying architectural idea: **everything is a file**. Whether your C program or shell script talked to a hard disk, a serial Teletype, a pipe, or a printer, it used the exact same five system calls—`open()`, `read()`, `write()`, `seek()`, and `close()`—and lived inside one hierarchical namespace.
+
+Then, in 1983, `4.2BSD` bolted TCP/IP onto UNIX—and shattered that elegance forever.
+
+Networking in BSD UNIX was **not** a file. You could not `ls` active TCP connections, you could not open a connection from `/bin/sh` with `echo` and `cat`, and you certainly could not `mount` another computer's network card! Instead, every programmer had to memorize an arcane parallel API of bespoke C system calls and byte-swapping macros: `socket(AF_INET, SOCK_STREAM, 0)`, `struct sockaddr_in`, `htons()`, `inet_pton()`, `setsockopt()`, `bind()`, `listen()`, `accept()`, `connect()`, and `ioctl()`.
+
+In the late 1980s, the very Bell Labs team that created UNIX (**Ken Thompson, Rob Pike, Dave Presotto, and Phil Winterbottom**) designed UNIX's clean-sheet successor—**Plan 9 from Bell Labs**, actively maintained today as **`9front`**—by asking: *What if we actually kept the promise that **everything**—including the network stack itself—is a file?*
+
+Plan 9 rests on three astonishingly simple pillars:
+1. **Synthetic Kernel Filesystems (`/net`)**: There is no `socket()` syscall in Plan 9! Instead, the kernel's IP stack (`#I`) exposes a live directory hierarchy at **`/net`** (`/net/ether0`, `/net/arp`, `/net/iproute`, `/net/tcp/clone`, `/net/udp/clone`, `/net/dns`). Opening a TCP connection is literally opening text files and writing `"connect 10.0.99.80!8080"`!
+2. **One Universal Wire Protocol (`9P2000`)**: Every filesystem operation—local or across an ocean—speaks a compact, 14-pair RPC protocol called **`9P2000`** (`TCP/564`).
+3. **Per-Process Private Namespaces (`rfork n`)**: Because `/net` is just a directory of files, an isolated machine with **zero routes and zero NAT** can mount a remote gateway's `/net` directory over `9P2000` onto its own `/net`—and immediately run unmodified browsers (`webfs`), `hget`, or `ssh` *through the remote machine's physical network cards and TCP/IP stack*!
+
+### What You Will Prove on the Wire
+- How to dial a live HTTP/TCP session **without `socket()`** using pure shell reads and writes on `/net/tcp/clone`, `ctl`, `data`, and `status`.
+- The byte-level wire format of **`9P2000`** (`little-endian` framing, asynchronous `tag[2]` multiplexing, client `fid`s, 13-byte server `qid`s, and **all 14 `T*`/`R*` message pairs**).
+- How an isolated `9front` node (`10.0.9.2`) traverses an unrouted subnet (`10.0.99.80`) with **zero IP forwarding and zero NAT** by importing `p9-gateway`'s `/net` stack over `TCP/564`.
+- How to mount that exact same Plan 9 `/net` stack directly inside **Linux** using the mainline kernel **`v9fs` (`mount -t 9p`)** driver!
+
+---
+
+## 2. Inside `/net/tcp/clone` & the `9P2000` Wire Protocol
+
+### 2.1 Networking Without `socket()`: The `/net/tcp` Directory Tree
+
+Inspect `/net/tcp` on any `9front` machine and you see a `clone` file alongside numbered directories (`0/`, `1/`, `2/`…)—one directory per active or listening TCP socket:
+
+```text
+  /net/
+  ├── arp                  # Read to view ARP cache; write "flush" to clear!
+  ├── iproute              # Read FIB routes; write "add ..." to route!
+  ├── ipifc/               # Configured IP interfaces (0/status, 1/status...)
+  └── tcp/
+      ├── clone            # Open this to allocate a brand-new TCP connection slot!
+      └── 0/               # Allocated dynamically when a process opens /net/tcp/clone
+          ├── ctl          # Write "connect 10.0.99.80!8080" or "announce *!80"
+          ├── data         # Read & write raw TCP stream payload bytes!
+          ├── listen       # Blocking open() waits for next inbound client (= accept!)
+          ├── local        # Text: "10.0.99.1!49210"
+          ├── remote       # Text: "10.0.99.80!8080"
+          └── status       # Text: "Established 0 0 ..." (TCP state & window stats!)
+```
+
+Trace the four file operations that replace `45` lines of BSD C `socket()` + `connect()` code:
+1. **`ctl_fd = open("/net/tcp/clone", ORDWR)`**: The kernel allocates the next free directory (say `/net/tcp/0`) and hands back a file descriptor already open on `/net/tcp/0/ctl`.
+2. **`read(ctl_fd, buf, ...)`**: Returns the ASCII string `"0"` so your program or shell script knows which `/net/tcp/<N>` directory it owns!
+3. **`write(ctl_fd, "connect 10.0.99.80!8080", 23)`**: That single text `write()` blocks while the kernel performs ARP + the TCP 3-way handshake (`SYN → SYN,ACK → ACK`)! If the remote server refuses with `TCP RST`, the `write()` syscall itself returns `-1` with Plan 9 error string `"connection refused"`! *(In C, Plan 9's helper `dial("tcp!10.0.99.80!8080", 0, 0, 0)` wraps steps 1–4 into **one single function call** that works identically for TCP, UDP, TLS, or Unix-like pipes!)*
+4. **`data_fd = open("/net/tcp/0/data", ORDWR)`**: Every `write(data_fd, ...)` sends `PSH, ACK` segments; every `read(data_fd, ...)` streams received payload bytes until `FIN` (`EOF`)!
+
+### 2.2 Dissecting `9P2000` on the Wire (`Opcodes 100..127`)
+
+Now see what happens when `p9-gateway` exports `/net` over `TCP/564` (`exportfs -r /net`) and `p9-client` mounts it! Click **`size[4]`**, **`type[1]`**, **`tag[2]`**, **`fid[4]`**, and **`wname`** in `<PacketXRay />` below:
+
+<PacketXRay protocol="ninep" defaultField="ninep_type" />
+
+Spot three design choices in `<PacketXRay />` that immediately distinguish `9P2000` from classic IETF protocols:
+1. **Little-Endian Integers (`1d 00 00 00 = 29` bytes)**: While Ethernet, IP, and TCP use big-endian ("network byte order"), Thompson and Pike encoded all `9P2000` integers (`size[4]`, `tag[2]`, `fid[4]`, `offset[8]`, `count[4]`) in **little-endian**, avoiding byte-swapping overhead on modern x86/ARM CPUs! Note `size[4]` includes the 4 bytes of `size` itself, framing messages cleanly over any reliable byte stream.
+2. **Asynchronous Multiplexing via `tag[2]`**: Every client request (**`T-message`**, even opcode) stamps a 16-bit `tag` (`0xFFFF = NOTAG` only during initial `Tversion`). Dozens of processes on `p9-client` can have `Tread` and `Twrite` calls in flight simultaneously over **one single `TCP/564` connection**, and the server replies out-of-order as each operation finishes, echoing the matching `tag[2]` in its **`R-message`** (odd opcode)!
+3. **`fid[4]` vs. `qid[13]`**:
+   - A **`fid`** (`32-bit` integer chosen by the *client*) is like a remote kernel file pointer pointing to a current directory or open file. `Twalk` clones or advances a `fid` down a path (`["tcp", "clone"]`) in a **single network round-trip**!
+   - A **`qid`** (`13 bytes` chosen by the *server*: `type[1]` dir/file + `vers[4]` modification counter + `path[8]` unique 64-bit file ID) is the server's unique inode fingerprint returned in `Rattach`, `Rwalk`, and `Ropen`.
+
+Here is the complete specification of **all 14 message pairs in `9P2000`** (`Opcodes 100..127`)—the entire distributed operating system fits in this single table:
+
+| T / R Code | Pair Name | Wire Arguments & Role in Plan 9 / `9front` |
+| :--- | :--- | :--- |
+| **`100 / 101`** | `Tversion` / `Rversion` | Negotiates maximum frame `msize[4]` (e.g. `8192`) and protocol string `"9P2000"` (`tag = 0xFFFF`). |
+| **`102 / 103`** | `Tauth` / `Rauth` | Optional `factotum` cryptographic authentication channel via `afid[4]` before attaching. |
+| **`104 / 105`** | `Tattach` / `Rattach` | Mounts server root tree `aname` (e.g. `"/net"`) onto client's root `fid[4]`, returning root `qid[13]`. |
+| **`(106) / 107`** | *(Terror)* / **`Rerror`** | `106` never exists on wire! Any failed `T*` request returns `Rerror (107)` carrying UTF-8 `ename[s]` (no numeric `errno` mismatch across OSes!). |
+| **`108 / 109`** | `Tflush` / `Rflush` | Aborts an in-flight blocking request (`oldtag[2]`)—e.g. when you press `Del` (`SIGINT`) during a blocked `Tread` on `/net/tcp/0/data`! |
+| **`110 / 111`** | `Twalk` / `Rwalk` | Traverses `0..16` path elements (`["tcp", "0", "ctl"]`) atomically from `fid` to `newfid`, returning an array of `nwqid` 13-byte `qid`s. |
+| **`112 / 113`** | `Topen` / `Ropen` | Opens `fid` for I/O (`OREAD=0`, `OWRITE=1`, `ORDWR=2`), returning `qid[13]` and atomic `iounit[4]`. |
+| **`114 / 115`** | `Tcreate` / `Rcreate` | Creates a new file or directory inside directory `fid` with permissions `perm[4]`. |
+| **`116 / 117`** | `Tread` / `Rread` | Reads up to `count[4]` bytes at `offset[8]` from `fid` (for directories, returns serialized `stat` records; for `/net/tcp/0/data`, streams socket bytes!). |
+| **`118 / 119`** | `Twrite` / `Rwrite` | Writes `count[4]` `data` bytes at `offset[8]`—e.g. writing `"connect 10.0.99.80!8080"` into remote `/net/tcp/0/ctl`! |
+| **`120 / 121`** | `Tclunk` / `Rclunk` | Releases `fid[4]` on the server (equivalent to `close(fd)`—closes the remote TCP connection when `ctl`/`data` fids are clunked!). |
+| **`122 / 123`** | `Tremove` / `Rremove` | Clunks `fid` and unlinks the file on the server. |
+| **`124 / 125`** | `Tstat` / `Rstat` | Reads metadata (`name`, `uid`, `gid`, `mode`, `mtime`, `length`, `qid`) of `fid`. |
+| **`126 / 127`** | `Twstat` / `Rwstat` | Atomically updates file metadata (`chmod`, `chown`, `rename`, `truncate`). |
+
+### 2.3 Two Wires, Zero Routing, Zero NAT (`Lab 09`)
+
+Look at what happens across **Wire A** and **Wire B** in **Etherloom Lab 09** when isolated `p9-client` (`10.0.9.2/24`) mounts `p9-gateway`'s `/net` and runs `hget http://10.0.99.80:8080/`:
+
+```text
+   p9-client (10.0.9.2/24)         Wire A (TCP/564: 9P2000 RPCs!)         p9-gateway (.9.1 + .99.1)        Wire B (Plain TCP/8080!)       alpine-web (10.0.99.80)
+  ┌───────────────────────┐                                              ┌─────────────────────────┐                                     ┌───────────────────────┐
+  │ No default gateway!   │ ── Twalk fid=1→4 ["tcp","clone"] ───────────▶│ exportfs -r /net        │                                     │ No route to 10.0.9.0! │
+  │ srv tcp!10.0.9.1!564  │ ◀─ Rwalk qids=[tcp, clone] ──────────────────┤ (ip_forwarding = OFF!)  │                                     │ Listening :8080       │
+  │   gw /net             │ ── Topen fid=4 / Tread → Rread "0" ─────────▶│ (NAT = NONE!)           │                                     │                       │
+  │ hget http://.99.80..  │ ── Twalk ["tcp","0","ctl"] ─────────────────▶│                         │                                     │                       │
+  │                       │ ── Twrite "connect 10.0.99.80!8080" ────────▶│ Kernel #I dials out! ───┼── TCP SYN (10.0.99.1 → .99.80:8080)▶│                       │
+  │                       │ ◀─ Rwrite (count=23) ────────────────────────┤                         │◀─ SYN,ACK / HTTP 200 OK ────────────┤                       │
+  │                       │ ── Twalk ["tcp","0","data"] + Tread ────────▶│                         │                                     │                       │
+  │ Prints HTTP 200 body! │ ◀─ Rread "HTTP/1.0 200 OK\r\n...Hello..." ───┤                         │                                     │                       │
+  └───────────────────────┘                                              └─────────────────────────┘                                     └───────────────────────┘
+```
+
+Read that diagram twice—it bends the mind of every UNIX/Cisco engineer the first time they see it on the wire:
+- **`p9-gateway` is NOT routing IP packets**, and **`p9-gateway` is NOT running NAT!**
+- Wire A carries **only** a single `TCP/564` connection (`10.0.9.2 ↔ 10.0.9.1`) speaking `9P2000` file reads and writes!
+- Because `p9-client` wrote `"connect 10.0.99.80!8080"` into `p9-gateway`'s synthetic `/net/tcp/0/ctl` file, **`p9-gateway`'s own kernel TCP stack** originated a genuine local connection (`10.0.99.1 → 10.0.99.80:8080`) on Wire B and streamed the HTTP reply bytes back across Wire A inside `Rread`!
+
+---
+
+## 3. From Bell Labs `#I` Stacks to QEMU VirtFS, WSL2 & `ninep_dissector.rs`
+
+<UnderTheHood title="Plan 9 Multiple #I IP Stacks (1992 Network Namespaces!), Linux v9fs & Etherloom's ninep_dissector.rs" tag="Plan 9 sys/src/9/ip & ninep_dissector.rs">
+Even if you never run `9front` on your laptop daily, Plan 9's engineering DNA runs inside billions of modern machines right now:
+1. **Plan 9 Invented Containers, `/proc`, UTF-8, and Network Namespaces (`#I0`, `#I1`)**:
+   - Fifteen years before Linux added `ip netns` / `CLONE_NEWNET` (`2007`), Plan 9's kernel IP driver (`sys/src/9/ip/devip.c`) supported **16 independent kernel IP stacks** (`#I0`, `#I1`, `#I2`…): binding `bind '#I1' /net.alt` gave any process an isolated routing table, ARP cache, and TCP port space! Even UTF-8 itself was invented on a placemat in 1992 by Ken Thompson and Rob Pike specifically for Plan 9!
+2. **`9P2000` Inside Mainline Linux, QEMU & Windows WSL2**:
+   - Mainline Linux ships **`v9fs` (`fs/9p/`)**, implementing `9P2000`, `9P2000.u` (UNIX extensions), and `9P2000.L` (Linux `virtio-9p` / **QEMU VirtFS**). Every time Windows 11 shares files between Windows Explorer (`\\wsl$\`) and a **WSL2** Linux kernel VM, it speaks **`9P2000`** under the hood!
+3. **Inside Etherloom's Native `ninep_dissector.rs`**:
+   - Standard TCP tools treat port `564` as an opaque binary blob. Etherloom's pure-Rust dissector (`src-tauri/src/ninep_dissector.rs`) reassembles bidirectional TCP byte streams, decodes little-endian `size[4]` frames across TCP segment boundaries, tracks live **`fid → path` lineage** (`Tattach "/net"` → `Twalk ["tcp","0","ctl"]`), and pairs every `T*` request with its `R*` reply via `tag[2]` to display exact per-RPC latency (`rtt_ms`) in the **`9P2000 Protocol`** inspector tab!
+</UnderTheHood>
+
+---
+
+## 4. Multi-OS CLI: `9front` (`rc`) & Mounting Plan 9 `/net` From Linux (`v9fs`)
+
+### 4.1 Dialing Without `socket()` & Importing `/net` in Plan 9 (`9front` `rc`)
+
+On **`p9-gateway`** (`10.0.9.1` on `/net/ether0` and `10.0.99.1` on `/net/ether1`), configure both NICs, test raw `/net/tcp/clone` file I/O using Tom Duff's `rc` shell (`<>` opens `/net/tcp/clone` read-write on fd `0` so the kernel holds the `ctl` descriptor open across the block!), and export `/net` on `TCP/564`:
+
+```sh node=node-p9-gateway title="Configure dual NICs, dial TCP via /net/tcp/clone, and export /net on p9-gateway"
+# 1. Bind second VirtIO NIC (#l1) into /net and assign both /24 addresses
+ip/ipconfig ether /net/ether0 10.0.9.1 255.255.255.0
+bind -a '#l1' /net
+ip/ipconfig ether /net/ether1 10.0.99.1 255.255.255.0
+
+# 2. Open a TCP connection to 10.0.99.80:8080 using ZERO socket() syscalls!
+<> /net/tcp/clone {
+    n=`{read}
+    echo 'Allocated TCP conversation /net/tcp/'^$n
+    echo 'connect 10.0.99.80!8080' >[1=0]
+    cat /net/tcp/$n/data
+}
+
+# 3. Export live /net synthetic tree over 9P2000 (TCP port 564)
+aux/listen1 -tv 'tcp!*!564' /bin/exportfs -r /net &
+```
+
+Now, on isolated **`p9-client`** (`10.0.9.2`), fork a private per-process namespace (`rfork n`), mount `p9-gateway`'s `/net`, and fetch from the unreachable `10.0.99.80:8080` server:
+
+```sh node=node-p9-client title="Fork private namespace & mount remote /net over 9P2000 on p9-client"
+ip/ipconfig ether /net/ether0 10.0.9.2 255.255.255.0
+
+# Fork a private namespace so only this shell window replaces /net!
+rfork n
+srv tcp!10.0.9.1!564 gw /net
+
+# Inspect p9-gateway's NICs as if they were plugged into p9-client!
+cat /net/ipifc/*/status
+
+# Fetch HTTP from isolated 10.0.99.80:8080 with zero routing & zero NAT!
+hget http://10.0.99.80:8080/
+```
+
+### 4.2 Mounting `p9-gateway`'s `/net` Directly Inside Linux (`v9fs`)!
+
+Because `9P2000` is a clean, OS-agnostic wire spec, any **Debian / Alpine Linux** host on Wire A (`10.0.9.50`) with kernel module `9p` + `9pnet` loaded can mount `p9-gateway`'s `/net` directory and dial remote TCP sockets from `bash`!
+
+```sh os="Linux (v9fs Client on 10.0.9.0/24)" title="Mount Plan 9 /net on Linux via v9fs and dial TCP using bash file descriptors"
+mkdir -p /mnt/p9net
+mount -t 9p -o trans=tcp,port=564,version=9p2000,uname=glenda,aname=/net \
+    10.0.9.1 /mnt/p9net
+
+# List Plan 9's live kernel TCP/UDP/ARP synthetic files right inside Linux!
+ls -la /mnt/p9net /mnt/p9net/tcp
+
+# Dial isolated 10.0.99.80:8080 from Linux bash via Plan 9's remote /net/tcp/clone!
+exec 3<>/mnt/p9net/tcp/clone
+read -r conn_id <&3
+printf "connect 10.0.99.80!8080" >&3
+cat "/mnt/p9net/tcp/${conn_id}/data"
+exec 3>&-
+```
+
+---
+
+## 5. Hands-On Etherloom Wire Exercise: Dual-Wire `9P2000` Dissection
+
+<EtherloomLabCard labId="lab-09-plan9-distributed-net" />
+
+### Verify It Yourself on the Wire
+1. **Launch Lab 09 (`09-plan9-9p2000-remote-net`)**, configure `alpine-web` (`10.0.99.80:8080`), `p9-gateway` (`10.0.9.1` + `10.0.99.1`), and `p9-client` (`10.0.9.2`), and confirm `ip/ping -n 2 10.0.99.80` on `p9-client` fails completely.
+2. **Record Both Wires Simultaneously**: Click **Record `.pcap`** on **Wire A (`link-wire-a`)** and **Record `.pcap`** on **Wire B (`link-wire-b`)**, start `exportfs -r /net` on `p9-gateway`, and run `srv` + `hget http://10.0.99.80:8080/` on `p9-client`.
+3. **Compare Wire A vs. Wire B in Etherloom's `9P2000` Inspector**:
+   - Stop **Wire A** and open the **`9P2000 Protocol`** tab inside **`tcpflowy`**: trace `Tversion (100)` → `Tattach (104)` → `Twalk (110) ["tcp", "clone"]` → `Twrite (118) "connect 10.0.99.80!8080"` → `Rread (117)` carrying `"Hello from isolated subnet via Plan 9 /net!"`!
+   - Stop **Wire B**: verify `10.0.9.2` **never** appears on Wire B—only `10.0.99.1 → 10.0.99.80:8080` (`COMPLETE (FIN)`)!
+4. **Break & Diagnose (`TCP RST` → `9P2000 Rerror` Translation!)**: Keep Wire A & Wire B recording and dial a **closed** port on `alpine-web` from `p9-client` (`` <> /net/tcp/clone { n=`{read}; echo 'connect 10.0.99.80!9999' >[1=0] } ``). Inspect both captures: on **Wire B**, `alpine-web` answers `p9-gateway`'s `SYN` with **`TCP [RST, ACK]`**; `p9-gateway`'s kernel catches that `RST` and immediately sends **`Rerror` (`opcode 107`, `ename = "connection refused"`)** back across **Wire A** to `p9-client`!

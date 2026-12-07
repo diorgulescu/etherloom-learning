@@ -1,0 +1,211 @@
+---
+title: "Semnale, cadre Ethernet II și adrese MAC"
+subtitle: "Cum transformă firele de cupru, fibra optică și socket-urile virtuale simple variații de tensiune în antete Ethernet II de 14 octeți, adrese MAC pe 48 de biți și cadre auto-verificabile."
+track: "01-foundations"
+chapterOrder: 1
+difficulty: "Beginner"
+estimatedMinutes: 22
+linkedLabId: "01-ethernet-hubs-switches-arp"
+---
+
+import { PacketXRay, UnderTheHood, EtherloomLabCard } from '../../../../components/interactive';
+
+## 1. Problema lanternei: de ce biții bruți nu sunt suficienți
+
+Imaginează-ți că stai împreună cu un coleg în două încăperi izolate fonic, unite doar printr-un tub îngust de sticlă. Fiecare aveți în mână o lanternă și stabiliți o regulă simplă: **lumină aprinsă** timp de o milisecundă înseamnă `1`, iar **lumină stinsă** timp de o milisecundă înseamnă `0`. Felicitări — tocmai ați construit o legătură fizică de **Nivel 1 (`Layer 1`)**.
+
+Încearcă acum să trimiți un mesaj real prin acel tub și privește cât de repede apar trei probleme fundamentale care blochează comunicarea:
+
+1. **Deriva ceasului și liniștea vs. șirurile de zero**: Dacă tubul rămâne întunecat timp de opt milisecunde, colegul tău tocmai a transmis octetul `00000000` sau a lăsat lanterna pe masă ca să-și ia o cafea? Mai mult, dacă cronometrul tău merge cu doar `0,5%` mai repede decât al lui, după două sute de impulsuri vei citi în mijlocul milisecundei greșite și vei interpreta eronat toți biții rămași.
+2. **Adresarea pe un mediu partajat**: Presupune că încă trei ingineri se conectează la același tub optic. Când sosește o rafală de lumină, de unde știe fiecare destinatar dacă mesajul îi este adresat **lui**, **colegului de lângă** sau **tuturor din clădire**?
+3. **Coruperea silențioasă a datelor**: Ce se întâmplă dacă un neon pâlpâie lângă tub și transformă un singur `0` în `1` în mijlocul unui transfer bancar sau al unei chei SSH? Fără o sumă matematică de verificare la finalul mesajului, receptorul va preda date alterate direct aplicației.
+
+Orice rețea locală — de la cablurile coaxiale galbene din anii 1980 până la fibra optică de 100 Gbps din centrele de date și firele virtuale din **Etherloom** — rezolvă simultan aceste trei probleme prin același mecanism fundamental al nivelului legăturii de date (**Layer 2**): **încadrarea (`framing`)**. În loc să toarne pe fir un șir infinit și nedelimitat de biți, plăcile de rețea (**NIC**) împachetează datele în plicuri discrete și autonome numite **cadre Ethernet II (`Ethernet II frames`)**.
+
+În acest prim capitol vei desface un cadru Ethernet până la nivel de bit, vei descoperi cei doi biți ascunși din interiorul oricărei **adrese MAC** (folosiți atât de QEMU, cât și de placa Wi-Fi de pe MacBook-ul tău) și vei citi cadre hexazecimale reale capturate pe un fir virtual din Etherloom.
+
+---
+
+## 2. Anatomia completă a unui cadru Ethernet pe fir
+
+Înainte ca nucleul sistemului de operare (`kernel`) să primească vreun pachet, circuitul fizic de emisie-recepție (**PHY**) de pe o placă Ethernet reală îmbracă fiecare cadru între o secvență frontală de sincronizare și o sumă finală de control. Urmărește structura completă de la stânga la dreapta, exact în ordinea în care biții circulă pe cablu:
+
+```text
+  |<── Eliminate de cipul PHY ─>|<────────────── Vizibile în Wireshark și PacketFabric ────────────>|<─ PHY ─>|
+  ┌───────────────────┬───────┬──────────────────┬──────────────────┬───────────┬─────────────────┬─────────┐
+  │     Preambul      │  SFD  │   MAC Destinație │     MAC Sursă    │ EtherType │   Payload L3    │   FCS   │
+  │      7 Octeți     │1 Octet│     6 Octeți     │     6 Octeți     │  2 Octeți │ 46 – 1500 Octeți│ 4 Octeți│
+  │ 55 55 55 55 55 55 │  D5   │ 52:54:00:10:01:02│ 52:54:00:10:01:01│  0x0800   │ IPv4 / ARP / v6 │ CRC-32  │
+  └───────────────────┴───────┴──────────────────┴──────────────────┴───────────┴─────────────────┴─────────┘
+                              |<───── Antetul Ethernet II (14 octeți) ─────────>|
+```
+
+Hai să parcurgem fiecare câmp fără nicio simplificare artificială, începând cu primul bit care atinge placa de rețea.
+
+### 2.1 Preambulul (`7 octeți`) și delimitatorul de început `SFD` (`1 octet`)
+
+Pe cupru sau fibră optică, emițătorul „trezește” circuitul receptorului trimițând mai întâi șapte octeți alternanți de unu și zero (`10101010` = `0x55`), urmați imediat de octetul **Start Frame Delimiter (`SFD`)**: `10101011` (`0xD5`).
+
+Observă ultimii doi biți consecutivi de `1` (`...11`) de la finalul lui `0xD5`! Timp de 62 de biți consecutivi, ceasul hardware al receptorului s-a calibrat pe ritmul regulat `1-0-1-0`. În clipa în care apare secvența `1-1`, automatul hardware știe cu precizie de un bit: *„Sincronizarea s-a încheiat; următorul bit de pe fir este exact bitul 0 din adresa MAC destinație.”* După ce cipul plăcii de rețea aliniază cadrul, acești 8 octeți de sincronizare sunt eliminați direct în hardware.
+
+### 2.2 Adresele MAC destinație și sursă (`6 octeți` fiecare)
+
+Octeții `0..5` poartă **adresa MAC destinație** (cine trebuie să accepte cadrul pe segmentul local), iar octeții `6..11` poartă **adresa MAC sursă** (cine l-a emis). Observă de ce **destinația este plasată prima**, înaintea sursei: switch-urile hardware rapide (*cut-through switches*) au fost proiectate să citească primii 6 octeți pe măsură ce intră pe port și să înceapă comutarea cadrului spre portul de ieșire *înainte ca restul cadrului să fi terminat măcar de sosit*!
+
+O **adresă MAC** (*Media Access Control*, numită și adresă fizică sau adresă de nivel 2) are **48 de biți (`6 octeți`)**, fiind scrisă uzual sub formă de șase perechi hexazecimale separate prin două puncte, precum `52:54:00:10:01:01`.
+
+Majoritatea cursurilor introductive îți spun doar că *„primii 3 octeți reprezintă codul producătorului (**OUI** — Organizationally Unique Identifier), iar ultimii 3 octeți sunt un număr unic de serie”* (de exemplu, `3c:22:fb` aparține Apple, iar `00:1b:21` aparține Intel). În practică însă, **primul octet ascunde doi biți de control esențiali** pe care orice inginer de rețea și securitate trebuie să îi poată citi dintr-o privire:
+
+```text
+  Primul octet al adresei MAC din QEMU / Etherloom: 0x52 = 0101 0010 (binar)
+                                                           ││││ │││└── Bitul 0 (I/G): 0 = Unicast, 1 = Multicast/Broadcast
+                                                           ││││ ││└─── Bitul 1 (U/L): 0 = OUI global IEEE, 1 = Administrat local!
+```
+
+1. **Bitul `0` (cel mai puțin semnificativ bit al primului octet) — Bitul `I/G` (*Individual / Group*)**:
+   - Când **`I/G = 0`** (primul octet hex este un număr **par**, precum `52`, `00`, `3c`), cadrul este **Unicast** — destinat unei singure interfețe.
+   - Când **`I/G = 1`** (primul octet hex este **impar**, precum `01:00:5e:...` pentru multicast IPv4, `33:33:...` pentru multicast IPv6 Neighbor Discovery sau **`ff:ff:ff:ff:ff:ff`** unde toți cei 48 de biți sunt `1`), cadrul este de grup (**Multicast** sau **Broadcast / adresă de difuzare**). Orice switch L2 este obligat să inunde (`flood`) cadrul `ff:ff:ff:ff:ff:ff` pe toate porturile active din acel domeniu, iar fiecare placă de rețea îl predă kernelului.
+2. **Bitul `1` (al doilea bit din dreapta al primului octet) — Bitul `U/L` (*Universal / Local*)**:
+   - Când **`U/L = 0`**, adresa este **administrată universal** — inscripționată din fabrică sub un prefix IEEE OUI oficial.
+   - Când **`U/L = 1`** (a doua cifră hexazecimală a primului octet este `2`, `6`, `a` sau `e`, ca în `02:...`, `52:...`, `a6:...`), adresa este **administrată local (`LAA — Locally Administered Address`)**! Privește prefixul MAC al mașinilor virtuale QEMU din Etherloom: **`52:54:00:*`**. În binar, `0x52` este `0101_0010` — bitul `0` este `0` (unicast), iar bitul `1` este `1` (administrat local)! Exact același bit `U/L = 1` îl folosește și macOS sau iOS atunci când activezi *Private Wi-Fi Address* într-o cafenea, garantând matematic că adresa aleatoare generată nu se va ciocni niciodată cu o placă fizică produsă în fabrică!
+
+### 2.3 Câmpul `EtherType` (`2 octeți` — octeții `12..13`)
+
+Protocolul Ethernet în sine nu știe ce este o adresă IP, un port TCP sau o pagină web. Odată ce cadrul ajunge la mașina destinație, cum știe kernelul dacă octeții care încep la poziția `14` trebuie trimiși către stiva IPv4, stiva IPv6 sau tabela ARP?
+
+Octeții `12..13` conțin un întreg pe 16 biți în format *big-endian* (*network byte order*) numit **`EtherType`**. Dacă reții doar aceste patru valori hexazecimale, vei putea citi instantaneu orice captură brută de pachete:
+
+| `EtherType` (Hex) | Protocol predat kernelului | Rolul practic pe fir |
+| :--- | :--- | :--- |
+| **`0x0800`** | **IPv4** (`ip_rcv` în Linux / `ipv4_input` în BSD) | Pachet IPv4 standard (transportând ICMP, TCP, UDP, OSPF, CARP etc.) |
+| **`0x0806`** | **ARP** (`arp_rcv` / `in_arpinput`) | Rezoluția adresei IPv4 a unui vecin local în adresa sa fizică MAC |
+| **`0x86DD`** | **IPv6** (`ipv6_rcv` / `ip6_input`) | Pachet IPv6 pe 128 de biți (inclusiv ICMPv6 Neighbor Discovery și SLAAC) |
+| **`0x8100`** | **Etichetă VLAN IEEE `802.1Q`** | Antet trunk de 4 octeți inserat înaintea câmpului `EtherType` intern |
+
+*(Detaliu istoric util: valorile `<= 1500` / `0x05DC` în acești doi octeți indică un cadru clasic IEEE 802.3 în care câmpul reprezintă lungimea datelor, folosit de exemplu de cadrele Spanning Tree `BPDU`; valorile `>= 1536` / `0x0600` reprezintă întotdeauna un `EtherType` **Ethernet II**.)*
+
+### 2.4 `Payload`-ul, `MTU` (`46–1500 octeți`) și suma `FCS` (`4 octeți`)
+
+Imediat după `EtherType` urmează **`payload`-ul (datele utile de nivel 3)**:
+- **Unitatea maximă de transmisie (`MTU` = `1500` octeți)**: Ethernet II standard limitează `payload`-ul la `1.500` de octeți (rezultând un cadru neetichetat de `14 + 1500 = 1514` octeți fără FCS, respectiv `1518` octeți cu FCS). În rețele de stocare și în `PacketFabric`-ul din Etherloom sunt suportate și **cadre Jumbo (`Jumbo Frames`)** de până la `9.216` octeți.
+- **Dimensiunea minimă a `payload`-ului (`46` octeți)**: Din motive istorice legate de detectarea coliziunilor (`CSMA/CD`), un cadru Ethernet complet trebuie să aibă cel puțin `64` de octeți pe fir (`14B antet + 46B payload + 4B FCS`). Dacă un pachet ARP are doar `28` de octeți, placa fizică completează automat `18` octeți de zero (`padding`) până la `60` de octeți pre-FCS!
+- **Suma de control a cadrului (`FCS — Frame Check Sequence`, `4` octeți)**: Un polinom hardware **CRC-32** calculat peste întregul cadru de la `MAC Destinație` până la finalul `payload`-ului. Dacă un singur bit este alterat electric pe cablu, placa receptoare recalculează CRC-32, observă diferența, incrementează contorul de erori CRC și aruncă silențios cadrul direct în siliciu, fără a deranja procesorul.
+
+Apasă pe fiecare câmp al cadrului Ethernet în diagrama interactivă **Packet X-Ray** de mai jos — urmărește alinierea pe rigla de biți (`0..31`), octeții hexazecimali de pe fir și filtrele exacte pentru Wireshark:
+
+<PacketXRay protocol="ethernet" defaultField="dst_mac" />
+
+---
+
+## 3. Sub capotă: eliminarea FCS în hardware, firele virtuale UDP și denumirea interfețelor
+
+<UnderTheHood title="De ce Wireshark nu afișează aproape niciodată Preambulul sau FCS — și cum funcționează PacketFabric în Etherloom" tag="QEMU & Rust PacketFabric">
+Dacă deschizi o captură în Wireshark pe macOS (`en0`), pe Linux (`eth0`) sau pe un cablu virtual din Etherloom, vei observa că un `ping` ICMP de 64 de octeți (`14B` Ethernet + `20B` IPv4 + `8B` ICMP + `56B` date = `98` octeți) se termină exact după `payload` — nu apar nici cei 8 octeți de Preambul/SFD la început, nici cei 4 octeți FCS la sfârșit.
+
+Pe plăcile fizice, cipul **PHY/MAC** consumă Preambulul la recepție și verifică + elimină cei 4 octeți FCS *înainte* să transfere cadrul prin **DMA** în memoria RAM a kernelului (`struct sk_buff` în Linux, respectiv `struct mbuf` în FreeBSD și OpenBSD). Invers, la transmisie, sistemul de operare predă doar cadrul începând cu cei 14 octeți ai antetului Ethernet II, iar siliciul plăcii calculează și lipește FCS-ul în zbor pe fir.
+
+În **Etherloom**, fiecare placă virtuală QEMU este conectată printr-un socket UDP local neprivilegiat (`-netdev socket,id=net0,udp=127.0.0.1:<port_fabric>,localaddr=127.0.0.1:<port_vm>`). Fiecare datagramă UDP transportă **exact un cadru Ethernet II brut** — începând la octetul `0` cu `MAC Destinație`, octetul `6` `MAC Sursă`, octetul `12` `EtherType` și `payload`-ul L3, **fără prefix de lungime** și **fără FCS**. Când apeși **Live Wireshark** pe orice fir în Etherloom, modulul Rust `pcap_tap.rs` scrie antetul standard `LINKTYPE_ETHERNET` (`1`) într-un pipe FIFO (`/tmp/etherloom/tap_<link>.pcap`), astfel încât Wireshark disecă traficul exact ca pe o sondă hardware!
+</UnderTheHood>
+
+<UnderTheHood title="De ce interfețele se numesc diferit în Linux (eth0), BSD (vio0 / vtnet0), macOS (en0), RouterOS și Plan 9" tag="Convenții Kernel Multi-OS">
+Când lucrezi cu cele 15 sisteme de operare din catalogul Etherloom, vei întâlni două filosofii clasice de denumire a interfețelor de rețea:
+
+1. **Denumire generică după rol (Linux și OpenWrt)**: Alpine Linux și OpenWrt numesc interfețele `eth0`, `eth1`, `eth2`, indiferent dacă placa virtuală atașată în QEMU este VirtIO (`virtio-net-pci`) sau Intel PRO/1000 (`e1000`). *(Debian cu `systemd/udev` poate folosi topologia slotului PCI, precum `enp0s1`, iar MikroTik RouterOS numerotează interfețele începând de la **1**: `ether1`, `ether2`!)*
+2. **Denumire după driverul din kernel (familia BSD și moștenirea UNIX)**: FreeBSD, OpenBSD și NetBSD numesc fiecare interfață după **driverul exact** care controlează cipul respectiv!
+   - Cu placa paravirtualizată **`virtio-net-pci`**, interfața se numește **`vtnet0`** în FreeBSD, **`vio0`** în OpenBSD și **`vioif0`** în NetBSD.
+   - Dacă schimbi modelul plăcii în **`e1000`** (Intel PRO/1000), aceeași mașină virtuală își va numi automat interfața **`em0`** în FreeBSD/OpenBSD și **`wm0`** în NetBSD!
+   - **Plan 9 (`9front`)** expune plăcile ca directoare în sistemul sintetic de fișiere **`/net/ether0`**, în timp ce **FreeDOS** leagă driverul Crynwr de o întrerupere software x86 (**`PCNTPK 0x60`**).
+</UnderTheHood>
+
+---
+
+## 4. Exemple CLI reale pe macOS, Linux și OpenBSD
+
+Hai să verificăm direct în linia de comandă cum inspectezi adresele MAC, `MTU`-ul și starea fizică a firului pe trei sisteme diferite, apoi cum citești cei 14 octeți ai antetului direct în hexazecimal.
+
+### 4.1 Direct pe MacBook-ul tău (`macOS` Terminal)
+
+```zsh os="macOS Host" title="Verifică adresa MAC, MTU și fanioanele interfeței pe macOS"
+ifconfig en0
+```
+
+```text
+en0: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500
+	ether a6:83:e7:41:09:c2
+	inet6 fe80::1ca4:92ff:fe11:8b04%en0 prefixlen 64 secured scopeid 0xe
+	inet 192.168.1.42 netmask 0xffffff00 broadcast 192.168.1.255
+	status: active
+```
+
+Privește linia `ether a6:83:e7:41:09:c2`: primul octet este `0xa6` (`1010_0110₂`). Bitul `0` este `0` (unicast), iar bitul `1` este `1` (*Locally Administered*) — dovada clară că macOS a generat o adresă MAC privată pentru rețeaua Wi-Fi! Observă, de asemenea, `mtu 1500` și fanioanele `BROADCAST` și `MULTICAST`.
+
+### 4.2 În Alpine Linux (`iproute2`) vs. OpenBSD (`ifconfig`)
+
+Pe sistemele Linux moderne, suita `iproute2` separă clar nivelul 2 (`ip link`) de nivelul 3 (`ip addr`), în timp ce pe OpenBSD și FreeBSD utilitarul `ifconfig` rămâne instrumentul nativ standard:
+
+```sh node=node-h1 title="Inspectează starea de Nivel 2 pe Alpine Linux (nodul h1)"
+ip -d link show dev eth0
+```
+
+```text
+2: eth0: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc fq_codel state UP mode DEFAULT qlen 1000
+    link/ether 52:54:00:10:01:01 brd ff:ff:ff:ff:ff:ff promiscuity 0
+```
+
+Observă diferența extrem de utilă pe care ți-o arată Linux între **`UP`** și **`LOWER_UP`**:
+- **`UP`** (`IFF_UP`) reprezintă comutatorul software administrativ (ai rulat `ip link set eth0 up`).
+- **`LOWER_UP`** (`IFF_LOWER_UP`) indică prezența purtătoarei fizice de Nivel 1 pe cablu — dacă apeși **Cut Cable** pe firul virtual al lui `h1` în Etherloom, `UP` rămâne activ, dar `LOWER_UP` dispare (`NO-CARRIER`), semnalând instantaneu un cablu deconectat sau tăiat!
+
+Compară acum aceeași verificare pe o mașină virtuală **OpenBSD**:
+
+```sh node=node-pf-gw title="Inspectează parametrii Layer 2 ai interfeței VirtIO pe OpenBSD"
+ifconfig vio0
+```
+
+```text
+vio0: flags=8843<UP,BROADCAST,RUNNING,SIMPLEX,MULTICAST> mtu 1500
+	lladdr 52:54:00:30:10:01
+	index 1 priority 0 llprio 3
+	status: active
+```
+
+*(În OpenBSD, adresa MAC poartă numele `lladdr` — Link-Layer Address — și o poți modifica oricând în scop de test cu `ifconfig vio0 lladdr 02:00:de:ad:be:ef`.)*
+
+### 4.3 Decodificarea manuală a celor 14 octeți cu `tcpdump -xx -e`
+
+Pe orice server Linux sau BSD fără interfață grafică, `tcpdump -xx -e -n` afișează atât antetul Ethernet decodificat (`-e`), cât și octeții bruți de pe fir începând de la offset-ul `0x0000` (`-xx`):
+
+```sh node=node-h1 title="Capturează un singur cadru Ethernet II în format hexazecimal pe h1"
+tcpdump -i eth0 -n -e -xx -c 1 icmp
+```
+
+```text
+10:14:02.418204 52:54:00:10:01:01 > 52:54:00:10:01:02, ethertype IPv4 (0x0800), length 98:
+    10.0.1.1 > 10.0.1.2: ICMP echo request, id 4120, seq 1, length 64
+	0x0000:  5254 0010 0102 5254 0010 0101 0800 4500
+	0x0010:  0054 a41f 4000 4001 6682 0a00 0101 0a00
+	0x0020:  0102 0800 4d5a 1018 0001 ...
+```
+
+Citește prima linie `0x0000:` de la stânga la dreapta — ceea ce părea un șir opac de cifre capătă acum sens complet:
+- **`5254 0010 0102`** (octeții `0..5`): MAC destinație `52:54:00:10:01:02` (`h2`)
+- **`5254 0010 0101`** (octeții `6..11`): MAC sursă `52:54:00:10:01:01` (`h1`)
+- **`0800`** (octeții `12..13`): `EtherType = 0x0800` (IPv4)
+- **`4500 ...`** (de la octetul `14` încolo): începutul antetului IPv4 (versiunea `4`, lungimea antetului `5 × 4 = 20` octeți)!
+
+---
+
+## 5. Exercițiu practic pe fir în Etherloom
+
+Pornește **Laboratorul 01** în Etherloom pentru a inspecta în timp real cadrele Ethernet II dintre mașinile virtuale:
+
+<EtherloomLabCard labId="01-ethernet-hubs-switches-arp" />
+
+### Verifică singur pe fir
+
+1. **Deschide Laboratorul 01** în Etherloom (**Academy → Lab 01** sau descarcă `topology.toml` de mai sus), apasă **Start Lab** și configurează interfețele `eth0` pe `h1` (`10.0.1.1/24`) și `h2` (`10.0.1.2/24`).
+2. Dă clic pe firul virtual al nodului `h1` (`link-h1-hub`) și pornește **Live Wireshark**.
+3. Rulează `ping -c 1 10.0.1.2` pe `h1` și examinează panoul hexazecimal din partea de jos a ferestrei Wireshark:
+   - Aplică filtrul `eth.type == 0x0806` (ARP) și apoi `eth.type == 0x0800` (IPv4). Când selectezi secțiunea **Ethernet II**, observă cum Wireshark evidențiază exact primii `14` octeți (`0..13`).
+   - Desfă arborele câmpului **Destination** pe cadrul ARP inițial (`ff:ff:ff:ff:ff:ff`) față de cadrul ICMP (`52:54:00:10:01:02`) și verifică biții **`LG bit`** (*Locally Administered*) și **`IG bit`** (*Individual/Group*).
+4. **Experiment de diagnosticare**: Dă clic pe cablul `link-h1-hub` în Etherloom și activează **Cut Cable** (`Admin Down`), apoi rulează din nou `ip link show eth0` pe `h1` pentru a observa diferența dintre starea administrativă și continuitatea firului virtual.

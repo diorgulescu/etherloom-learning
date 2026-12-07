@@ -1,0 +1,104 @@
+---
+title: "Peering eBGP multi-vendor și failover de rute: MikroTik CHR v7 ↔ OpenBSD (OpenBGPD)"
+subtitle: "Conectează AS 65001 (RouterOS v7) cu AS 65002 (OpenBGPD) pe legături redundante /30 conform RFC 8212, disecă TCP/179 în tcpflowy și taie fibra principală."
+labId: "08-mikrotik-openbsd-ebgp"
+number: 8
+difficulty: "Advanced"
+estimatedMinutes: 35
+---
+
+## Tabelul nodurilor și adresării interfețelor
+
+| Nod | Sistem de operare & ASN | Interfețe | Adresare IPv4 / Rol eBGP |
+| :--- | :--- | :--- | :--- |
+| `lan-a` (`node-lan-a`) | Alpine Linux | `eth0` (`52:54:00:80:01:10`) | `192.168.101.10/24` (gw `192.168.101.1`) |
+| `chr-as65001` (`node-chr-as65001`) | MikroTik CHR v7 (`AS 65001`) | `ether1`, `ether2`, `ether3` | `172.16.0.1/30` (Pri), `.101.1/24` (LAN), `172.16.1.1/30` (Bak) |
+| `obsd-as65002` (`node-obsd-as65002`) | OpenBSD `OpenBGPD` (`AS 65002`) | `vio0`, `vio1`, `vio2` | `172.16.0.2/30` (Pri), `.202.1/24` (LAN), `172.16.1.2/30` (Bak) |
+| `lan-b` (`node-lan-b`) | Alpine Linux | `eth0` (`52:54:00:80:03:10`) | `192.168.202.10/24` (gw `192.168.202.1`) |
+
+---
+
+## Ghid practic pas cu pas în consolă
+
+### Pasul 1: Configurarea interfețelor `/30` de tranzit și a LAN-urilor `/24`
+
+```sh node=node-chr-as65001 title="Configurare interfețe ether1..3 pe MikroTik CHR v7 (AS 65001)"
+/system/identity set name=chr-as65001
+/ip/dhcp-client remove [find]
+/ip/address add address=172.16.0.1/30 interface=ether1
+/ip/address add address=192.168.101.1/24 interface=ether2
+/ip/address add address=172.16.1.1/30 interface=ether3
+```
+
+```sh node=node-obsd-as65002 title="Configurare vio0..vio2 + IPv4 forwarding pe OpenBSD (AS 65002)"
+ifconfig vio0 inet 172.16.0.2 netmask 255.255.255.252 up
+ifconfig vio1 inet 192.168.202.1 netmask 255.255.255.0 up
+ifconfig vio2 inet 172.16.1.2 netmask 255.255.255.252 up
+sysctl net.inet.ip.forwarding=1
+```
+
+```sh node=node-lan-a title="Configurare lan-a (192.168.101.10/24)"
+ip addr flush dev eth0
+ip addr add 192.168.101.10/24 dev eth0
+ip link set eth0 up
+ip route replace default via 192.168.101.1
+```
+
+```sh node=node-lan-b title="Configurare lan-b (192.168.202.10/24)"
+ip addr flush dev eth0
+ip addr add 192.168.202.10/24 dev eth0
+ip link set eth0 up
+ip route replace default via 192.168.202.1
+```
+
+### Pasul 2: Captură pe `link-ebgp-primary` și activare BGP conform RFC 8212
+Pornește **Record `.pcap`** pe **`link-ebgp-primary`** *înainte* de activarea BGP:
+
+```sh node=node-chr-as65001 title="Configurare eBGP + filtre RFC 8212 pe MikroTik CHR v7"
+/ip/firewall/address-list add list=bgp-networks address=192.168.101.0/24
+/routing/filter/rule add chain=ebgp-in-pri rule="if (dst == 192.168.202.0/24) { set bgp-local-pref 200; accept; }"
+/routing/filter/rule add chain=ebgp-out-pri rule="if (dst == 192.168.101.0/24) { accept; }"
+/routing/filter/rule add chain=ebgp-in-bak rule="if (dst == 192.168.202.0/24) { set bgp-local-pref 100; accept; }"
+/routing/filter/rule add chain=ebgp-out-bak rule="if (dst == 192.168.101.0/24) { set bgp-path-prepend 2; accept; }"
+
+/routing/bgp/connection add name=to-openbsd-pri as=65001 router-id=172.16.0.1 \
+    local.address=172.16.0.1 local.role=ebgp remote.address=172.16.0.2 remote.as=65002 \
+    output.network=bgp-networks input.filter=ebgp-in-pri output.filter=ebgp-out-pri \
+    hold-time=15s keepalive-time=5s
+/routing/bgp/connection add name=to-openbsd-bak as=65001 router-id=172.16.0.1 \
+    local.address=172.16.1.1 local.role=ebgp remote.address=172.16.1.2 remote.as=65002 \
+    output.network=bgp-networks input.filter=ebgp-in-bak output.filter=ebgp-out-bak \
+    hold-time=15s keepalive-time=5s
+```
+
+```sh node=node-obsd-as65002 title="Scriere /etc/bgpd.conf (0600 + RFC 8212) și pornire OpenBGPD"
+cat << 'EOF' > /etc/bgpd.conf
+AS 65002
+router-id 172.16.0.2
+holdtime 15
+network 192.168.202.0/24
+
+neighbor 172.16.0.1 {
+    remote-as 65001
+    set localpref 200
+}
+neighbor 172.16.1.1 {
+    remote-as 65001
+    set localpref 100
+    set prepend-self 2
+}
+allow from ebgp prefix 192.168.101.0/24
+allow to ebgp prefix 192.168.202.0/24
+EOF
+chmod 0600 /etc/bgpd.conf && bgpd -nv -f /etc/bgpd.conf && rcctl -f start bgpd
+sleep 3 && bgpctl show rib
+```
+
+### Pasul 3: Tăierea fibrei principale și reconvergența în `15s`
+Rulează `ping -c 25 192.168.202.10` pe `lan-a` și apasă **Cut Cable** pe **`link-ebgp-primary`** — urmărește în `bgpctl show rib` mutarea rutei `*>` pe `172.16.1.1` în `15` secunde!
+
+---
+
+## Ce să urmărești în Wireshark și `tcpflowy`
+- **Filtre Wireshark recomandate**: `bgp` (`bgp.type == 1` `OPEN`, `bgp.type == 2` `UPDATE`, `bgp.type == 4` `KEEPALIVE`).
+- **În `tcpflowy` (`TCP/179`)**: Identifică marcajul de sincronizare de `16` octeți `0xff..ff`, capabilitatea `ASN` pe 4 octeți, pachetele `KEEPALIVE` de exact `19` octeți la fiecare `5s` și prefixele `NLRI`!

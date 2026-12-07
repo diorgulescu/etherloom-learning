@@ -1,0 +1,424 @@
+---
+import BaseLayout from '../../layouts/BaseLayout.astro';
+import EtherloomHeroBanner from '../brand/EtherloomHeroBanner.astro';
+import PacketXRay from '../interactive/PacketXRay.astro';
+import SubnetVisualizer from '../interactive/SubnetVisualizer.astro';
+import EtherloomLabCard from '../interactive/EtherloomLabCard.astro';
+import { CURRICULUM_TRACKS } from '../../data/syllabus';
+import { localePath, withBase, type Locale } from '../../i18n/routes';
+
+interface Props {
+  lang: Locale;
+}
+
+const { lang } = Astro.props;
+const isRo = lang === 'ro';
+
+const copy = isRo
+  ? {
+      pageTitle: 'De la zero la inginer de rețea și analist white-hat',
+      eyebrow: '100% USERSPACE • ZERO ROOT • 15 SISTEME DE OPERARE • OPEN SOURCE',
+      heroTitle: 'Înțelege fiecare bit de pe fir. De la zero la inginer de rețea și securitate white-hat.',
+      heroLead:
+        'Manual interactiv gratuit (în română și engleză) și portal cu 14 laboratoare multi-OS construit în jurul Etherloom — studioul nativ macOS (QEMU + Apple Hypervisor.framework) cu fire virtuale, sonde live Wireshark, disecție TCP în tcpflowy și suport pentru Linux, FreeBSD, OpenBSD, OpenWrt, MikroTik CHR, Plan 9 (9front) și FreeDOS.',
+      ctaTrack0: 'Nou în terminal? Începe cu Modulul 00 →',
+      ctaStart: 'Începe Modulul 01 (Rețelistică) →',
+      ctaLabs: 'Explorează cele 14 laboratoare',
+      ctaDownload: 'Descarcă Etherloom (.dmg)',
+      bannerCaption:
+        'Etherloom Studio + Portalul educațional: 5 module progresive (00–04) • 26 de capitole aprofundate • 14 laboratoare practice multi-OS',
+      track0CalloutBadge: 'NOU ÎN LINUX, UNIX SAU ÎN LINIA DE COMANDĂ?',
+      track0CalloutTitle: 'Începe fără teamă cu Modulul 00: Unix, Linux și BSD — Îmblânzirea terminalului',
+      track0CalloutDesc:
+        'Nu ai mai atins niciodată un ecran negru cu prompt? Modulul 00 (6 capitole + Lab 00 Alpine ↔ FreeBSD) îți explică pas cu pas diferențele față de Windows și macOS Finder, arborele /, editoarele nano/ee/vi, fluxurile pipe (|) și inspecția proceselor.',
+      track0CalloutBtn: 'Nou în Linux sau în terminal? Începe cu Modulul 00 →',
+      xrayEyebrow: 'PEDAGOGIE VIZUALĂ INTERACTIVĂ',
+      xrayTitle: 'Disecă antetele protocoalelor direct în browser',
+      xrayDesc:
+        'Fără explicații vagi de tip „routerul trimite pachetul ca prin magie”. Apasă pe orice câmp din antetul TCP (sau comută pe Ethernet II, ARP, VLAN 802.1Q, IPv4 ori Plan 9 9P2000) pentru a vedea offset-ul pe biți, octeții hex de pe fir și filtrul exact pentru Wireshark.',
+      roadmapEyebrow: 'PROGRAMA COMPLETĂ ÎN 5 MODULE (TRACK 00 – TRACK 04)',
+      roadmapTitle: '26 de lecții: de la primul prompt UNIX și cadre Ethernet până la eBGP și securitate white-hat',
+      roadmapDesc:
+        'Pornește blând din linia de comandă (Modulul 00) și urmărește apoi ce se întâmplă fizic cu adresele MAC, etichetele 802.1Q, câmpul TTL, tabelele de stare pf/nftables și numerele de secvență TCP.',
+      studioEyebrow: 'STUDIOUL NATIV MACOS ÎN ACȚIUNE',
+      studioTitle: 'Orchestrează 15 sisteme de operare fără sudo sau extensii de kernel',
+      studioDesc:
+        'Fiecare cablu virtual din Etherloom trece printr-un PacketFabric asincron în Rust (100% userspace), permițând capturi live în Wireshark, injecție de latență/pierderi și disecția fluxurilor TCP în tcpflowy.',
+      labsEyebrow: 'LABORATOARE GHIDATE MULTI-OS',
+      labsTitle: 'Topologii declarative gata de rulat pe Apple Silicon și Intel',
+      labsDesc:
+        'Descarcă fișierul topology.toml sau deschide direct laboratorul în Etherloom.app cu un singur clic.',
+      viewAllLabs: 'Vezi toate cele 14 laboratoare →',
+      subnetEyebrow: 'ARITMETICĂ BINARĂ FĂRĂ MEMORARE MECANICĂ',
+      subnetTitle: 'Testează granițele CIDR în timp real',
+      quickstartEyebrow: 'INSTALARE RAPIDĂ PE MACOS (APPLE SILICON & INTEL)',
+      quickstartTitle: 'Pregătește laboratorul local în 3 minute',
+      quickstartDesc:
+        'Etherloom rulează pe macOS 13+ sub contul tău obișnuit de utilizator (zero root / zero sudo), cu suport nativ pentru SSD-uri externe USB-C / Thunderbolt (/Volumes/...).',
+    }
+  : {
+      pageTitle: 'From Zero to Network Engineer & White-Hat Analyst',
+      eyebrow: '100% USERSPACE • ZERO ROOT • 15 GUEST OSes • GPLv3 OPEN SOURCE',
+      heroTitle: 'See Every Bit on the Wire. From Zero to Network Engineer & White-Hat.',
+      heroLead:
+        'The free, open-source bilingual interactive networking textbook and 14-lab portal built around Etherloom—our macOS-native QEMU/HVF network orchestrator featuring tappable virtual wires, live Wireshark FIFO streams, tcpflowy TCP dissection, and 15 guest OSes from Alpine, FreeBSD, and OpenBSD to MikroTik CHR, Plan 9 (9front), and FreeDOS.',
+      ctaTrack0: 'New to the Terminal? Start Track 00 →',
+      ctaStart: 'Start Track 01 (Networking) →',
+      ctaLabs: 'Explore All 14 Labs',
+      ctaDownload: 'Download Etherloom (.dmg)',
+      bannerCaption:
+        'Etherloom Studio + Open Learning Portal: 5 Progressive Tracks (00–04) • 26 Textbook Chapters • 14 Multi-OS Guided Labs',
+      track0CalloutBadge: 'NEVER USED LINUX OR INTIMIDATED BY THE COMMAND LINE?',
+      track0CalloutTitle: 'Start Fearlessly with Track 00: Unix, Linux & BSD — Conquering the Terminal',
+      track0CalloutDesc:
+        'Before touching Ethernet frames, Track 00 (6 empathetic, deep chapters + Lab 00 Alpine ↔ FreeBSD) demystifies shells, the unified / tree vs Windows/Finder, vi/ee/nano survival, standard streams & pipes (|), processes, and socket inspection.',
+      track0CalloutBtn: 'New to Linux or the Terminal? Start with Track 00 →',
+      xrayEyebrow: 'HANDS-ON VISUAL PEDAGOGY',
+      xrayTitle: 'X-Ray Real Wire Headers Right in Your Browser',
+      xrayDesc:
+        'Zero hand-waving. Click any field inside the live TCP header below—or switch across Ethernet II, ARP, 802.1Q VLAN, IPv4, and Plan 9 9P2000—to inspect exact bit offsets, sample wire hex bytes, and ready-to-copy Wireshark filters.',
+      roadmapEyebrow: 'THE 5-TRACK SYLLABUS ROADMAP (TRACK 00 – TRACK 04)',
+      roadmapTitle: '26 Chapters from Fearless UNIX Shell Fluency to eBGP & White-Hat Security',
+      roadmapDesc:
+        'Start gently at the UNIX terminal (Track 00), then pair approachable mental models with kernel internals (sk_buff, mbuf, OpenBSD pf), multi-OS CLI muscle memory, and wire-level packet proofs.',
+      studioEyebrow: 'NATIVE MACOS PATCHBAY STUDIO',
+      studioTitle: 'Orchestrate 15 Operating Systems with Zero Root or Kernel Extensions',
+      studioDesc:
+        'Every virtual cable flows through Etherloom’s unprivileged Rust PacketFabric—streaming live captures to Wireshark, injecting realistic latency/loss impairments, and reconstructing TCP ladders in tcpflowy.',
+      labsEyebrow: 'MULTI-OS LAB SHOWCASE',
+      labsTitle: 'Declarative Topologies Ready for Apple Silicon & Intel Macs',
+      labsDesc:
+        'Download any standalone topology.toml or deep-link straight into Etherloom Studio on macOS.',
+      viewAllLabs: 'Browse All 14 Guided Labs →',
+      subnetEyebrow: 'BINARY PREFIX MATH WITHOUT MEMORIZATION',
+      subnetTitle: 'Drag CIDR Boundaries Across 32 Live Bits',
+      quickstartEyebrow: 'MACOS APPLE SILICON & INTEL QUICKSTART',
+      quickstartTitle: 'Spin Up Your First Virtual Wire in 3 Minutes',
+      quickstartDesc:
+        'Runs 100% unprivileged on macOS 13+ using Apple Hypervisor.framework (-accel hvf), with first-class support for external USB-C / Thunderbolt SSDs (/Volumes/...).',
+    };
+
+const trackAccentBorder: Record<string, string> = {
+  amber: 'border-t-amber-400',
+  cyan: 'border-t-cyan-400',
+  emerald: 'border-t-emerald-400',
+  indigo: 'border-t-indigo-400',
+  rose: 'border-t-rose-400',
+};
+
+const screenshots = [
+  {
+    src: withBase('/screenshots/studio-patchbay-tcpflowy.png'),
+    title: isRo
+      ? 'Canvas-ul Woven Patchbay & disectorul integrat tcpflowy'
+      : 'Woven Patchbay Canvas & Integrated tcpflowy Packet Ladder',
+    caption: isRo
+      ? 'OpenBSD, FreeBSD și Alpine Linux alături de Host NAT și serverul DHCPv4/v6 fără mașini virtuale suplimentare.'
+      : 'OpenBSD, FreeBSD, and Alpine Linux wired to zero-VM Host NAT & Dual-Stack DHCPv4/v6 appliances.',
+  },
+  {
+    src: withBase('/screenshots/os-library-catalog.png'),
+    title: isRo
+      ? 'Catalogul celor 15 sisteme de operare și stocare pe SSD extern'
+      : '15-OS On-Demand Library & External SSD Storage Manager',
+    caption: isRo
+      ? 'Descărcare verificată SHA-256, extracție în .staging/ și șabloane Golden Copy-on-Write (0444).'
+      : 'SHA-256 verified downloads, .staging/ extraction, and read-only Copy-on-Write Golden Templates.',
+  },
+  {
+    src: withBase('/screenshots/fabric-nat-gateway.png'),
+    title: isRo
+      ? 'Gateway NAT44/NAT66 în userspace și tabele live de sesiuni'
+      : 'Zero-Root Host NAT44/NAT66 Gateway & Live Session Telemetry',
+    caption: isRo
+      ? 'Acces la Internet pentru topologiile virtuale fără vmnet sau privilegii sudo, 100% capturabil în Wireshark.'
+      : 'Unprivileged outbound Internet & DNS proxy with 100% wiretappable Ethernet II WAN frames.',
+  },
+  {
+    src: withBase('/screenshots/activity-monitor.png'),
+    title: isRo
+      ? 'Monitor de activitate în timp real (⌘⇧M)'
+      : 'Real-Time Per-Node Activity Monitor (⌘⇧M)',
+    caption: isRo
+      ? 'Amprentă fizică RAM (ri_phys_footprint), utilizare CPU HVF/TCG și rate RX/TX pe fiecare interfață.'
+      : 'Samples macOS proc_pid_rusage physical memory, CPU %, CoW disk I/O, and per-NIC RX/TX rates.',
+  },
+];
+---
+
+<BaseLayout title={copy.pageTitle} description={copy.heroLead} lang={lang}>
+  <main data-pagefind-body>
+    <!-- 1. HERO -->
+    <EtherloomHeroBanner
+      eyebrow={copy.eyebrow}
+      title={copy.heroTitle}
+      lead={copy.heroLead}
+      artworkCaption={copy.bannerCaption}
+    >
+      <Fragment slot="actions">
+        <a
+          href={localePath('/learn/00-unix-and-terminal/01-demystifying-the-black-screen', lang)}
+          class="inline-flex items-center gap-2 rounded-xl bg-amber-500 px-5 py-2.5 font-display text-sm font-bold text-slate-950 transition-colors hover:bg-amber-400"
+        >
+          {copy.ctaTrack0}
+        </a>
+        <a
+          href={localePath('/learn/01-foundations/01-bits-frames-and-wires', lang)}
+          class="inline-flex items-center gap-2 rounded-xl bg-cyan-500 px-5 py-2.5 font-display text-sm font-bold text-slate-950 shadow-loom-cyan transition-colors hover:bg-cyan-400"
+        >
+          {copy.ctaStart}
+        </a>
+        <a
+          href={localePath('/labs/', lang)}
+          class="inline-flex items-center gap-2 rounded-xl border border-loom-border bg-loom-card px-5 py-2.5 font-display text-sm font-bold text-loom-ink transition-colors hover:border-cyan-400/50 hover:text-loom-cyan"
+        >
+          {copy.ctaLabs}
+        </a>
+        <a
+          href="https://github.com/diorgulescu/etherloom/releases"
+          target="_blank"
+          rel="noopener noreferrer"
+          class="inline-flex items-center gap-2 rounded-xl border border-emerald-500/35 bg-emerald-500/10 px-5 py-2.5 font-display text-sm font-bold text-loom-emerald transition-colors hover:bg-emerald-500/20"
+        >
+          {copy.ctaDownload} ↗
+        </a>
+      </Fragment>
+    </EtherloomHeroBanner>
+
+    <!-- 1B. WELCOMING TRACK 00 CALLOUT FOR TERMINAL NEWCOMERS -->
+    <section class="mx-auto max-w-6xl px-4 pt-10 sm:px-6 lg:px-8">
+      <div class="rounded-2xl border border-amber-400/40 bg-amber-500/10 p-5 shadow-sm sm:p-6">
+        <div class="flex flex-col gap-4 lg:flex-row lg:items-center lg:justify-between">
+          <div class="max-w-3xl">
+            <div class="font-mono text-xs font-bold uppercase tracking-wider text-loom-amber">
+              {copy.track0CalloutBadge}
+            </div>
+            <h2 class="mt-1 font-display text-lg font-bold text-loom-ink sm:text-xl">
+              {copy.track0CalloutTitle}
+            </h2>
+            <p class="mt-1.5 text-sm leading-relaxed text-loom-muted">
+              {copy.track0CalloutDesc}
+            </p>
+          </div>
+          <a
+            href={localePath('/learn/00-unix-and-terminal/01-demystifying-the-black-screen', lang)}
+            class="inline-flex shrink-0 items-center justify-center rounded-xl bg-amber-500 px-5 py-2.5 font-display text-sm font-bold text-slate-950 transition-colors hover:bg-amber-400"
+          >
+            {copy.track0CalloutBtn}
+          </a>
+        </div>
+      </div>
+    </section>
+
+    <!-- 2. INTERACTIVE PACKET X-RAY PREVIEW -->
+    <section class="mx-auto max-w-6xl px-4 py-14 sm:px-6 lg:px-8">
+      <div class="mx-auto max-w-3xl text-center">
+        <div class="font-mono text-xs font-bold uppercase tracking-wider text-loom-cyan">
+          {copy.xrayEyebrow}
+        </div>
+        <h2 class="mt-2 font-display text-2xl font-bold text-loom-ink sm:text-3xl">
+          {copy.xrayTitle}
+        </h2>
+        <p class="mt-3 text-sm leading-relaxed text-loom-muted sm:text-base">
+          {copy.xrayDesc}
+        </p>
+      </div>
+
+      <PacketXRay protocol="tcp" allowProtocolSwitch={true} lang={lang} />
+    </section>
+
+    <!-- 3. VISUAL 4-TRACK SYLLABUS ROADMAP -->
+    <section class="border-y border-loom-border bg-loom-panel/55 py-16">
+      <div class="mx-auto max-w-7xl px-4 sm:px-6 lg:px-8">
+        <div class="mx-auto max-w-3xl text-center">
+          <div class="font-mono text-xs font-bold uppercase tracking-wider text-loom-emerald">
+            {copy.roadmapEyebrow}
+          </div>
+          <h2 class="mt-2 font-display text-2xl font-bold text-loom-ink sm:text-3xl">
+            {copy.roadmapTitle}
+          </h2>
+          <p class="mt-3 text-sm leading-relaxed text-loom-muted sm:text-base">
+            {copy.roadmapDesc}
+          </p>
+        </div>
+
+        <div class="mt-10 grid grid-cols-1 gap-6 md:grid-cols-2">
+          {
+            CURRICULUM_TRACKS.map((track) => (
+              <div
+                class:list={[
+                  'flex flex-col justify-between rounded-2xl border border-loom-border border-t-4 bg-loom-card p-6 shadow-sm',
+                  trackAccentBorder[track.accent] ?? 'border-t-cyan-400',
+                ]}
+              >
+                <div>
+                  <div class="flex items-center justify-between gap-2">
+                    <span class="font-mono text-xs font-bold text-loom-cyan">
+                      TRACK {track.number} • {track.id}
+                    </span>
+                    <span class="rounded-full border border-loom-border bg-loom-panel px-2.5 py-0.5 font-mono text-[11px] text-loom-muted">
+                      {track.chapters.length} {isRo ? 'capitole' : 'chapters'}
+                    </span>
+                  </div>
+
+                  <h3 class="mt-2 font-display text-xl font-bold text-loom-ink">
+                    {track[lang].title}
+                  </h3>
+                  <p class="mt-1 font-mono text-xs text-loom-emerald">
+                    {track[lang].tagline}
+                  </p>
+                  <p class="mt-2.5 text-sm leading-relaxed text-loom-muted">
+                    {track[lang].description}
+                  </p>
+
+                  <ol class="mt-5 space-y-2 border-t border-loom-border pt-4">
+                    {track.chapters.map((ch) => (
+                      <li>
+                        <a
+                          href={localePath(`/learn/${track.id}/${ch.slug}`, lang)}
+                          class="group flex items-baseline justify-between gap-2 rounded-lg px-2 py-1.5 transition-colors hover:bg-loom-panel"
+                        >
+                          <span class="text-sm font-medium text-loom-ink group-hover:text-loom-cyan">
+                            <span class="mr-1.5 font-mono text-xs text-loom-muted">
+                              {track.number}.{ch.order}
+                            </span>
+                            {ch[lang].title}
+                          </span>
+                          <span class="shrink-0 font-mono text-[11px] text-loom-muted">
+                            {ch.estimatedMinutes}m
+                          </span>
+                        </a>
+                      </li>
+                    ))}
+                  </ol>
+                </div>
+              </div>
+            ))
+          }
+        </div>
+      </div>
+    </section>
+
+    <!-- 4. INTERACTIVE SUBNET VISUALIZER SPOTLIGHT -->
+    <section class="mx-auto max-w-6xl px-4 py-14 sm:px-6 lg:px-8">
+      <div class="mx-auto max-w-3xl text-center">
+        <div class="font-mono text-xs font-bold uppercase tracking-wider text-loom-emerald">
+          {copy.subnetEyebrow}
+        </div>
+        <h2 class="mt-2 font-display text-2xl font-bold text-loom-ink sm:text-3xl">
+          {copy.subnetTitle}
+        </h2>
+      </div>
+
+      <SubnetVisualizer initialIp="192.168.10.42" initialPrefix={24} lang={lang} />
+    </section>
+
+    <!-- 5. NATIVE STUDIO SCREENSHOTS FROM MAIN REPOSITORY -->
+    <section class="border-t border-loom-border bg-loom-panel/45 py-16">
+      <div class="mx-auto max-w-7xl px-4 sm:px-6 lg:px-8">
+        <div class="mx-auto max-w-3xl text-center">
+          <div class="font-mono text-xs font-bold uppercase tracking-wider text-loom-indigo">
+            {copy.studioEyebrow}
+          </div>
+          <h2 class="mt-2 font-display text-2xl font-bold text-loom-ink sm:text-3xl">
+            {copy.studioTitle}
+          </h2>
+          <p class="mt-3 text-sm leading-relaxed text-loom-muted sm:text-base">
+            {copy.studioDesc}
+          </p>
+        </div>
+
+        <div class="mt-10 grid grid-cols-1 gap-6 lg:grid-cols-2">
+          {
+            screenshots.map((shot) => (
+              <figure class="overflow-hidden rounded-2xl border border-loom-border bg-loom-card shadow-loom-card">
+                <div class="flex items-center gap-1.5 border-b border-loom-border bg-loom-panel px-3.5 py-2">
+                  <span class="h-2.5 w-2.5 rounded-full bg-rose-500/80" />
+                  <span class="h-2.5 w-2.5 rounded-full bg-amber-500/80" />
+                  <span class="h-2.5 w-2.5 rounded-full bg-emerald-500/80" />
+                  <span class="ml-2 truncate font-mono text-xs font-medium text-loom-ink">
+                    {shot.title}
+                  </span>
+                </div>
+                <img
+                  src={shot.src}
+                  alt={shot.title}
+                  loading="lazy"
+                  decoding="async"
+                  class="h-auto w-full object-cover"
+                />
+                <figcaption class="border-t border-loom-border px-4 py-3 text-xs leading-relaxed text-loom-muted">
+                  {shot.caption}
+                </figcaption>
+              </figure>
+            ))
+          }
+        </div>
+      </div>
+    </section>
+
+    <!-- 6. MULTI-OS LAB SHOWCASE -->
+    <section class="mx-auto max-w-6xl px-4 py-16 sm:px-6 lg:px-8">
+      <div class="flex flex-wrap items-end justify-between gap-4">
+        <div class="max-w-2xl">
+          <div class="font-mono text-xs font-bold uppercase tracking-wider text-loom-cyan">
+            {copy.labsEyebrow}
+          </div>
+          <h2 class="mt-2 font-display text-2xl font-bold text-loom-ink sm:text-3xl">
+            {copy.labsTitle}
+          </h2>
+          <p class="mt-2 text-sm text-loom-muted sm:text-base">
+            {copy.labsDesc}
+          </p>
+        </div>
+        <a
+          href={localePath('/labs/', lang)}
+          class="rounded-xl border border-loom-border bg-loom-card px-4 py-2 font-display text-sm font-bold text-loom-cyan hover:border-cyan-400/50"
+        >
+          {copy.viewAllLabs}
+        </a>
+      </div>
+
+      <EtherloomLabCard labId="lab-00-unix-terminal-sandbox" lang={lang} />
+      <EtherloomLabCard labId="08-mikrotik-openbsd-ebgp" lang={lang} />
+      <EtherloomLabCard labId="13-bgp-subprefix-hijack-filtering" lang={lang} />
+    </section>
+
+    <!-- 7. MACOS APPLE SILICON QUICKSTART -->
+    <section class="border-t border-loom-border bg-loom-panel/60 py-16">
+      <div class="mx-auto max-w-4xl px-4 sm:px-6 lg:px-8">
+        <div class="text-center">
+          <div class="font-mono text-xs font-bold uppercase tracking-wider text-loom-emerald">
+            {copy.quickstartEyebrow}
+          </div>
+          <h2 class="mt-2 font-display text-2xl font-bold text-loom-ink sm:text-3xl">
+            {copy.quickstartTitle}
+          </h2>
+          <p class="mt-2 text-sm text-loom-muted sm:text-base">
+            {copy.quickstartDesc}
+          </p>
+        </div>
+
+        <div class="loom-code-frame mt-8">
+          <div class="loom-code-bar">
+            <div class="loom-code-bar-meta">
+              <span class="loom-code-dots" aria-hidden="true"><span /><span /><span /></span>
+              <span class="loom-code-lang">ZSH</span>
+              <span class="loom-code-os">macOS 13+ (Apple Silicon M1–M4 & Intel)</span>
+            </div>
+            <button type="button" class="loom-code-copy" data-copy-code="true">Copy</button>
+          </div>
+          <pre><code class="text-loom-ink">{`# 1. Install multi-arch QEMU (+ EDK2 UEFI), Wireshark & Python/uv for tcpflowy
+brew install qemu python uv
+brew install --cask wireshark
+
+# 2. After dragging Etherloom.app to /Applications, clear browser quarantine once:
+xattr -dr com.apple.quarantine /Applications/Etherloom.app
+
+# 3. Optional: pre-stage ARM64 Golden Templates onto an external USB-C SSD
+./scripts/prepare-library.sh /Volumes/T7/Etherloom`}</code></pre>
+        </div>
+      </div>
+    </section>
+  </main>
+</BaseLayout>

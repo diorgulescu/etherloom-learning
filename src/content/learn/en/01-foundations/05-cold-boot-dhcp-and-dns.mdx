@@ -1,0 +1,211 @@
+---
+title: "What Happens the Second You Open Your MacBook (DORA & DNS Resolution)"
+subtitle: "Tracing every packet from cold-boot 0.0.0.0 amnesia—DHCP Discover/Offer/Request/Ack, ARP conflict probes, recursive vs. authoritative DNS, and running your own dnsmasq server in Etherloom."
+track: "01-foundations"
+chapterOrder: 5
+difficulty: "Beginner"
+estimatedMinutes: 25
+linkedLabId: "01-ethernet-hubs-switches-arp"
+---
+
+import { PacketXRay, UnderTheHood, EtherloomLabCard } from '../../../../components/interactive';
+
+## 1. Waking Up With Total Network Amnesia
+
+Open your MacBook lid in a hotel lobby, an airport lounge, or a brand-new office VLAN, and watch the status bar: within **400 milliseconds**, the Wi-Fi icon turns solid and your browser loads a webpage.
+
+Pause and appreciate what a miracle of protocol choreography just happened in less than half a second! At millisecond `0`—the instant the Layer 1 radio or Ethernet link came `UP`—your laptop suffered from complete network amnesia. It knew **only one physical fact**: its own 48-bit MAC address (`52:54:00:10:01:02`). It did **not** know:
+1. What **IPv4 address** it is allowed to use on this network,
+2. What **Subnet Mask** defines its local neighbors,
+3. What **Default Gateway IP** (and gateway MAC!) leads out to the Internet, or
+4. What **DNS Resolver IP** can translate `"etherloom.github.io"` into a routable IP address!
+
+Nothing in previous chapters works until all four pieces of state exist in RAM. In this Track 01 capstone chapter, we assemble every concept you have learned—Ethernet broadcasts, MAC learning, ARP, and IP/UDP encapsulation—into the exact packet-by-packet cold-boot sequence (`DHCP DORA` → `ARP DAD` → `Gateway ARP` → `DNS` → `TCP/HTTP`), and then build our own live **DHCP + DNS server** with `dnsmasq` inside Etherloom!
+
+---
+
+## 2. Step 1: Escaping `0.0.0.0` via DHCP `DORA` (`RFC 2131`)
+
+How can an unconfigured computer send a UDP/IPv4 packet to ask for an IP address *before it owns an IP address*?
+
+The **Dynamic Host Configuration Protocol (`DHCP`)** solves this bootstrap riddle by combining reserved placeholder IP addresses with UDP ports **`68`** (client) and **`67`** (server) across a four-message handshake universally remembered as **`D-O-R-A`** (*Discover, Offer, Request, Acknowledge*):
+
+```text
+  New Host (MAC ..:01:02)                           Local Switch                           DHCP Server (10.0.10.2)
+  IP: 0.0.0.0 (Unconfigured!)                                                              MAC: 52:54:00:10:00:02
+           │                                                                                        │
+           │  1. DHCP DISCOVER • Eth Dst=ff:ff:ff:ff:ff:ff • IP: 0.0.0.0:68 ──▶ 255.255.255.255:67  │
+           │     XID=0x3903f326 • "Anyone out there have a lease for MAC ..:01:02?"                 │
+           ├───────────────────────────────────────────────────────────────────────────────────────▶│
+           │  2. DHCP OFFER    • Proposed IP=10.0.10.100 • Opt 1=/24 • Opt 3=.10.1 • Opt 6=.10.2    │
+           │◀───────────────────────────────────────────────────────────────────────────────────────┤
+           │  3. DHCP REQUEST  • Eth Dst=ff:ff:ff:ff:ff:ff • IP: 0.0.0.0:68 ──▶ 255.255.255.255:67  │
+           │     Opt 50 (Requested IP=10.0.10.100) + Opt 54 (Server ID=10.0.10.2)                   │
+           ├───────────────────────────────────────────────────────────────────────────────────────▶│
+           │  4. DHCP ACK      • Lease committed! Opt 51 (Lease=3600s, T1=1800s, T2=3150s)          │
+           │◀───────────────────────────────────────────────────────────────────────────────────────┤
+           │  5. ARP PROBE     • Who has 10.0.10.100? Tell 0.0.0.0 (RFC 5227 Duplicate Check!)      │
+           ├──────────────────────────────────────▶ (0 replies = safe to bind 10.0.10.100/24!)      │
+```
+
+Look closely at **two questions** that separate surface memorization from real systems mastery:
+
+### 2.1 Why Four Packets (`DORA`) Instead of Just Two (`Discover → Offer`)?
+
+Why doesn't the client simply start using `10.0.10.100` the instant `DHCPOFFER` arrives—why waste a third packet (`DHCPREQUEST`) sent back to **broadcast `255.255.255.255`** with `Src IP` *still* set to `0.0.0.0`?
+
+Because production networks run **two redundant DHCP servers** on the same VLAN for high availability! When your laptop shouts `DHCPDISCOVER`, **both** Server A and Server B reserve an IP and send back an `Offer` (`10.0.10.100` from Server A, `10.0.10.205` from Server B). By broadcasting `DHCPREQUEST` with **Option `54` (`Server Identifier = 10.0.10.2`)** and **Option `50` (`Requested IP = 10.0.10.100`)**, your single packet accomplishes two critical jobs at once:
+1. It asks Server A to commit the lease (`DHCPACK`).
+2. It notifies Server B: *"I picked Server A's offer—please release `10.0.10.205` back into your free pool immediately!"*
+
+Inspect the `Source IP` and `Destination IP` fields in `<PacketXRay />` below—during `DHCPDISCOVER` and `DHCPREQUEST`, `Source IP` is `0.0.0.0` (`00 00 00 00`) and `Destination IP` is the limited local broadcast `255.255.255.255` (`ff ff ff ff`, which routers never forward!):
+
+<PacketXRay protocol="ipv4" defaultField="ipv4_src" />
+
+### 2.2 Inside the DHCP Payload: The Magic Cookie & Essential Options
+
+Historically, DHCP evolved backwards-compatibly out of 1985 diskless workstation **`BOOTP`** (which is why Wireshark's classic filter alias `bootp` matches DHCP alongside `dhcp`!). After a fixed 236-byte BOOTP header containing your client MAC (`chaddr`), the server's offered IP (`yiaddr` — *"Your IP Address"*), and a 32-bit random **Transaction ID (`xid`)** pairing requests with replies, every DHCP packet carries the 4-byte **Magic Cookie `63:82:53:63`** (`99.130.83.99` in decimal) followed by Type-Length-Value (**TLV**) options:
+
+| Option Code | Name | Example Value | Why Your OS Needs It |
+| :-: | :--- | :--- | :--- |
+| **`53`** | DHCP Message Type | `1`=Discover, `2`=Offer, `3`=Request, `5`=ACK | Distinguishes the 4 stages of `DORA` (plus `4`=Decline, `7`=Release). |
+| **`1`** | Subnet Mask | `255.255.255.0` (`/24`) | Tells the kernel which IPs are local ARP neighbors vs. remote routed hosts. |
+| **`3`** | Router (Default Gateway) | `10.0.10.1` | Installs `default via 10.0.10.1` into your kernel routing table! |
+| **`6`** | Domain Name Server | `10.0.10.2, 1.1.1.1` | Populates `/etc/resolv.conf` (or macOS `scutil --dns`) for name lookups. |
+| **`51`** | IP Address Lease Time | `3600` seconds (`1` hour) | At **`T1` (`50%` = `30m`)**, the client quietly sends a **unicast** `DHCPREQUEST` directly to the server to renew without broadcast noise! |
+
+### 2.3 The Safety Check Before Binding: ARP Duplicate Detection (`RFC 5227`)
+
+Even after `DHCPACK` arrives, a careful OS (macOS, Linux `dhcpcd`/`NetworkManager`, Windows) does **not** blindly bind `10.0.10.100`! What if someone hardcoded `10.0.10.100` manually on a printer while the DHCP server was rebooting?
+
+First, the client transmits 1–3 **ARP Probes** (`Sender IP = 0.0.0.0`, `Target IP = 10.0.10.100`). If the printer answers `"10.0.10.100 is at ..."`, the client immediately sends **`DHCPDECLINE` (Option `53 = 4`)** back to the DHCP server to quarantine the conflicting IP and restarts `DORA`! If the wire stays silent, the client binds `10.0.10.100/24`, sends a Gratuitous ARP announcement, and immediately sends an **ARP Request for its new Default Gateway (`10.0.10.1`)**.
+
+---
+
+## 3. Step 2: Turning Human Names into IPs with DNS (`RFC 1035`)
+
+Now your laptop owns `10.0.10.100/24`, knows its gateway's MAC (`10.0.10.1`), and knows its DNS server (`10.0.10.2` or `1.1.1.1`). You type `curl http://openbsd.org` and press `Enter`.
+
+### 3.1 Stub Resolver vs. Recursive Resolver vs. Authoritative Hierarchy
+
+Beginners often picture "one giant DNS server in the sky." In reality, DNS is a globally distributed tree read from **right to left**—notice the invisible trailing dot at the end of `www.openbsd.org.`!
+
+```text
+  Your Laptop                Recursive Resolver              1. "." Root NS          2. ".org." TLD NS       3. "openbsd.org." NS
+  (Stub Client)               (10.0.10.2 / ISP)             (a.root-servers.net)     (a0.org.afilias-nst)     (ns.openbsd.org)
+       │                             │                               │                        │                       │
+       │  UDP/53 Query (RD=1):       │                               │                        │                       │
+       │  "A record www.openbsd.org?"│ [Cache Miss! Walk tree:]      │                        │                       │
+       ├────────────────────────────▶├──── "Where is www.openbsd.org?" ──────────────────────▶│ (Wait: asks Root 1st) │
+       │                             ├──── 1. Ask Root ─────────────▶│                        │                       │
+       │                             │◀─── Referral: Ask .org NS ────┤                        │                       │
+       │                             ├──── 2. Ask .org TLD ──────────────────────────────────▶│                       │
+       │                             │◀─── Referral: Ask ns.openbsd.org ──────────────────────┤                       │
+       │                             ├──── 3. Ask Authoritative NS ──────────────────────────────────────────────────▶│
+       │                             │◀─── Authoritative Answer: A = 199.185.178.80 (TTL = 86400s) ──────────────────┤
+       │  UDP/53 Reply (RA=1):       │ [Caches for 86400s!]          │                        │                       │
+       │  199.185.178.80             │                               │                        │                       │
+       │◀────────────────────────────┤                               │                        │                       │
+```
+
+1. **Stub Resolver (Your OS)**: Libraries like `getaddrinfo()` check `/etc/hosts` and the local OS cache first, then send a single **`UDP` port `53`** query with the **`RD = 1` (*Recursion Desired*)** flag to the DNS IP learned via DHCP: *"Do all the legwork for me and bring back the final answer."*
+2. **Recursive Resolver (`dnsmasq` / Unbound / `1.1.1.1`)**: If the answer is already cached in RAM (within the record's DNS `TTL`), it answers in `< 1 ms`! On a cold cache miss, it performs **iterative queries** (`RD = 0`) down the three-tier hierarchy:
+   - **Root Servers (`.` — 13 logical clusters `a..m.root-servers.net`, served globally via BGP Anycast)**: Never know individual websites—they reply with `NS` referrals pointing at the `.org.` registry.
+   - **Top-Level Domain (`TLD`) Servers (`.org.`, `.ro.`, `.com.`)**: Reply with `NS` referrals pointing at the domain owner's name servers (`ns.openbsd.org`).
+   - **Authoritative Name Server**: Holds the ground-truth zone file and returns the **`A`** record (32-bit IPv4), **`AAAA`** record (128-bit IPv6), **`CNAME`** (canonical alias), **`MX`** (mail server), or **`TXT`** record!
+
+<UnderTheHood title="Why DNS Uses UDP Port 53 by Default — and When It Automatically Switches to TCP Port 53" tag="RFC 1035 & EDNS0">
+Why did DNS choose connectionless **UDP (`Port 53`)** instead of TCP? Latency and server state! A UDP DNS lookup takes **exact `2` packets** (`1` query out, `1` response back = `1 × RTT`) with zero 3-way handshake and zero `TIME_WAIT` socket state on busy root/authoritative servers answering millions of queries per second.
+
+However, classic RFC 1035 capped UDP DNS payloads at **`512` bytes** (extended up to `1,232`–`4,096` bytes via **EDNS0**, RFC 6891, to avoid IP fragmentation). Whenever a response—such as a large **DNSSEC** cryptographic signature (`RRSIG`/`DNSKEY`) or dozens of `TXT` records—exceeds the safe UDP size, the server sets the **`TC = 1` (*Truncated*)** flag in the DNS header. Seeing `TC = 1`, your stub resolver automatically opens a **TCP connection to port `53`** (`SYN → SYN,ACK → ACK`) to fetch the full unfragmented response! (Zone transfers `AXFR` also always use `TCP/53`.)
+</UnderTheHood>
+
+<UnderTheHood title="Zero-VM DHCPv4/v6 + SLAAC vs. Running Your Own Linux/BSD Daemon in Etherloom" tag="Etherloom Appliances">
+Etherloom gives you **two ways** to run DHCP and DNS in your topologies:
+1. **Instant Zero-VM Appliances (`dhcp_appliance.rs` & `nat_gateway.rs`)**: Drag a **Dual-Stack DHCPv4/v6 Server** or **Host NAT Gateway** onto the canvas—written in pure async Rust inside `PacketFabric`, answering DHCPv4 `DORA`, IPv6 `SLAAC` Router Advertisements (`RDNSS`), DHCPv6 `IA_NA`, and `:53` DNS proxying with **`0 MB` of VM RAM**!
+2. **Real Guest Daemons (`dnsmasq`, OpenBSD `dhcpd` + `unbound`)**: Boot a `256 MB` Alpine or OpenBSD VM and configure the real production daemon yourself so you can edit lease files, custom local zones, and options by hand!
+</UnderTheHood>
+
+---
+
+## 4. Real Multi-OS CLI Examples: Inspecting DHCP Leases, `dig +trace` & `dnsmasq`
+
+### 4.1 Inspecting Your Live DHCP Packet right on macOS!
+
+Few Mac users know macOS ships a built-in command that dumps the **exact last `DHCPACK` packet** received on `en0`, complete with every decoded DHCP option:
+
+```zsh os="macOS Host" title="Dump the exact DHCPACK options your MacBook received on Wi-Fi"
+ipconfig getpacket en0
+scutil --dns | head -n 20
+```
+
+```text
+op = BOOTREPLY
+yiaddr = 192.168.1.42
+siaddr = 192.168.1.1
+chaddr = a6:83:e7:41:09:c2
+options:
+Options count is 7
+dhcp_message_type (uint8): ACK 0x5
+server_identifier (ip): 192.168.1.1
+lease_time (uint32): 0xe10
+subnet_mask (ip): 255.255.255.0
+router (ip_mult): {192.168.1.1}
+domain_name_server (ip_mult): {1.1.1.1, 9.9.9.9}
+```
+
+### 4.2 Tracing the Global DNS Tree Live (`dig +trace`)
+
+On macOS, Debian, or Alpine (`apk add bind-tools`), `dig +trace` bypasses your ISP's cache and walks `.` → `.org.` → authoritative server step by step in front of your eyes:
+
+```zsh os="macOS / Linux" title="Walk the global DNS hierarchy from Root (.) down to the authoritative A record"
+dig +trace +nodnssec openbsd.org A
+```
+
+### 4.3 Building a Miniature `DHCP + DNS` Server with `dnsmasq` on Alpine
+
+Inside Etherloom **Lab 01** (connected to `sw-1`), you can turn `h1` (`10.0.1.1/24`) into a complete DHCP + authoritative local DNS server for `h2` and `h3` in ten seconds:
+
+```sh node=node-h1 title="Run a foreground DHCP + local DNS server (portal.lab) on Alpine h1"
+ip addr flush dev eth0 && ip addr add 10.0.1.1/24 dev eth0 && ip link set eth0 up
+apk add --no-cache dnsmasq
+
+# Launch dnsmasq in foreground (--no-daemon) logging every DORA & DNS query!
+dnsmasq --no-daemon --interface=eth0 --bind-interfaces \
+  --dhcp-range=10.0.1.100,10.0.1.150,255.255.255.0,1h \
+  --dhcp-option=3,10.0.1.1 \
+  --dhcp-option=6,10.0.1.1 \
+  --address=/portal.lab/10.0.1.1 \
+  --log-dhcp --log-queries
+```
+
+Now on **`h2`**, wipe any static IP and request a cold-boot lease using BusyBox `udhcpc`, then resolve `portal.lab`:
+
+```sh node=node-h2 title="Trigger full DHCP DORA + DNS lookup from cold-boot Alpine h2"
+ip addr flush dev eth0 && ip link set eth0 up
+udhcpc -i eth0 -n -q
+cat /etc/resolv.conf
+nslookup portal.lab 10.0.1.1
+ping -c 1 portal.lab
+```
+
+---
+
+## 5. Hands-On Etherloom Wire Exercise: Capture the Complete Cold-Boot Timeline
+
+Open **Lab 01** (re-cabled onto `sw-1`, or drop Etherloom's built-in **Dual-Stack DHCPv4/v6 Server** onto `sw-1` port `p4`!) to capture every single packet of a machine waking up:
+
+<EtherloomLabCard labId="01-ethernet-hubs-switches-arp" />
+
+### Verify It Yourself on the Wire
+
+1. **Set Up the Server**: Either start `dnsmasq` on `h1` (`10.0.1.1/24`) as shown above—or drag Etherloom's zero-VM **`DHCPv4/v6 Server`** node from the left palette onto `sw-1`!
+2. **Tap `h2`'s Wire Before Requesting an IP**: Click `h2`'s cable, open **Live Wireshark**, and set display filter:
+   `bootp || arp || dns || icmp`
+3. **Run Cold Boot on `h2`**: Flush `eth0`, run `udhcpc -i eth0`, and run `ping -c 1 portal.lab` (or `ping -c 1 10.0.10.1`). Count every stage in Wireshark in exact chronological order:
+   - **Packets 1–4 (`bootp`)**: `DHCP Discover` (`0.0.0.0 → 255.255.255.255`) → `DHCP Offer` → `DHCP Request` → `DHCP ACK`! Expand **Dynamic Host Configuration Protocol** in Wireshark to inspect the Magic Cookie `63:82:53:63` and Options `1`, `3`, `6`, `51`, `53`, and `54`.
+   - **Packet 5 (`arp`)**: ARP Probe / Gratuitous check confirming the leased IP is conflict-free!
+   - **Packets 6–7 (`dns`)**: `UDP/53` Standard Query `A portal.lab` and Standard Query Response `10.0.1.1` matched by 16-bit Transaction ID!
+   - **Packets 8–11 (`arp` + `icmp`)**: `ARP Request/Reply` for `10.0.1.1`, followed by `ICMP Echo Request/Reply`!
+
+Congratulations—you have completed **Track 01 (`First Principles`)**! Nothing between opening your laptop lid and sending your first IP packet is a black box anymore. In **Track 02 (`Core Network Engineering`)**, we level up into visual CIDR binary math, multi-subnet routing, `802.1Q` VLAN trunks, stateful NAT, and deep TCP flow analysis in `tcpflowy`.

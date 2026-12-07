@@ -1,0 +1,62 @@
+---
+title: "Disecție ARP și TCP fără zgomot de fundal cu FreeDOS (mTCP)"
+subtitle: "Elimină complet traficul multicast al sistemelor moderne combinând FreeDOS 1.3 pe 32 de biți + driverul Crynwr PCNTPK (INT 0x60) + mTCP cu un server Alpine fără IPv6."
+labId: "06-freedos-mtcp-zero-noise"
+number: 6
+difficulty: "Beginner"
+estimatedMinutes: 20
+---
+
+## Tabelul nodurilor și adresării interfețelor
+
+| Nod | Sistem de operare & Arhitectură | Driver / Interfață | Adresă MAC | IPv4 / Rol în laborator |
+| :--- | :--- | :--- | :--- | :--- |
+| `dos-client` (`node-dos-client`) | FreeDOS 1.3 (`i386` TCG • `32 MB` RAM!) | AMD `pcnet` (`PCNTPK INT 0x60`) | `52:54:00:60:00:10` | `10.0.60.10/24` (Client `mTCP`) |
+| `alpine-srv` (`node-alpine-srv`) | Alpine Linux (`aarch64` HVF) | `eth0` (IPv6 dezactivat) | `52:54:00:60:00:01` | `10.0.60.1/24` (Receptor `:8080`) |
+
+---
+
+## Ghid practic pas cu pas în consolă
+
+### Pasul 1: Dezactivarea IPv6 pe `alpine-srv` *înainte* de ridicarea plăcii `eth0`
+Oprește IPv6 cât timp `eth0` este încă `DOWN`, astfel încât kernelul Linux să nu emită niciun cadru `Router Solicitation` / `MLDv2` / `DAD`:
+
+```sh node=node-alpine-srv title="Dezactivare IPv6 ÎNAINTE de link-up și pornire ascultător :8080"
+ip link set eth0 down
+ip addr flush dev eth0
+sysctl -w net.ipv6.conf.all.disable_ipv6=1
+sysctl -w net.ipv6.conf.default.disable_ipv6=1
+sysctl -w net.ipv6.conf.eth0.disable_ipv6=1
+ip addr add 10.0.60.1/24 dev eth0
+ip link set eth0 up
+sh -c 'while true; do printf "ACK_FROM_ALPINE\r\n" | nc -l -p 8080 >/tmp/last_dos_msg.txt; done &'
+```
+
+### Pasul 2: Pornirea capturii și încărcarea `PCNTPK` + `mTCP` în FreeDOS
+1. Pornește **Record `.pcap`** pe **`link-wire-a`** și verifică contorul: **`0 pkts`** în repaus!
+2. Deschide consola grafică **VGA (`noVNC`)** a nodului **`dos-client`** și încarcă driverul de pachete la întreruperea software `0x60`:
+
+```sh os="FreeDOS 1.3 (Consola VGA C:\>)" title="Încărcare PCNTPK INT 0x60, configurare MTCP.CFG și 1 ping"
+C:\FDOS\BIN\PCNTPK.COM INT=0x60
+MKDIR C:\MTCP
+ECHO PACKETINT 0x60 > C:\MTCP\MTCP.CFG
+ECHO IPADDR 10.0.60.10 >> C:\MTCP\MTCP.CFG
+ECHO NETMASK 255.255.255.0 >> C:\MTCP\MTCP.CFG
+ECHO GATEWAY 10.0.60.1 >> C:\MTCP\MTCP.CFG
+ECHO MTU 1500 >> C:\MTCP\MTCP.CFG
+SET MTCPCFG=C:\MTCP\MTCP.CFG
+C:\FDOS\PROGS\MTCP\PING.EXE -count 1 10.0.60.1
+```
+
+### Pasul 3: Conexiune TCP pură fără zgomot de fundal
+Din consola `dos-client`, execută o cerere TCP completă către `:8080`:
+
+```sh os="FreeDOS 1.3 (Consola VGA C:\>)" title="Inițiere TCP, schimb de date și închidere FIN curată"
+htget http://10.0.60.1:8080/
+```
+
+---
+
+## Ce să urmărești în Wireshark și `tcpflowy`
+- **Cele 4 cadre exacte ale unui `ping`**: Comanda `PING.EXE -count 1 10.0.60.1` produce **exact `4` cadre** pe fir: `1.` `ARP Request` broadcast (`ff:ff:ff:ff:ff:ff`), `2.` `ARP Reply` unicast, `3.` `ICMP Echo Request`, `4.` `ICMP Echo Reply`!
+- **Aritmetica `SEQ`/`ACK` la nivel de octet în `tcpflowy`**: `0` fluxuri parazite suprimate; urmărește cum `SYN` (`+1`), `"ACK_FROM_ALPINE\r\n"` (`+17` → `Ack = 18`) și `FIN` (`+1`) se adună exact pe octeți!

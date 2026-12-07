@@ -1,0 +1,93 @@
+# Etherloom Network Topology (GPL-3.0-or-later)
+# Open directly in Etherloom Studio via Open Project…
+
+schema_version = 1
+name = "Lab 02 — IP Subnetting & Static Routing"
+notes = "Academy Sandbox: Two isolated /24 subnets joined by dual-homed router rtr-1"
+
+[[nodes]]
+id = "node-host-a"
+name = "host-a"
+kind = "vm"
+guest_family = "linux"
+os_profile_id = "alpine-linux"
+disk_size_gb = 4
+vcpus = 1
+memory_mb = 256
+display_mode = "vnc"
+notes = "Subnet A client (10.10.1.10/24)"
+position = { x = 70.0, y = 175.0 }
+
+[[nodes.ports]]
+id = "node-host-a-p0"
+index = 0
+label = "eth0"
+mac = "52:54:00:20:01:10"
+ip_label = "10.10.1.10/24"
+
+[[nodes]]
+id = "node-rtr1"
+name = "rtr-1"
+kind = "vm"
+guest_family = "linux"
+os_profile_id = "alpine-linux"
+disk_size_gb = 4
+vcpus = 1
+memory_mb = 256
+display_mode = "vnc"
+notes = "Dual-homed IPv4 router (ip_forward)"
+position = { x = 395.0, y = 165.0 }
+
+[[nodes.ports]]
+id = "node-rtr1-p0"
+index = 0
+label = "eth0"
+mac = "52:54:00:20:01:01"
+ip_label = "10.10.1.1/24"
+
+[[nodes.ports]]
+id = "node-rtr1-p1"
+index = 1
+label = "eth1"
+mac = "52:54:00:20:02:01"
+ip_label = "10.10.2.1/24"
+
+[[nodes]]
+id = "node-host-b"
+name = "host-b"
+kind = "vm"
+guest_family = "linux"
+os_profile_id = "alpine-linux"
+disk_size_gb = 4
+vcpus = 1
+memory_mb = 256
+display_mode = "vnc"
+notes = "Subnet B server (10.10.2.20/24)"
+position = { x = 720.0, y = 175.0 }
+
+[[nodes.ports]]
+id = "node-host-b-p0"
+index = 0
+label = "eth0"
+mac = "52:54:00:20:02:20"
+ip_label = "10.10.2.20/24"
+
+[[links]]
+id = "link-lan1"
+source_node = "node-host-a"
+source_port = "node-host-a-p0"
+target_node = "node-rtr1"
+target_port = "node-rtr1-p0"
+admin_up = true
+impairments = { latency_ms = 0, jitter_ms = 0, loss_percent = 0.0 }
+notes = "Subnet A: 10.10.1.0/24"
+
+[[links]]
+id = "link-lan2"
+source_node = "node-rtr1"
+source_port = "node-rtr1-p1"
+target_node = "node-host-b"
+target_port = "node-host-b-p0"
+admin_up = true
+impairments = { latency_ms = 0, jitter_ms = 0, loss_percent = 0.0 }
+notes = "Subnet B: 10.10.2.0/24"

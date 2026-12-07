@@ -1,0 +1,182 @@
+---
+title: "Partiționarea firelor fizice — VLAN-uri 802.1Q și Router-on-a-Stick cu OpenWrt"
+subtitle: "Cum inserează IEEE 802.1Q eticheta 0x8100 de 4 octeți pentru a izola domeniile de broadcast, porturi Access vs. Trunk, configurarea modernă OpenWrt bridge-vlan și subinterfețe VLAN în Linux/BSD."
+track: "02-engineering"
+chapterOrder: 3
+difficulty: "Intermediate"
+estimatedMinutes: 30
+linkedLabId: "07-openwrt-8021q-vlans"
+---
+
+import { PacketXRay, UnderTheHood, EtherloomLabCard } from '../../../../components/interactive';
+
+## 1. Trei etaje, trei departamente — fără să cumperi nouă switch-uri fizice
+
+Imaginează-ți că proiectezi rețeaua unei companii desfășurate pe trei etaje. Pe fiecare etaj ai **stații ale echipei Engineering** (`10.10.10.0/24`), **servere interne** (`10.10.30.0/24`) și **puncte de acces Wi-Fi pentru vizitatori (`Guest`)** (`10.10.20.0/24`).
+
+Nu poți conecta rețeaua `Guest` și stațiile `Engineering` în același switch fără management: chiar dacă le aloci subrețele IP diferite, îți amintești din Modulul 01 că **un switch nesegmentat formează un singur domeniu de difuzare (`broadcast`) la Nivelul 2**! Orice vizitator conectat la Wi-Fi și-ar putea seta manual adresa `10.10.10.99/24`, ocolind complet firewall-ul direct la Nivelul 2!
+
+Înainte de apariția **rețelelor locale virtuale (`VLAN — Virtual LAN`)**, singura soluție era multiplicarea fizică a echipamentelor: **nouă switch-uri separate** (câte trei pe etaj!), **trei coloane verticale de cabluri** între etaje și **trei plăci fizice de rețea** ocupate pe router!
+
+Standardul **IEEE `802.1Q`** înlocuiește toată această cablare redundantă cu o etichetă de 4 octeți:
+1. **În interiorul switch-ului**: Împarți logic un singur switch fizic în mai multe switch-uri virtuale complet izolate (**VLAN `10`**, **VLAN `20`**, **VLAN `30`**). Fiecare VLAN își menține propria tabelă `(VID, MAC) → Port` — cadrele broadcast din VLAN 10 **nu ies niciodată** pe porturile din VLAN 20!
+2. **Între switch-uri și routere (`Legături Trunk`)**: În loc de trei cabluri paralele, folosești **un singur cablu `Trunk`** pe care fiecare cadru poartă o insignă de 4 octeți (`VLAN ID = 10` sau `VLAN ID = 20`), insignă eliminată automat înainte ca pachetul să fie livrat stațiilor finale!
+
+---
+
+## 2. Anatomia IEEE `802.1Q`: eticheta de 4 octeți, Access vs. Trunk și Router-on-a-Stick
+
+### 2.1 Cum se inserează `0x8100` exact la octetul `12`
+
+Unde puteau insera autorii standardului un identificator VLAN fără să strice structura clasică a cadrului Ethernet II? Au ales soluția cea mai elegantă: **au intercalat 4 octeți exact între `MAC Sursă` și `EtherType`**, la poziția `12`:
+
+```text
+  FIR DE TIP ACCESS NEETICHETAT (Antet de 14 octeți):
+  ┌──────────────────┬──────────────────┬───────────────┬────────────────────┐
+  │  MAC Destinație  │     MAC Sursă    │   EtherType   │    Payload IPv4    │
+  │     6 Octeți     │     6 Octeți     │  0x0800 (2B)  │    ≤ 1500 Octeți   │
+  └──────────────────┴──────────────────┴───────────────┴────────────────────┘
+                                        ▲
+                      802.1Q inserează 4 octeți exact aici!
+                                        │
+  FIR DE TIP TRUNK ETICHETAT 802.1Q (Antet de 18 octeți):
+  ┌──────────────────┬──────────────────┬───────────────┬───────────────┬───────────────┬──────────────────┐
+  │  MAC Destinație  │     MAC Sursă    │  TPID (16b)   │   TCI (16b)   │EtherType Int. │   Payload IPv4   │
+  │     6 Octeți     │     6 Octeți     │    0x8100     │PCP│D│ VID(12b)│  0x0800 (2B)  │   ≤ 1500 Octeți  │
+  └──────────────────┴──────────────────┴───────────────┴───────────────┴───────────────┴──────────────────┘
+  Octeții 0..5       Octeții 6..11      Octeții 12..13  Octeții 14..15  Octeții 16..17
+```
+
+Observă ingeniozitatea valorii **`0x8100`** plasate în câmpul **Tag Protocol Identifier (`TPID`)** pe octeții `12..13` — exact locul unde stă în mod obișnuit `EtherType`! Orice placă de rețea sau disector Wireshark citește octeții `12..13`, vede `0x8100` și știe instantaneu: *„Următorii 2 octeți conțin informația VLAN (`TCI`), iar adevăratul `EtherType` (`0x0800` IPv4) a fost împins cu 4 octeți mai la dreapta, pe octeții `16..17`!”*
+
+În interiorul celor 16 biți ai câmpului **`TCI`** (`octeții 14..15`) se află:
+- **`PCP` (`3 biți`)**: *Priority Code Point* (`0..7`), clasa de prioritate QoS `802.1p`.
+- **`DEI` (`1 bit`)**: *Drop Eligible Indicator* în caz de congestie.
+- **`VID` (`12 biți`)**: **Identificatorul VLAN (`VLAN ID`)**! Deoarece `2¹² = 4.096`, iar valorile `0` și `4095` (`0xFFF`) sunt rezervate, orice switch suportă **VLAN-urile utilizabile `1..4094`**.
+
+Apasă pe `TPID`, `PCP`, `DEI`, `VID` și `Inner EtherType` în `<PacketXRay />` de mai jos și urmărește cum secvența hex `81 00 00 0a` se decodifică direct în **`VLAN ID = 10`**:
+
+<PacketXRay protocol="vlan" defaultField="tci_vid" />
+
+### 2.2 Porturi `Access` (`Untagged`) vs. Legături `Trunk` (`Tagged`)
+
+Fiecare port al unui switch cu management îndeplinește unul dintre cele două roluri:
+1. **Port `Access` (`neetichetat / untagged` + `PVID`) — spre stațiile finale**:
+   - Laptopurile, serverele simple și telefoanele (`host-eng` și `host-guest` din **Laboratorul 07**) **nu știu că există VLAN-uri** — ele trimit și primesc cadre Ethernet obișnuite de 14 octeți!
+   - Când un cadru neetichetat intră pe un port `Access` având **`PVID = 10`** (*Port VLAN ID*), switch-ul îl clasifică intern în VLAN 10. La ieșirea spre laptop, switch-ul **dezlipește cei 4 octeți** astfel încât stația primește un cadru curat.
+2. **Port `Trunk` (`etichetat / tagged`) — între switch-uri sau spre router**:
+   - Transportă simultan mai multe VLAN-uri (`10, 20, 30...`) pe **același cablu fizic**, păstrând antetul `0x8100` intact pe fir! Orice cadru cu un `VID` nepermis pe acel trunk este blocat direct pe port.
+
+### 2.3 Arhitectura `Router-on-a-Stick` și dubla traversare a legăturii Trunk!
+
+Dacă VLAN 10 și VLAN 20 sunt complet izolate la Nivelul 2, cum pot comunica controlat atunci când politica de securitate o permite? Doar printr-un router de Nivel 3! Iar datorită etichetării `802.1Q`, routerul nici măcar nu are nevoie de câte o placă fizică pentru fiecare VLAN: împarte **o singură interfață fizică (`eth0`) în subinterfețe virtuale etichetate (`eth0.10` și `eth0.20`)** — arhitectură numită sugestiv **`Router-on-a-Stick`**:
+
+```text
+  host-eng (10.10.10.10)           openwrt-sw1 (Bridge-VLAN)             openwrt-rtr (Router-on-a-Stick)
+  Port Access (Untagged)                 Legătura Trunk (link-dot1q-trunk)
+           │                                          │                                 │
+           │ 1. Cadru neetichetat (TTL=64)            │                                 │
+           ├──────────────────────▶ [PVID 10 adaugă]  │ 2. 0x8100 VID=10 • TTL=64       │
+           │                        [0x8100 VID=10!] ─┼────────────────────────────────▶│ eth0.10 (10.10.10.1)
+           │                                          │                                 │   │ [Rutare + fw4!]
+           │                        [Scoate VID=20]   │ 3. 0x8100 VID=20 • TTL=63       │   ▼
+  host-guest (10.10.20.20) ◀────────[pe eth1:u*!] ◀───┼─────────────────────────────────┤ eth0.20 (10.10.20.1)
+  Port Access (Untagged)
+```
+
+Privește pașii `2` și `3` pe **`link-dot1q-trunk`**: când deschizi **Live Wireshark** pe cablul trunk în **Laboratorul 07** și trimiți **un singur** `ICMP Echo Request`, vei vedea pachetul trecând pe același fir **de două ori** — întâi spre router cu **`VLAN ID: 10, TTL: 64`**, apoi imediat înapoi spre switch cu **`VLAN ID: 20, TTL: 63`**!
+
+---
+
+## 3. Sub capotă: OpenWrt DSA / `bridge-vlan` și securitatea VLAN-ului nativ
+
+<UnderTheHood title="De ce a înlocuit OpenWrt vechiul swconfig cu arhitectura Linux DSA și bridge-vlan (:u* vs. :t)" tag="OpenWrt 21.02+ & Linux DSA">
+Multe ghiduri vechi de pe Internet încă arată configurații OpenWrt bazate pe `swconfig` (`config switch_vlan`), mecanism eliminat complet în versiunile moderne OpenWrt (`21.02` – `24.10+`)!
+
+Astăzi, Linux și OpenWrt unifică punțile software (`br-lan`) și cipurile hardware de comutare sub arhitectura **DSA (*Distributed Switch Architecture*)** cu `vlan_filtering='1'`. În `/etc/config/network`, secțiunile `config bridge-vlan` folosesc două sufixe extrem de clare:
+- **`eth0:u*`**: **`u`** transmite cadrul **neetichetat (`untagged`)** la ieșire, iar **`*`** marchează acest VLAN drept **`PVID`** la intrare pentru cadrele neetichetate primite de la stație.
+- **`eth2:t`**: **`t`** menține eticheta IEEE `802.1Q` (`0x8100`) pe legătura trunk!
+Observă și dimensiunea cadrului: adăugarea celor 4 octeți la un cadru maxim de `1514` octeți produce un cadru de **`1518` octeți** — suportat nativ fără trunchiere de bufferele de `9.216` octeți din `PacketFabric`-ul Etherloom!
+</UnderTheHood>
+
+<UnderTheHood title="De ce trebuie evitat VLAN 1 și VLAN-ul nativ neetichetat pe Trunk (atacul Double-Tagging)" tag="Securitate Layer 2">
+Multe switch-uri lasă implicit **VLAN `1`** neetichetat pe porturile trunk sub numele de **„Native VLAN”**. Această practică deschide calea atacului clasic **Double-Tagging VLAN Hopping**: un atacator conectat într-un port access din același VLAN `1` poate construi un cadru cu **două** etichete `802.1Q` suprapuse (`VID extern = 1` + `VID intern = 20`). Primul switch vede `VID 1 == Native VLAN`, **elimină eticheta exterioară** la intrarea pe trunk, iar al doilea switch citește direct **`VID intern = 20`** — livrând pachetul în rețeaua restricționată!
+
+**Regulă de producție**: Etichetează explicit (`:t`) toate VLAN-urile active pe legăturile trunk, nu folosi VLAN `1` pentru utilizatori și respinge cadrele neetichetate pe trunk-urile pure!
+</UnderTheHood>
+
+---
+
+## 4. Comparație CLI multi-OS: OpenWrt, Linux `iproute2`, FreeBSD, OpenBSD și NetBSD
+
+Formatul pe fir `0x8100` este identic pe toate sistemele, așa că un trunk `vlan(4)` din OpenBSD sau FreeBSD comunică nativ cu un switch OpenWrt sau Linux!
+
+### 4.1 Pe Linux (`iproute2`): Switch cu `vlan_filtering` și subinterfețe `802.1Q`
+
+```sh os="Linux (Alpine / Debian)" title="Configurare switch cu filtrare VLAN și subinterfață Router-on-a-Stick pe Linux"
+# A) Pe un Switch Linux: activăm vlan_filtering pe br0, eth0=Access VLAN 10, eth2=Trunk 10,20
+ip link add name br0 type bridge vlan_filtering 1
+ip link set eth0 master br0 up
+ip link set eth2 master br0 up
+bridge vlan del vid 1 dev eth0
+bridge vlan add vid 10 dev eth0 pvid untagged
+bridge vlan add vid 10 dev eth2
+bridge vlan add vid 20 dev eth2
+bridge vlan show
+
+# B) Pe un Router-on-a-Stick Linux: creăm subinterfața etichetată eth0.10
+ip link add link eth0 name eth0.10 type vlan id 10
+ip addr add 10.10.10.1/24 dev eth0.10
+ip link set eth0 up && ip link set eth0.10 up
+```
+
+### 4.2 Pe FreeBSD, OpenBSD și NetBSD: subinterfețe `802.1Q`
+
+Compară sintaxa concisă `ifconfig` pe cele trei sisteme BSD:
+
+```sh os="FreeBSD / OpenBSD / NetBSD" title="Crearea subinterfețelor 802.1Q (VLAN 10 și 20) în familia BSD"
+# FreeBSD: notația cu punct (<părinte>.<vid>) creează și leagă VLAN-ul într-o singură comandă!
+ifconfig vtnet0 up
+ifconfig vtnet0.10 create inet 10.10.10.1/24 up
+ifconfig vtnet0.20 create inet 10.10.20.1/24 up
+
+# OpenBSD: parametrii expliciți vnetid + parent (persistent în /etc/hostname.vlan10)
+ifconfig vio0 up
+ifconfig vlan10 create vnetid 10 parent vio0 inet 10.10.10.1/24 up
+ifconfig vlan20 create vnetid 20 parent vio0 inet 10.10.20.1/24 up
+
+# NetBSD: cuvintele cheie vlan + vlanif pe interfața vioif0
+ifconfig vioif0 up
+ifconfig vlan10 create
+ifconfig vlan10 vlan 10 vlanif vioif0 inet 10.10.10.1/24 up
+```
+
+### 4.3 Pe OpenWrt: sintaxa declarativă UCI `bridge-vlan` (`Laboratorul 07`)
+
+```sh node=node-openwrt-sw1 title="Definire bridge-vlan în OpenWrt UCI (eth0=10u*, eth1=20u*, eth2=10t,20t)"
+uci set network.br_sw=device
+uci set network.br_sw.name='br-lan'
+uci set network.br_sw.type='bridge'
+uci set network.br_sw.vlan_filtering='1'
+
+uci set network.vlan10=bridge-vlan
+uci set network.vlan10.device='br-lan'
+uci set network.vlan10.vlan='10'
+uci add_list network.vlan10.ports='eth0:u*'
+uci add_list network.vlan10.ports='eth2:t'
+uci commit network && /etc/init.d/network restart
+```
+
+---
+
+## 5. Exercițiu practic pe fir în Etherloom: dubla traversare pe Trunk și izolarea `fw4`
+
+Pornește **Laboratorul 07** (`2× OpenWrt` + `2× Alpine`, doar `768 MB` RAM în total!) pentru a observa etichetele `0x8100` și regulile unidirecționale între zone din `fw4` (`nftables`):
+
+<EtherloomLabCard labId="lab-07-openwrt-vlans" />
+
+### Verifică singur pe fir
+
+1. **Demonstrează izolarea Broadcast la Nivelul 2**: Configurează `openwrt-sw1`, `openwrt-rtr`, `host-eng` (`VLAN 10`) și `host-guest` (`VLAN 20`). Atașează **Live Wireshark** pe **`link-guest-access`** și rulează `arping -c 3 -I eth0 10.10.10.99` de pe `host-eng` — confirmă că **`0` cadre ARP** din VLAN 10 ajung pe cablul rețelei de oaspeți!
+2. **Surprinde dubla traversare pe Trunk**: Mută **Live Wireshark** pe **`link-dot1q-trunk`** cu filtrul `vlan` și trimite `ping -c 1 10.10.20.20` de pe `host-eng`. Observă cum cererea traversează trunk-ul **de două ori**: întâi cu `vlan.id == 10` (`TTL = 64`), apoi cu `vlan.id == 20` (`TTL = 63`)!
+3. **Politică unidirecțională în `fw4` + disecție `tcpflowy`**: Șterge regula `firewall.guest_to_eng` pe `openwrt-rtr`, testează portul `:8080` în ambele direcții și apasă **Stop & Dissect with `tcpflowy`** pe `link-dot1q-trunk` — confirmând că fluxul `Engineering → Guest` se încheie `COMPLETE`, iar tentativa `Guest → Engineering` primește imediat **`RESET (RST)`**!

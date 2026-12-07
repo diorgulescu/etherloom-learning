@@ -1,0 +1,160 @@
+---
+title: "Totul este un fișier — Navigarea în / și stăpânirea permisiunilor"
+subtitle: "Cum unifică UNIX discurile, dispozitivele și starea kernelului sub un singur arbore /, cum navighezi și cauți fără mouse și cum protejează sistemul permisiunile octale rwx, sudo și OpenBSD doas."
+track: "00-unix-and-terminal"
+chapterOrder: 2
+difficulty: "Absolute Beginner"
+estimatedMinutes: 24
+linkedLabId: "lab-00-unix-terminal-sandbox"
+---
+
+import { UnixRosetta, UnderTheHood, EtherloomLabCard } from '../../../../components/interactive';
+
+## 1. Ierarhia unificată (`hier(7)`): Un singur arbore pentru întregul sistem
+
+În Windows, fiecare volum de stocare trăiește pe propria sa insulă: SSD-ul intern este `C:\`, o partiție secundară devine `D:\`, iar când conectezi un SSD extern primești litera `E:\`. Arhitecții UNIX au renunțat încă din anii 1970 la literele de unitate în favoarea unui **singur arbore de directoare inversat**, a cărui rădăcină este un singur caracter: **`/`** (pronunțat **„root”** sau rădăcina sistemului de fișiere — atenție să nu îl confunzi cu `/root`, care este directorul personal al superutilizatorului!).
+
+Când conectezi un disc extern la un sistem Linux sau BSD (exact cum macOS montează `/Volumes/T7`), sistemul de operare „altoiește” acel disc direct pe un director obișnuit — numit **punct de montare (`mount point`)** — în interiorul arborelui `/`. Mai mult, UNIX duce această eleganță mult dincolo de fișierele de pe disc prin principiul său celebru: ***„Totul este un fișier” (`Everything is a file`)***. Portul tău serial (`/dev/ttyAMA0`), generatorul criptografic de numere aleatoare (`/dev/urandom`), „gaura neagră” care înghite erorile nedorite (`/dev/null`) și, pe Linux, chiar statisticile live ale kernelului (`/proc`) apar ca simple căi în arborele `/`, pe care le poți citi cu aceleași unelte text!
+
+```text
+                                      /  (Rădăcina arborelui)
+       ┌───────────┬───────────┬──────┴────┬───────────┬───────────┬───────────┐
+       ▼           ▼           ▼           ▼           ▼           ▼           ▼
+     /bin        /etc        /home       /root       /tmp        /usr        /var
+   (& /sbin)   Config-uri  Utilizatori  Home UID 0  Temporare  Programe    /var/log
+   Comenzi     pf.conf,rc   /home/alex              Se șterg!  /usr/local   Jurnale
+```
+
+### Tur practic prin `/` (documentat offline în `man 7 hier`)
+
+Fiecare sistem BSD și Linux își documentează oficial structura directoarelor în secțiunea `7` a manualului (`man 7 hier`). Iată cele opt „cartiere” în care vei lucra zilnic ca inginer de rețea sau specialist în securitate:
+
+1. **`/bin` și `/sbin` (Utilitarele esențiale de bază)**: `/bin` păstrează comenzile vitale disponibile chiar și în modul de avarie (`sh`, `ls`, `cp`, `mv`, `cat`, `ps`), în timp ce `/sbin` (*system binaries*) conține uneltele de administrare și rețea (`ifconfig`, `ip`, `route`, `pfctl`, `sysctl`). *(Notă: distribuțiile Debian recente unifică `/bin` cu `/usr/bin` printr-o legătură simbolică, în timp ce OpenBSD, NetBSD, FreeBSD și Alpine păstrează separarea clasică impecabilă.)*
+2. **`/etc` (Configurațiile text ale sistemului)**: Acesta este centrul nervos al oricărei mașini UNIX. Numele gazdei, serverele DNS (`/etc/resolv.conf`), conturile utilizatorilor (`/etc/passwd`), opțiunile serverului SSH (`/etc/ssh/sshd_config`) și regulile de firewall (`/etc/pf.conf` sau `/etc/nftables.conf`) locuiesc aici sub formă de fișiere text curate.
+3. **Separarea celebră din FreeBSD: `/etc` față de `/usr/local/etc`**: Îți amintești din Capitolul 01 că **FreeBSD** își dezvoltă kernelul și sistemul de bază ca un întreg unitar? Pentru ca pachetele suplimentare să nu se amestece niciodată cu fișierele sistemului de bază la o actualizare majoră, FreeBSD păstrează configurațiile sistemului de bază în **`/etc/`** (`/etc/rc.conf`, `/etc/pf.conf`), în timp ce **orice aplicație terță** instalată cu `pkg install` (precum Nginx, Suricata sau FRRouting) își așază binarele în `/usr/local/bin/` și fișierele de configurare ordonat în **`/usr/local/etc/`**! Pe Linux (`Alpine`/`Debian`), atât sistemul, cât și pachetele externe scriu direct în `/etc/`.
+4. **`/home/<utilizator>` vs. `/root`**: Fiecare utilizator obișnuit își păstrează fișierele personale și preferințele ascunse (`.profile`, `.ssh/`) în `/home/alex` (sau `/Users/alex` pe macOS). Contul administrativ `root` (`UID 0`) are propriul său adăpost separat în **`/root`**, lipit direct de rădăcina `/`, astfel încât administratorul să se poată autentifica și repara sistemul chiar dacă o partiție separată `/home` nu a putut fi montată.
+5. **`/tmp` (Spațiu de lucru temporar)**: Director în care orice utilizator poate crea fișiere temporare (protejat printr-un bit special numit *sticky bit*, astfel încât un utilizator să nu poată șterge fișierele altuia), curățat automat la repornire — ideal pentru exercițiile noastre din Lab 00 și capturi `.pcap` de test!
+6. **`/var/log` (Date variabile și jurnale de sistem)**: Adăpostește fișierele care cresc continuu în timpul funcționării: `/var/log/messages`, `/var/log/auth.log`, `/var/log/daemon` și jurnalul pachetelor blocate de firewall în OpenBSD (`/var/log/pflog`).
+7. **`/dev` (Noduri de dispozitive)**: Fișiere speciale prin care vorbești direct cu driverele din kernel:
+   - **`/dev/null`**: Celebra „gaură neagră” (*bit bucket*) din UNIX. Orice text redirecționat către `/dev/null` dispare instantaneu fără nicio scriere pe disc; citirea din el întoarce imediat sfârșit de fișier (`EOF`).
+   - **`/dev/zero` și `/dev/urandom`**: Surse inepuizabile de octeți zero (`0x00`, excelente pentru teste de viteză) sau de octeți aleatori criptografici generați de kernel.
+8. **Linux `/proc` & `/sys` față de BSD `sysctl`**: Pe **Linux**, directoarele `/proc` (`procfs`) și `/sys` (`sysfs`) sunt **sisteme de fișiere sintetice în memoria RAM** — nu ocupă niciun octet pe SSD! Când rulezi `cat /proc/net/dev` sau `cat /proc/sys/net/ipv4/ip_forward`, kernelul Linux compune acel text pe loc. **FreeBSD, OpenBSD și NetBSD** evită labirintul `/proc` (OpenBSD l-a eliminat complet din motive de securitate) și expun toți parametrii vii ai kernelului ordonat prin comanda **`sysctl`** (`sysctl net.inet.ip.forwarding`, `sysctl hw.physmem`) — mecanism moștenit identic și de macOS!
+
+<UnixRosetta />
+
+---
+
+## 2. Navigarea și lucrul cu fișiere fără mouse
+
+Orientarea rapidă în arborele `/` se bazează pe diferența dintre căi absolute, căi relative și patru simboluri scurte:
+
+- **Căile absolute** încep întotdeauna cu **`/`** (`/var/log/messages`) și indică exact același loc indiferent în ce director te afli în acel moment.
+- **Căile relative** **nu** încep cu `/` (`log/messages` sau `./script.sh`) și pornesc din **directorul tău curent de lucru (`pwd`)**.
+- **`.` (Un singur punct)**: Înseamnă *„chiar aici”* (directorul curent). De aceea, pentru a lansa un script aflat în directorul curent scriem `./scriptul-meu.sh` — spunându-i explicit `shell`-ului *„execută fișierul de aici, din `.`, nu căuta doar în directoarele de sistem!”*.
+- **`..` (Două puncte)**: Înseamnă *„cu un nivel mai sus”* (directorul părinte).
+- **`~` (Tilda)**: Se extinde automat la directorul tău personal (`/home/alex` sau `/root`).
+- **`cd -` (Cratima)**: Te teleportează instantaneu înapoi în **directorul anterior** — extrem de util când alternezi între `/etc/` și `/var/log/`!
+
+### Verbele fundamentale pentru directoare și fișiere
+
+Toate comenzile de mai jos respectă standardul POSIX și funcționează identic atât pe `alpine-box`, cât și pe `freebsd-box`:
+
+```sh node=node-alpine-box title="Navigare, creare de directoare, copiere, mutare și căutare"
+# 1. Află directorul curent (Print Working Directory) și navighează rapid:
+pwd
+cd /var/log
+pwd
+cd -          # Salt instantaneu înapoi în directorul precedent!
+cd ~          # Întoarcere acasă (/root sau /home/utilizator)
+
+# 2. Listează fișierele: -l (detalii lungi), -a (inclusiv cele ascunse cu .), -h (KB/MB lizibili)
+ls -lah /etc | head -n 10
+
+# 3. Creează un întreg lanț de subdirectoare dintr-o singură comandă cu -p ("parents"):
+mkdir -p /tmp/lab00/config/rezerva
+
+# 4. Copiază (-r recursiv pentru directoare) și Mută/Redenumește (mv le face pe AMBELE!):
+cp /etc/resolv.conf /tmp/lab00/config/resolv.conf.bak
+cp -r /tmp/lab00/config /tmp/lab00/config-copie
+mv /tmp/lab00/config/resolv.conf.bak /tmp/lab00/config/dns-salvat.conf
+
+# 5. Găsește instantaneu orice fișier .conf din /etc fără să deschizi manual 30 de dosare:
+find /etc -name "*.conf" 2>/dev/null | head -n 8
+```
+
+### Atenția față de `rm` (de ce UNIX nu are Coș de reciclare) și legăturile `ln -s`
+
+Când ștergi un fișier în Finder sau Windows Explorer, interfața grafică doar îl mută discret într-un director ascuns (`.Trash`). În linia de comandă UNIX, **`rm` (`unlink()`) elimină pe loc referința din director**; imediat ce niciun program nu mai ține fișierul deschis, blocurile de pe disc devin libere. Două reflexe sănătoase te feresc de orice surpriză:
+
+1. **Verifică șabloanele cu `*` folosind mai întâi `ls`**: Înainte să rulezi `rm *.bak`, scrie `ls *.bak` ca să vezi cu ochii tăi exact ce urmează să dispară. Nu lăsa niciodată un spațiu rătăcit după `/` și, când vrei confirmare pas cu pas, folosește **`rm -i`** (*interactiv*), care te întreabă politicos înaintea fiecărui fișier.
+2. **Bucură-te de protecția Copy-on-Write**: În mașinile virtuale Etherloom poți exersa fără niciun stres!
+
+<UnderTheHood title="Inode-uri, legături fizice (Hard Links) vs. legături simbolice (ln -s)">
+  Sub capotă, în sistemele de fișiere UFS (FreeBSD/OpenBSD) și `ext4`/`xfs` (Linux), numele unui fișier **nu** este fișierul în sine! Toate metadatele reale (proprietarul, permisiunile, timpii de modificare și adresele blocurilor de pe SSD) trăiesc într-o structură numerotată din kernel numită **`inode`** (vizibilă cu `ls -li`). Un director este doar un tabel simplu care asociază un nume (`"resolv.conf"`) cu un număr de `inode` (`14092`).
+  - O **legătură fizică (`hard link`, `ln a.txt b.txt`)** adaugă un al doilea nume care arată spre *același `inode`* (`14092`). Dacă ștergi `a.txt`, datele rămân 100% intacte sub numele `b.txt` până când contorul de legături al `inode`-ului ajunge la `0`!
+  - O **legătură simbolică (`symlink`, `ln -s /usr/local/etc/nginx/nginx.conf /tmp/nginx-link.conf`)** creează un mic fișier indicator (marcat cu litera `l` la începutul lui `ls -l`) care păstrează *calea text* către țintă. Legăturile simbolice pot traversa partiții diferite și pot indica spre directoare — motiv pentru care `ln -s` este alegerea standard în 99% din situații.
+</UnderTheHood>
+
+---
+
+## 3. Utilizatori, grupuri și descifrarea permisiunilor `-rwxr-xr--` în 3 secunde
+
+UNIX a fost proiectat de la bun început pentru sisteme partajate simultan de zeci de ingineri, așa că fiecare fișier și director poartă o etichetă clară de securitate. Când rulezi `ls -la`, privește șirul de 10 caractere din stânga — de pildă **`-rwxr-xr--`**. Împarte-l vizual în **1 caracter de tip + trei grupuri a câte 3 caractere**:
+
+```text
+   -   r w x   r - x   r - -    1   root   wheel   1420  Oct 12  deploy.sh
+  ─┬─ ───┬─── ───┬─── ───┬───      ──┬──  ───┬───
+   │     │       │       │           │       └──── Grupul proprietar ('wheel' = grupul admin pe BSD)
+   │     │       │       │           └──────────── Utilizatorul proprietar ('root')
+   │     │       │       └──────────────────────── 3. OTHERS (Toți ceilalți): r-- = 4 (Doar citire)
+   │     │       └──────────────────────────────── 2. GROUP  (Membrii wheel): r-x = 4+0+1 = 5
+   │     └──────────────────────────────────────── 1. USER   (Proprietarul):  rwx = 4+2+1 = 7
+   └────────────────────────────────────────────── Tipul: '-' fișier obișnuit, 'd' director, 'l' symlink
+```
+
+### Ce înseamnă `r`, `w`, `x` și cum calculezi codul octal fără tabele memorate
+
+Fiecare triplet (`User`, `Group`, `Others`) controlează trei biți cu ponderi fixe în baza 2: **`r = 4` (Citire / *Read*)**, **`w = 2` (Scriere / *Write*)** și **`x = 1` (Execuție / *Execute*)** (`- = 0`):
+
+- **Pe un fișier obișnuit (`-`)**: `r (4)` îți permite să îi citești conținutul (`cat`); `w (2)` îți permite să îl modifici; `x (1)` îi spune kernelului *„acest fișier are voie să fie rulat ca program sau script!”*.
+- **Pe un director (`d`)**: `r (4)` permite listarea numelor dinăuntru cu `ls`; **`x (1)` este permisul de trecere** fără de care nu poți intra în director cu `cd`; iar `w (2)` permite crearea, redenumirea sau **ștergerea** fișierelor din acel director!
+
+Adună `4 + 2 + 1` separat pe fiecare dintre cele trei triplete și obții pe loc **notația octală**:
+
+| Cod octal | Formă simbolică | Suma pe triplete | Utilizare concretă de zi cu zi |
+| :---: | :---: | :--- | :--- |
+| **`644`** | `-rw-r--r--` | `4+2=6`, `4`, `4` | Fișiere de configurare obișnuite (`/etc/resolv.conf`): proprietarul scrie, ceilalți doar citesc |
+| **`755`** | `-rwxr-xr-x` | `4+2+1=7`, `4+1=5`, `4+1=5` | Programe/scripturi executabile (`/bin/ls`) și directoare standard de sistem (`/etc`) |
+| **`600`** | `-rw-------` | `4+2=6`, `0`, `0` | **Chei private SSH (`~/.ssh/id_ed25519`)** și chei WireGuard (`OpenSSH` refuză cheile mai permisive de `600`!) |
+| **`700`** | `drwx------` | `4+2+1=7`, `0`, `0` | Directoare personale sensibile (`~/.ssh`, `/root`) complet invizibile pentru alți utilizatori |
+
+```sh node=node-freebsd-box title="Verifică identitatea (UID/GID), permisiunile (chmod) și proprietarul (chown)"
+# Află identificatorul numeric UID (0 = root!) și grupurile din care faci parte:
+whoami
+id
+
+# Creează un mic script și acordă-i permisiunea de execuție (755 sau u+x):
+echo '#!/bin/sh' > /tmp/verifica-sistem.sh
+echo 'uname -sr && hostname' >> /tmp/verifica-sistem.sh
+chmod 755 /tmp/verifica-sistem.sh
+ls -l /tmp/verifica-sistem.sh
+/tmp/verifica-sistem.sh
+
+# Protejează o cheie privată astfel încât DOAR proprietarul să o poată citi:
+touch /tmp/wg-privata.key
+chmod 600 /tmp/wg-privata.key
+ls -l /tmp/wg-privata.key
+```
+
+### De ce există `root` (`UID 0`) — și diferența dintre `sudo` și OpenBSD `doas`
+
+Pentru kernel, numele `root` sau `alex` sunt doar etichete umane traduse prin `/etc/passwd` în numere întregi numite **User ID (`UID`)**. **`UID 0`** are în kernel drepturi depline pentru a putea deschide porturi de rețea privilegiate (`< 1024`), a încărca reguli de firewall și a atașa sonde de captură `tcpdump` pe interfețele fizice sau virtuale.
+
+Pe un server real (ca și pe Mac-ul tău), inginerii stau autentificați ca utilizatori neprivilegiați (`UID >= 1000`, `prompt` cu `$`) și ridică privilegiile **doar pentru câte o comandă punctuală**:
+
+- **`sudo` (*superuser do*)**: Standardul pe macOS, Debian și Ubuntu (`sudo nft list ruleset`), configurat prin `/etc/sudoers`. Foarte flexibil, dar cu o bază de cod complexă de peste 100.000 de linii C.
+- **`doas` (*dedicated openbsd application subexecutor*)**: Creat în cadrul proiectului **OpenBSD** (și adoptat cu entuziasm pe **Alpine Linux** și **FreeBSD**!) pentru a acoperi 95% din nevoile uzuale în doar ~3.000 de linii de cod limpede și ușor de auditat. Întregul fișier `/etc/doas.conf` poate avea o singură linie: `permit persist :wheel`.
+
+<EtherloomLabCard labId="lab-00-unix-terminal-sandbox" />
+
+Acum că te poți deplasa oriunde în `/` și citești permisiunile `rwx` dintr-o privire, în Capitolul 03 rezolvăm următorul prag psihologic clasic: cum inspectezi fișiere uriașe, cum generezi configurații curate direct din `prompt` și cum editezi în `nano`, FreeBSD `ee` și **`vi`** fără să rămâi niciodată blocat!

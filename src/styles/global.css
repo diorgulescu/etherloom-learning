@@ -1,0 +1,323 @@
+@import '@fontsource-variable/space-grotesk';
+@import '@fontsource-variable/inter';
+@import '@fontsource-variable/jetbrains-mono';
+
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  /* Default Theme: Etherloom Dark (#0D1321 Woven Patchbay) */
+  :root,
+  [data-theme='dark'] {
+    color-scheme: dark;
+    --bg-canvas: #0d1321;
+    --bg-panel: #111827;
+    --bg-panel-glass: rgba(17, 24, 39, 0.88);
+    --bg-card: #162032;
+    --bg-card-hover: #1e2b42;
+    --bg-terminal: #090e18;
+    --border-subtle: rgba(34, 211, 238, 0.15);
+    --border-strong: rgba(34, 211, 238, 0.38);
+    --text-primary: #f1f5f9;
+    --text-secondary: #94a3b8;
+
+    --accent-cyan: #22d3ee;
+    --accent-emerald: #10b981;
+    --accent-indigo: #6366f1;
+    --accent-amber: #f59e0b;
+    --accent-rose: #f43f5e;
+  }
+
+  /* Long-Form Reading Mode: Warm Paper Light (#FAF9F6) */
+  [data-theme='light'] {
+    color-scheme: light;
+    --bg-canvas: #faf9f6;
+    --bg-panel: #efece6;
+    --bg-panel-glass: rgba(250, 249, 246, 0.91);
+    --bg-card: #f3f1ec;
+    --bg-card-hover: #e7e3da;
+    --bg-terminal: #f3f1ec;
+    --border-subtle: #ddd8ce;
+    --border-strong: #9ca3af;
+    --text-primary: #111827;
+    --text-secondary: #475569;
+
+    /* WCAG AA/AAA High-Contrast Semantic Accents on Warm Paper */
+    --accent-cyan: #0e7490;
+    --accent-emerald: #047857;
+    --accent-indigo: #4338ca;
+    --accent-amber: #b45309;
+    --accent-rose: #be123c;
+  }
+
+  html {
+    background-color: var(--bg-canvas);
+    color: var(--text-primary);
+    font-family: 'Inter Variable', Inter, -apple-system, BlinkMacSystemFont, system-ui, sans-serif;
+    font-feature-settings: 'cv02', 'cv03', 'cv04', 'cv11';
+    scroll-behavior: smooth;
+    scroll-padding-top: 5rem;
+  }
+
+  body {
+    background-color: var(--bg-canvas);
+    color: var(--text-primary);
+    min-height: 100vh;
+    letter-spacing: -0.008em;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  h1,
+  h2,
+  h3,
+  h4,
+  .font-display {
+    font-family: 'Space Grotesk Variable', 'Space Grotesk', system-ui, sans-serif;
+    letter-spacing: -0.02em;
+  }
+
+  code,
+  pre,
+  kbd,
+  samp,
+  .font-mono {
+    font-family: 'JetBrains Mono Variable', 'JetBrains Mono', 'SF Mono', Menlo, Consolas, monospace;
+    font-variant-numeric: tabular-nums zero;
+    font-variant-ligatures: none;
+  }
+}
+
+/* Shiki Dual-Theme Zero-JS Instant Switching */
+[data-theme='dark'] .astro-code,
+[data-theme='dark'] .astro-code span {
+  color: var(--shiki-dark) !important;
+  background-color: transparent !important;
+}
+
+[data-theme='light'] .astro-code,
+[data-theme='light'] .astro-code span {
+  color: var(--shiki-light) !important;
+  background-color: transparent !important;
+}
+
+/* Reusable Surfaces */
+.loom-glass-header {
+  background-color: var(--bg-panel-glass);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.loom-surface {
+  background-color: var(--bg-card);
+  border: 1px solid var(--border-subtle);
+}
+
+/* Enhanced Code Block Frame (from rehype-etherloom-code.mjs) */
+.loom-code-frame {
+  margin: 1.5rem 0;
+  border-radius: 0.75rem;
+  border: 1px solid var(--border-subtle);
+  background-color: var(--bg-terminal);
+  overflow: hidden;
+}
+
+.loom-code-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  padding: 0.5rem 0.875rem;
+  background-color: var(--bg-panel);
+  border-bottom: 1px solid var(--border-subtle);
+  font-size: 0.75rem;
+}
+
+.loom-code-bar-meta {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+
+.loom-code-dots {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
+  margin-right: 0.25rem;
+}
+
+.loom-code-dots span {
+  width: 0.55rem;
+  height: 0.55rem;
+  border-radius: 9999px;
+}
+
+.loom-code-dots span:nth-child(1) {
+  background-color: #f43f5e;
+  opacity: 0.8;
+}
+.loom-code-dots span:nth-child(2) {
+  background-color: #f59e0b;
+  opacity: 0.8;
+}
+.loom-code-dots span:nth-child(3) {
+  background-color: #10b981;
+  opacity: 0.8;
+}
+
+.loom-code-lang {
+  font-family: 'JetBrains Mono Variable', monospace;
+  font-weight: 600;
+  font-size: 0.6875rem;
+  padding: 0.1rem 0.45rem;
+  border-radius: 0.35rem;
+  color: var(--accent-cyan);
+  border: 1px solid var(--border-subtle);
+  background-color: var(--bg-card);
+}
+
+.loom-code-os {
+  font-family: 'JetBrains Mono Variable', monospace;
+  font-weight: 500;
+  font-size: 0.6875rem;
+  padding: 0.1rem 0.5rem;
+  border-radius: 9999px;
+  color: var(--accent-emerald);
+  border: 1px solid var(--border-subtle);
+  background-color: var(--bg-card);
+}
+
+.loom-code-title {
+  color: var(--text-secondary);
+  font-family: 'JetBrains Mono Variable', monospace;
+  font-size: 0.72rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.loom-code-copy {
+  font-family: 'JetBrains Mono Variable', monospace;
+  font-size: 0.7rem;
+  font-weight: 500;
+  padding: 0.2rem 0.6rem;
+  border-radius: 0.375rem;
+  color: var(--text-secondary);
+  background-color: var(--bg-card);
+  border: 1px solid var(--border-subtle);
+  cursor: pointer;
+  transition: color 140ms ease, border-color 140ms ease, background-color 140ms ease;
+}
+
+.loom-code-copy:hover {
+  color: var(--accent-cyan);
+  border-color: var(--border-strong);
+}
+
+.loom-code-frame pre {
+  margin: 0 !important;
+  padding: 1rem 1.125rem !important;
+  overflow-x: auto;
+  font-size: 0.845rem;
+  line-height: 1.65;
+}
+
+/* Long-Form Textbook Prose Measure (68–75ch) */
+.loom-prose {
+  max-width: 72ch;
+  color: var(--text-primary);
+  font-size: 1.05rem;
+  line-height: 1.75;
+}
+
+.loom-prose h2 {
+  margin-top: 2.5rem;
+  margin-bottom: 0.9rem;
+  font-size: 1.55rem;
+  font-weight: 700;
+  color: var(--text-primary);
+  padding-bottom: 0.4rem;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.loom-prose h3 {
+  margin-top: 1.85rem;
+  margin-bottom: 0.65rem;
+  font-size: 1.22rem;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.loom-prose p {
+  margin-bottom: 1.15rem;
+}
+
+.loom-prose ul,
+.loom-prose ol {
+  margin: 1rem 0 1.25rem 1.4rem;
+}
+
+.loom-prose ul {
+  list-style-type: disc;
+}
+
+.loom-prose ol {
+  list-style-type: decimal;
+}
+
+.loom-prose li {
+  margin-bottom: 0.4rem;
+}
+
+.loom-prose :not(pre) > code {
+  font-size: 0.86em;
+  padding: 0.14rem 0.4rem;
+  border-radius: 0.35rem;
+  background-color: var(--bg-card);
+  border: 1px solid var(--border-subtle);
+  color: var(--accent-cyan);
+  font-weight: 500;
+}
+
+.loom-prose a {
+  color: var(--accent-cyan);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.loom-prose table {
+  width: 100%;
+  border-collapse: collapse;
+  margin: 1.5rem 0;
+  font-size: 0.9rem;
+}
+
+.loom-prose th,
+.loom-prose td {
+  padding: 0.625rem 0.75rem;
+  border: 1px solid var(--border-subtle);
+  text-align: left;
+}
+
+.loom-prose th {
+  background-color: var(--bg-panel);
+  font-family: 'Space Grotesk Variable', sans-serif;
+  font-weight: 600;
+}
+
+@keyframes loomWaveformPulse {
+  0%,
+  100% {
+    opacity: 0.72;
+  }
+  50% {
+    opacity: 1;
+  }
+}
+
+.animate-loom-waveform {
+  animation: loomWaveformPulse 1.8s ease-in-out infinite;
+}

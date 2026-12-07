@@ -1,0 +1,98 @@
+---
+title: "Layer-2 Neighbor Verification, Bridge FDB Limits & Dynamic ARP Inspection"
+subtitle: "Audit L2 switch MAC learning quotas, verify unicast isolation in tcpflowy, and deploy nftables bridge MAC-IP pinning (DAI) alongside OpenBSD static neighbors."
+labId: "10-layer2-arp-mitm-cam-flood"
+number: 10
+difficulty: "Intermediate"
+estimatedMinutes: 30
+---
+
+## Node & Interface Addressing Table
+
+| Node | Guest OS | Interfaces | Hardware MAC | IPv4 / Security Role |
+| :--- | :--- | :--- | :--- | :--- |
+| `victim-client` (`node-victim-client`) | Alpine Linux | `eth0` | `52:54:00:a0:10:10` | `10.100.10.10/24` (Workstation) |
+| `attacker-l2` (`node-attacker-l2`) | Debian Linux | `eth0` | `52:54:00:a0:10:66` | `10.100.10.66/24` (L2 Audit Sensor) |
+| `sw-managed` (`node-sw-managed`) | OpenWrt | `eth0`, `eth1`, `eth2` | `52:54:00:a0:00:01..03` | `br-lan` + `nftables bridge` DAI |
+| `gw-openbsd` (`node-gw-openbsd`) | OpenBSD | `vio0` | `52:54:00:a0:10:01` | `10.100.10.1/24` (Gateway `:80`) |
+
+---
+
+## Step-by-Step Console Walkthrough
+
+### Step 1: Configure `sw-managed` (`br-lan`) & `10.100.10.0/24` Endpoints
+
+```sh node=node-sw-managed title="Configure transparent 3-port L2 bridge br-lan on sw-managed"
+ip link add name br-lan type bridge 2>/dev/null || true
+for dev in eth0 eth1 eth2; do
+    ip addr flush dev $dev
+    ip link set $dev master br-lan
+    ip link set $dev up
+done
+ip link set br-lan up
+bridge fdb show br br-lan
+```
+
+```sh node=node-gw-openbsd title="Configure OpenBSD gateway (10.100.10.1/24) & HTTP portal"
+ifconfig vio0 inet 10.100.10.1 netmask 255.255.255.0 up
+sh -c 'while true; do printf "HTTP/1.1 200 OK\r\nContent-Length: 21\r\n\r\nGATEWAY_PORTAL_READY\n" | nc -l 80; done' &
+```
+
+```sh node=node-victim-client title="Configure workstation client (10.100.10.10/24)"
+ip addr flush dev eth0
+ip addr add 10.100.10.10/24 dev eth0
+ip link set eth0 up
+ip route replace default via 10.100.10.1
+```
+
+```sh node=node-attacker-l2 title="Configure L2 audit sensor (10.100.10.66/24)"
+ip addr flush dev eth0
+ip addr add 10.100.10.66/24 dev eth0
+ip link set eth0 up
+```
+
+### Step 2: Enforce Port FDB Quotas & `nftables bridge` Dynamic ARP Inspection
+
+```sh node=node-sw-managed title="Set per-port FDB quotas & load nftables bridge MAC-IP pinning (DAI)"
+bridge link set dev eth0 learning_limit 2
+bridge link set dev eth1 learning_limit 2
+
+cat << 'EOF' > /tmp/bridge-dai.nft
+flush ruleset
+table bridge dai {
+    chain forward {
+        type filter hook forward priority 0; policy accept;
+        iifname "eth0" ether saddr != 52:54:00:a0:10:10 counter drop
+        iifname "eth0" ether type arp arp saddr ether != 52:54:00:a0:10:10 counter drop
+        iifname "eth0" ether type arp arp saddr ip != 10.100.10.10 counter drop
+
+        iifname "eth1" ether saddr != 52:54:00:a0:10:66 counter drop
+        iifname "eth1" ether type arp arp saddr ether != 52:54:00:a0:10:66 counter drop
+        iifname "eth1" ether type arp arp saddr ip != 10.100.10.66 counter drop
+
+        iifname "eth2" ether saddr != 52:54:00:a0:10:01 counter drop
+        iifname "eth2" ether type arp arp saddr ip != 10.100.10.1 counter drop
+    }
+}
+EOF
+nft -f /tmp/bridge-dai.nft
+nft list ruleset
+```
+
+### Step 3: Lock Permanent Neighbor Entries on Endpoints
+
+```sh node=node-gw-openbsd title="Pin permanent ARP neighbor on OpenBSD"
+arp -s 10.100.10.10 52:54:00:a0:10:10
+arp -an
+```
+
+```sh node=node-victim-client title="Pin permanent gateway neighbor on Linux"
+ip neigh replace 10.100.10.1 lladdr 52:54:00:a0:10:01 nud permanent dev eth0
+ip neigh show dev eth0
+```
+
+---
+
+## What to Look For in Wireshark & `tcpflowy`
+- **Wireshark Display Filters**: `arp.opcode == 2`, `arp.duplicate-address-detected`, and `ip.ttl < 64`.
+- **Bridge DAI Proof**: Any packet on `eth1` claiming an unauthorized `IP` or `MAC` increments `nft list chain bridge dai forward` `drop` counters immediately while `link-sw-gw` records **zero** unauthorized ARP frames!

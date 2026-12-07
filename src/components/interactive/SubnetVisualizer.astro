@@ -1,0 +1,439 @@
+---
+import { getLocaleFromPath, type Locale } from '../../i18n/routes';
+
+interface Props {
+  initialIp?: string;
+  initialPrefix?: number;
+  initialCidr?: number;
+  presets?: string[];
+  lang?: Locale;
+}
+
+const {
+  initialIp = '192.168.10.42',
+  initialPrefix,
+  initialCidr,
+  presets = [
+    '192.168.10.42/24',
+    '10.10.1.130/26',
+    '172.16.0.1/30',
+    '198.51.100.80/23',
+    '172.16.0.0/31',
+  ],
+  lang,
+} = Astro.props;
+
+const locale: Locale = lang ?? getLocaleFromPath(Astro.url.pathname);
+const startPrefix = Math.min(32, Math.max(8, initialPrefix ?? initialCidr ?? 24));
+
+function parseIpv4ToU32(ip: string): number {
+  const parts = ip.trim().split('.');
+  if (parts.length !== 4) return 0xc0a80a2a;
+  let acc = 0;
+  for (const part of parts) {
+    const n = Number(part);
+    if (!Number.isInteger(n) || n < 0 || n > 255) return 0xc0a80a2a;
+    acc = ((acc << 8) | n) >>> 0;
+  }
+  return acc >>> 0;
+}
+
+function u32ToIpv4(val: number): string {
+  return [
+    (val >>> 24) & 0xff,
+    (val >>> 16) & 0xff,
+    (val >>> 8) & 0xff,
+    val & 0xff,
+  ].join('.');
+}
+
+const ipU32 = parseIpv4ToU32(initialIp);
+const maskU32 = startPrefix === 0 ? 0 : (0xffffffff << (32 - startPrefix)) >>> 0;
+const wildcardU32 = (~maskU32) >>> 0;
+const netU32 = (ipU32 & maskU32) >>> 0;
+const bcastU32 = (netU32 | wildcardU32) >>> 0;
+
+let usableCountStr = '';
+let usableRangeStr = '';
+if (startPrefix === 32) {
+  usableCountStr = '1 (Host /32)';
+  usableRangeStr = `${u32ToIpv4(netU32)} (Single Host)`;
+} else if (startPrefix === 31) {
+  usableCountStr = '2 (RFC 3021 PtP)';
+  usableRangeStr = `${u32ToIpv4(netU32)} – ${u32ToIpv4(bcastU32)}`;
+} else {
+  const count = Math.pow(2, 32 - startPrefix) - 2;
+  usableCountStr = count.toLocaleString('en-US');
+  usableRangeStr = `${u32ToIpv4((netU32 + 1) >>> 0)} – ${u32ToIpv4((bcastU32 - 1) >>> 0)}`;
+}
+
+const bits = Array.from({ length: 32 }, (_, idx) => ((ipU32 >>> (31 - idx)) & 1) === 1);
+
+const labels =
+  locale === 'ro'
+    ? {
+        badge: 'EXPLORATOR VIZUAL IPv4 + CIDR',
+        title: 'Vizualizator de subrețea și graniță pe biți (/8 .. /32)',
+        ipLabel: 'Adresă IPv4',
+        prefixLabel: 'Lungime prefix CIDR',
+        netLegend: 'Biți de rețea (Prefix)',
+        hostLegend: 'Biți de gazdă (Host)',
+        bitFlipHint: 'Apasă pe oricare dintre cei 32 de biți pentru a-l comuta (0 ↔ 1) în timp real!',
+        netId: 'Adresă de rețea (Network ID)',
+        bcastIp: 'Adresă de difuzare (Broadcast)',
+        netmask: 'Mască de rețea (Netmask)',
+        wildcard: 'Mască inversă (Wildcard)',
+        hostRange: 'Interval gazde utilizabile',
+        hostCount: 'Număr gazde utilizabile',
+      }
+    : {
+        badge: 'VISUAL IPv4 + CIDR BIT EXPLORER',
+        title: 'Interactive Subnet & Prefix-Boundary Visualizer (/8 .. /32)',
+        ipLabel: 'IPv4 Address',
+        prefixLabel: 'CIDR Prefix Length',
+        netLegend: 'Network Prefix Bits',
+        hostLegend: 'Host Identifier Bits',
+        bitFlipHint: 'Click any of the 32 bits below to flip it (0 ↔ 1) and recompute live!',
+        netId: 'Network ID',
+        bcastIp: 'Broadcast IP',
+        netmask: 'Subnet Mask',
+        wildcard: 'Wildcard Mask',
+        hostRange: 'Usable Host Range',
+        hostCount: 'Usable Host Count',
+      };
+---
+
+<etherloom-subnet-visualizer
+  class="not-prose my-7 block overflow-hidden rounded-2xl border border-loom-border bg-loom-card shadow-loom-card"
+  data-locale={locale}
+  data-initial-ip={u32ToIpv4(ipU32)}
+  data-initial-prefix={startPrefix}
+>
+  <!-- Header -->
+  <div class="border-b border-loom-border bg-loom-panel px-4 py-3.5 sm:px-5">
+    <div class="font-mono text-[11px] font-semibold tracking-wider text-loom-emerald">
+      {labels.badge}
+    </div>
+    <h4 class="mt-1 font-display text-base font-bold text-loom-ink sm:text-lg">
+      {labels.title}
+    </h4>
+
+    <!-- Preset Chips -->
+    <div class="mt-2.5 flex flex-wrap items-center gap-1.5">
+      {
+        presets.map((preset) => (
+          <button
+            type="button"
+            data-subnet-preset={preset}
+            class="rounded-md border border-loom-border bg-loom-card px-2.5 py-0.5 font-mono text-xs text-loom-muted transition-colors hover:border-cyan-400/50 hover:text-loom-cyan"
+          >
+            {preset}
+          </button>
+        ))
+      }
+    </div>
+  </div>
+
+  <!-- Controls -->
+  <div class="grid grid-cols-1 gap-4 border-b border-loom-border p-4 sm:grid-cols-2 sm:px-5">
+    <label class="block">
+      <span class="block font-mono text-xs font-semibold text-loom-muted">
+        {labels.ipLabel}
+      </span>
+      <input
+        type="text"
+        data-subnet-ip
+        value={u32ToIpv4(ipU32)}
+        spellcheck="false"
+        autocomplete="off"
+        class="mt-1.5 w-full rounded-lg border border-loom-border bg-loom-panel px-3 py-2 font-mono text-sm font-semibold text-loom-ink focus:border-cyan-400 focus:outline-none"
+      />
+    </label>
+
+    <div>
+      <div class="flex items-center justify-between font-mono text-xs">
+        <span class="font-semibold text-loom-muted">{labels.prefixLabel}</span>
+        <span
+          data-subnet-cidr-badge
+          class="rounded-md border border-cyan-400/35 bg-cyan-500/15 px-2 py-0.5 font-bold text-loom-cyan"
+        >
+          /{startPrefix}
+        </span>
+      </div>
+      <div class="mt-2 flex items-center gap-2">
+        <button
+          type="button"
+          data-cidr-step="-1"
+          aria-label="Decrease prefix"
+          class="rounded-md border border-loom-border bg-loom-panel px-2.5 py-1 font-mono text-xs font-bold text-loom-ink hover:border-cyan-400/50"
+        >
+          −
+        </button>
+        <input
+          type="range"
+          min="8"
+          max="32"
+          step="1"
+          value={startPrefix}
+          data-subnet-slider
+          aria-label={labels.prefixLabel}
+          class="h-2 w-full cursor-pointer accent-cyan-400"
+        />
+        <button
+          type="button"
+          data-cidr-step="1"
+          aria-label="Increase prefix"
+          class="rounded-md border border-loom-border bg-loom-panel px-2.5 py-1 font-mono text-xs font-bold text-loom-ink hover:border-cyan-400/50"
+        >
+          +
+        </button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 32-Bit Colored Binary Octets -->
+  <div class="border-b border-loom-border bg-loom-panel/50 px-4 py-4 sm:px-5">
+    <div class="mb-2.5 flex flex-wrap items-center justify-between gap-2 text-xs font-mono">
+      <div class="flex items-center gap-4">
+        <span class="inline-flex items-center gap-1.5 text-loom-cyan">
+          <span class="h-2.5 w-2.5 rounded-sm bg-cyan-400" />
+          <span data-net-bits-label>{labels.netLegend} ({startPrefix}b)</span>
+        </span>
+        <span class="inline-flex items-center gap-1.5 text-loom-emerald">
+          <span class="h-2.5 w-2.5 rounded-sm bg-emerald-400" />
+          <span data-host-bits-label>{labels.hostLegend} ({32 - startPrefix}b)</span>
+        </span>
+      </div>
+      <span class="text-[11px] text-loom-muted">{labels.bitFlipHint}</span>
+    </div>
+
+    <div class="overflow-x-auto pb-1">
+      <div class="flex min-w-[540px] items-center justify-between gap-2" data-bit-strip>
+        {
+          [0, 1, 2, 3].map((octetIdx) => (
+            <div class="flex items-center gap-2">
+              <div class="grid grid-cols-8 gap-1">
+                {Array.from({ length: 8 }, (_, bitInOctet) => {
+                  const bitIndex = octetIdx * 8 + bitInOctet;
+                  const isNet = bitIndex < startPrefix;
+                  const val = bits[bitIndex] ? '1' : '0';
+                  return (
+                    <button
+                      type="button"
+                      data-bit-index={bitIndex}
+                      class:list={[
+                        'h-8 w-6 rounded border font-mono text-xs font-bold transition-all cursor-pointer',
+                        isNet
+                          ? 'border-cyan-400/45 bg-cyan-500/15 text-loom-cyan hover:bg-cyan-500/25'
+                          : 'border-emerald-400/45 bg-emerald-500/15 text-loom-emerald hover:bg-emerald-500/25',
+                      ]}
+                    >
+                      {val}
+                    </button>
+                  );
+                })}
+              </div>
+              {octetIdx < 3 && (
+                <span class="font-mono text-lg font-bold text-loom-muted select-none">.</span>
+              )}
+            </div>
+          ))
+        }
+      </div>
+    </div>
+  </div>
+
+  <!-- Computed Metrics Grid -->
+  <div class="grid grid-cols-1 gap-3 p-4 sm:grid-cols-2 lg:grid-cols-3 sm:p-5">
+    <div class="rounded-xl border border-loom-border bg-loom-panel p-3">
+      <div class="font-mono text-[11px] text-loom-muted">{labels.netId}</div>
+      <div data-out-net class="mt-1 font-mono text-sm font-bold text-loom-cyan">
+        {u32ToIpv4(netU32)}/{startPrefix}
+      </div>
+    </div>
+
+    <div class="rounded-xl border border-loom-border bg-loom-panel p-3">
+      <div class="font-mono text-[11px] text-loom-muted">{labels.bcastIp}</div>
+      <div data-out-bcast class="mt-1 font-mono text-sm font-bold text-loom-amber">
+        {startPrefix >= 31 ? (startPrefix === 31 ? 'N/A (RFC 3021 PtP)' : 'N/A (Host /32)') : u32ToIpv4(bcastU32)}
+      </div>
+    </div>
+
+    <div class="rounded-xl border border-loom-border bg-loom-panel p-3">
+      <div class="font-mono text-[11px] text-loom-muted">{labels.netmask}</div>
+      <div data-out-mask class="mt-1 font-mono text-sm font-bold text-loom-ink">
+        {u32ToIpv4(maskU32)}
+      </div>
+    </div>
+
+    <div class="rounded-xl border border-loom-border bg-loom-panel p-3">
+      <div class="font-mono text-[11px] text-loom-muted">{labels.wildcard}</div>
+      <div data-out-wildcard class="mt-1 font-mono text-sm font-bold text-loom-muted">
+        {u32ToIpv4(wildcardU32)}
+      </div>
+    </div>
+
+    <div class="rounded-xl border border-loom-border bg-loom-panel p-3">
+      <div class="font-mono text-[11px] text-loom-muted">{labels.hostRange}</div>
+      <div data-out-range class="mt-1 font-mono text-xs font-bold text-loom-emerald sm:text-sm">
+        {usableRangeStr}
+      </div>
+    </div>
+
+    <div class="rounded-xl border border-loom-border bg-loom-panel p-3">
+      <div class="font-mono text-[11px] text-loom-muted">{labels.hostCount}</div>
+      <div data-out-count class="mt-1 font-mono text-sm font-bold text-loom-emerald">
+        {usableCountStr}
+      </div>
+    </div>
+  </div>
+</etherloom-subnet-visualizer>
+
+<script>
+  function parseIp(raw: string): number | null {
+    const parts = raw.trim().split('.');
+    if (parts.length !== 4) return null;
+    let acc = 0;
+    for (const p of parts) {
+      if (!/^\d+$/.test(p)) return null;
+      const n = Number(p);
+      if (n < 0 || n > 255) return null;
+      acc = ((acc << 8) | n) >>> 0;
+    }
+    return acc >>> 0;
+  }
+
+  function toIp(u32: number): string {
+    return [
+      (u32 >>> 24) & 0xff,
+      (u32 >>> 16) & 0xff,
+      (u32 >>> 8) & 0xff,
+      u32 & 0xff,
+    ].join('.');
+  }
+
+  class EtherloomSubnetVisualizer extends HTMLElement {
+    connectedCallback() {
+      const locale = this.dataset.locale === 'ro' ? 'ro' : 'en';
+      const ipInput = this.querySelector<HTMLInputElement>('[data-subnet-ip]');
+      const slider = this.querySelector<HTMLInputElement>('[data-subnet-slider]');
+      const cidrBadge = this.querySelector<HTMLElement>('[data-subnet-cidr-badge]');
+      const netBitsLbl = this.querySelector<HTMLElement>('[data-net-bits-label]');
+      const hostBitsLbl = this.querySelector<HTMLElement>('[data-host-bits-label]');
+
+      const outNet = this.querySelector<HTMLElement>('[data-out-net]');
+      const outBcast = this.querySelector<HTMLElement>('[data-out-bcast]');
+      const outMask = this.querySelector<HTMLElement>('[data-out-mask]');
+      const outWild = this.querySelector<HTMLElement>('[data-out-wildcard]');
+      const outRange = this.querySelector<HTMLElement>('[data-out-range]');
+      const outCount = this.querySelector<HTMLElement>('[data-out-count]');
+      const bitBtns = Array.from(
+        this.querySelectorAll<HTMLButtonElement>('[data-bit-index]')
+      );
+
+      if (!ipInput || !slider) return;
+
+      let ipVal = parseIp(this.dataset.initialIp || '192.168.10.42') ?? 0xc0a80a2a;
+      let prefix = Number(this.dataset.initialPrefix || 24);
+
+      const render = (syncIpText = true) => {
+        if (syncIpText) {
+          ipInput.value = toIp(ipVal);
+        }
+        ipInput.classList.remove('border-rose-500');
+        slider.value = String(prefix);
+        if (cidrBadge) cidrBadge.textContent = `/${prefix}`;
+
+        const netWord = locale === 'ro' ? 'Biți de rețea (Prefix)' : 'Network Prefix Bits';
+        const hostWord = locale === 'ro' ? 'Biți de gazdă (Host)' : 'Host Identifier Bits';
+        if (netBitsLbl) netBitsLbl.textContent = `${netWord} (${prefix}b)`;
+        if (hostBitsLbl) hostBitsLbl.textContent = `${hostWord} (${32 - prefix}b)`;
+
+        const mask = prefix === 0 ? 0 : (0xffffffff << (32 - prefix)) >>> 0;
+        const wild = (~mask) >>> 0;
+        const net = (ipVal & mask) >>> 0;
+        const bcast = (net | wild) >>> 0;
+
+        bitBtns.forEach((btn) => {
+          const idx = Number(btn.dataset.bitIndex);
+          const bitOn = ((ipVal >>> (31 - idx)) & 1) === 1;
+          const isNet = idx < prefix;
+          btn.textContent = bitOn ? '1' : '0';
+          btn.className = `h-8 w-6 rounded border font-mono text-xs font-bold transition-all cursor-pointer ${
+            isNet
+              ? 'border-cyan-400/45 bg-cyan-500/15 text-loom-cyan hover:bg-cyan-500/25'
+              : 'border-emerald-400/45 bg-emerald-500/15 text-loom-emerald hover:bg-emerald-500/25'
+          }${idx === prefix - 1 && prefix < 32 ? ' ring-r-2 border-r-2 border-r-amber-400' : ''}`;
+        });
+
+        if (outNet) outNet.textContent = `${toIp(net)}/${prefix}`;
+        if (outMask) outMask.textContent = toIp(mask);
+        if (outWild) outWild.textContent = toIp(wild);
+
+        if (prefix === 32) {
+          if (outBcast) outBcast.textContent = 'N/A (Host /32)';
+          if (outRange) outRange.textContent = `${toIp(net)} (${locale === 'ro' ? 'Gazdă unică' : 'Single Host'})`;
+          if (outCount) outCount.textContent = '1 (Host /32)';
+        } else if (prefix === 31) {
+          if (outBcast) outBcast.textContent = 'N/A (RFC 3021 PtP)';
+          if (outRange) outRange.textContent = `${toIp(net)} – ${toIp(bcast)}`;
+          if (outCount) outCount.textContent = '2 (RFC 3021 PtP)';
+        } else {
+          const count = Math.pow(2, 32 - prefix) - 2;
+          if (outBcast) outBcast.textContent = toIp(bcast);
+          if (outRange) outRange.textContent = `${toIp((net + 1) >>> 0)} – ${toIp((bcast - 1) >>> 0)}`;
+          if (outCount) outCount.textContent = count.toLocaleString(locale === 'ro' ? 'ro-RO' : 'en-US');
+        }
+      };
+
+      ipInput.addEventListener('input', () => {
+        const parsed = parseIp(ipInput.value);
+        if (parsed === null) {
+          ipInput.classList.add('border-rose-500');
+          return;
+        }
+        ipVal = parsed;
+        render(false);
+      });
+
+      slider.addEventListener('input', () => {
+        prefix = Math.min(32, Math.max(8, Number(slider.value)));
+        render(false);
+      });
+
+      this.querySelectorAll<HTMLButtonElement>('[data-cidr-step]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const delta = Number(btn.dataset.cidrStep || 0);
+          prefix = Math.min(32, Math.max(8, prefix + delta));
+          render(false);
+        });
+      });
+
+      bitBtns.forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const idx = Number(btn.dataset.bitIndex);
+          const maskBit = (1 << (31 - idx)) >>> 0;
+          ipVal = (ipVal ^ maskBit) >>> 0;
+          render(true);
+        });
+      });
+
+      this.querySelectorAll<HTMLButtonElement>('[data-subnet-preset]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const raw = btn.dataset.subnetPreset || '';
+          const [ipPart, cidrPart] = raw.split('/');
+          const parsed = parseIp(ipPart);
+          if (parsed !== null) {
+            ipVal = parsed;
+            prefix = Math.min(32, Math.max(8, Number(cidrPart || 24)));
+            render(true);
+          }
+        });
+      });
+    }
+  }
+
+  if (!customElements.get('etherloom-subnet-visualizer')) {
+    customElements.define('etherloom-subnet-visualizer', EtherloomSubnetVisualizer);
+  }
+</script>

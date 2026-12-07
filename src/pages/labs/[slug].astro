@@ -1,0 +1,15 @@
+---
+import LabDetailPage from '../../components/pages/LabDetailPage.astro';
+import { LABS_CATALOG } from '../../data/labs';
+
+export function getStaticPaths() {
+  return LABS_CATALOG.map((lab) => ({
+    params: { slug: lab.id },
+    props: { lab },
+  }));
+}
+
+const { lab } = Astro.props;
+---
+
+<LabDetailPage lab={lab} lang="en" />

@@ -1,0 +1,112 @@
+---
+title: "BGP Route Origin Validation (RPKI roa-set) & MANRS Prefix Filtering"
+subtitle: "Compare /24 vs. /23 Longest-Prefix Match precedence in eBGP and harden transit routers with MANRS customer prefix sets and RFC 6811 RPKI roa-set (ovs invalid)."
+labId: "13-bgp-subprefix-hijack-filtering"
+number: 13
+difficulty: "Advanced"
+estimatedMinutes: 35
+---
+
+## Node & Interface Addressing Table
+
+| Node | Guest OS & ASN | Interfaces | IPv4 / Routing Role |
+| :--- | :--- | :--- | :--- |
+| `client-eye` (`node-client-eye`) | Alpine Linux | `eth0` (`52:54:00:d0:01:10`) | `10.130.0.10/24` (ISP Eyeball Client) |
+| `isp-as65001` (`node-isp-as65001`) | OpenBSD `OpenBGPD` (`AS 65001`) | `vio0`, `vio1`, `vio2` | `10.130.0.1/24`, `172.16.13.1/30`, `172.16.66.1/30` |
+| `legit-as65002` (`node-legit-as65002`) | MikroTik CHR v7 (`AS 65002`) | `ether1`, `ether2` | `172.16.13.2/30` • Originates **`198.51.100.0/23`** (`.100.80`) |
+| `rogue-as65066` (`node-rogue-as65066`) | OpenBSD `OpenBGPD` (`AS 65066`) | `vio0`, `lo1` | `172.16.66.2/30` • Announces unauthorized `/24` |
+
+---
+
+## Step-by-Step Console Walkthrough
+
+### Step 1: Configure `client-eye`, `isp-as65001`, and Legitimate Origin `AS 65002`
+
+```sh node=node-client-eye title="Configure client-eye (10.130.0.10/24)"
+ip addr flush dev eth0
+ip addr add 10.130.0.10/24 dev eth0
+ip link set eth0 up
+ip route replace default via 10.130.0.1
+```
+
+```sh node=node-isp-as65001 title="Configure Transit ISP interfaces on isp-as65001 (OpenBSD)"
+ifconfig vio0 inet 10.130.0.1 netmask 255.255.255.0 up
+ifconfig vio1 inet 172.16.13.1 netmask 255.255.255.252 up
+ifconfig vio2 inet 172.16.66.1 netmask 255.255.255.252 up
+sysctl net.inet.ip.forwarding=1
+```
+
+```sh node=node-legit-as65002 title="Originate 198.51.100.0/23 from MikroTik CHR v7 (AS 65002)"
+/system/identity set name=legit-as65002
+/ip/dhcp-client remove [find]
+/ip/address add address=172.16.13.2/30 interface=ether1
+/ip/address add address=198.51.100.80/23 interface=ether2
+/ip/firewall/address-list add list=origin-net address=198.51.100.0/23
+/routing/filter/rule add chain=ebgp-out rule="if (dst == 198.51.100.0/23) { accept; }"
+/routing/filter/rule add chain=ebgp-in rule="accept;"
+/routing/bgp/connection add name=to-isp as=65002 router-id=172.16.13.2 \
+    local.address=172.16.13.2 local.role=ebgp remote.address=172.16.13.1 remote.as=65001 \
+    output.network=origin-net input.filter=ebgp-in output.filter=ebgp-out \
+    hold-time=15s keepalive-time=5s
+```
+
+### Step 2: Deploy RPKI `roa-set` (`ovs invalid`) & MANRS Customer Prefix Filters
+Load `/etc/bgpd.conf` on `isp-as65001` enforcing cryptographic Route Origin Validation (`198.51.100.0/23 maxlen 23 source-as 65002`) so any unauthorized `/24` from `AS 65066` is dropped immediately:
+
+```sh node=node-isp-as65001 title="Deploy RPKI roa-set + MANRS per-neighbor prefix filters on isp-as65001"
+cat << 'EOF' > /etc/bgpd.conf
+AS 65001
+router-id 172.16.13.1
+holdtime 15
+network 10.130.0.0/24
+
+roa-set {
+    198.51.100.0/23 maxlen 23 source-as 65002
+}
+
+prefix-set "cust-as65002" { 198.51.100.0/23 }
+prefix-set "cust-as65066" { 192.0.2.0/24 }
+
+neighbor 172.16.13.2 {
+    remote-as 65002
+    max-prefix 10 restart 5
+}
+neighbor 172.16.66.2 {
+    remote-as 65066
+    max-prefix 10 restart 5
+}
+
+deny quick from ebgp ovs invalid
+deny quick from ebgp inet prefixlen > 24
+allow from 172.16.13.2 prefix-set "cust-as65002" source-as 65002
+allow from 172.16.66.2 prefix-set "cust-as65066" source-as 65066
+allow to ebgp prefix 10.130.0.0/24
+EOF
+chmod 0600 /etc/bgpd.conf && bgpd -nv -f /etc/bgpd.conf && rcctl -f start bgpd
+```
+
+```sh node=node-rogue-as65066 title="Test unauthorized /24 announcement from AS 65066 against RPKI filter"
+ifconfig vio0 inet 172.16.66.2 netmask 255.255.255.252 up
+ifconfig lo1 create inet 198.51.100.80 netmask 255.255.255.0 up
+cat << 'EOF' > /etc/bgpd.conf
+AS 65066
+router-id 172.16.66.2
+holdtime 15
+network 198.51.100.0/24
+neighbor 172.16.66.1 { remote-as 65001 }
+allow from ebgp
+allow to ebgp prefix 198.51.100.0/24
+EOF
+chmod 0600 /etc/bgpd.conf && rcctl -f start bgpd
+```
+
+```sh node=node-isp-as65001 title="Verify ovs: invalid rejection & clean FIB path to AS 65002"
+bgpctl show rib all
+bgpctl show fib 198.51.100.80
+```
+
+---
+
+## What to Look For in Wireshark & `tcpflowy`
+- **Wireshark Display Filters**: `bgp.type == 2` (`UPDATE` carrying `NLRI 198.51.100.0/24` on `link-isp-rogue`).
+- **Control-Plane vs. Data-Plane Proof**: Without `roa-set`, `/24` beats `/23` in `bgpctl show fib 198.51.100.80` via Longest-Prefix Match; with `deny quick from ebgp ovs invalid`, `OpenBGPD` marks the `/24` **`ovs: invalid`** and routes `100%` of `client-eye` traffic across `link-isp-legit`!

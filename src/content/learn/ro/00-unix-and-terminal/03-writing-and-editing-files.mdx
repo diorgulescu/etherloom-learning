@@ -1,0 +1,195 @@
+---
+title: "Citirea, crearea și editarea fișierelor text fără să rămâi blocat în vi"
+subtitle: "De ce textul simplu este moneda universală a configurării în UNIX, cum inspectezi fișiere în siguranță cu less și file, cum scrii blocuri Heredoc curate și cum stăpânești nano, FreeBSD ee și scutul de supraviețuire de 5 minute pentru vi."
+track: "00-unix-and-terminal"
+chapterOrder: 3
+difficulty: "Absolute Beginner"
+estimatedMinutes: 20
+linkedLabId: "lab-00-unix-terminal-sandbox"
+---
+
+import { UnderTheHood, EtherloomLabCard } from '../../../../components/interactive';
+
+## 1. De ce textul simplu este superputerea ingineriei de rețea și sistem
+
+Una dintre cele mai vechi glume din informatică întreabă: *„Cum generezi un șir de caractere cu adevărat aleatoriu? Așezi un începător în fața editorului `vi` și îl rogi să iasă din el.”* Aproape fiecare programator își amintește acel mic moment de panică în care a tastat `vi /etc/hosts`, a apăsat câteva taste care au șters jumătate de pagină în loc să scrie litere și, în cele din urmă, a închis cu totul fereastra terminalului!
+
+Până la sfârșitul următoarelor douăzeci de minute, acel episod nu ți se va mai întâmpla niciodată. Mai mult, vei înțelege *de ce* sistemele UNIX păstrează aproape toate configurațiile — de la regulile de firewall `/etc/pf.conf` și sesiunile `OpenBGPD` pe OpenBSD până la `/etc/nftables.conf` pe Linux și zonele DNS — sub formă de **fișiere text simple (UTF-8/ASCII)**.
+
+Spre deosebire de bazele de date binare opace sau de panourile web încărcate cu zeci de submeniuri:
+- Textul simplu funcționează impecabil pe o consolă serială la `115200` baud chiar și atunci când toate interfețele de rețea ale unui router sunt căzute.
+- Textul simplu poate fi comparat rând cu rând (`diff`), versionat în Git, arhivat în doi kiloocteți și generat automat fără clicuri manuale.
+
+Înainte să modificăm un fișier însă, regula de aur a oricărui inginer calm este **să privească fără să atingă**.
+
+---
+
+## 2. Inspectarea fișierelor în siguranță: `cat`, `less`, `head`, `tail`, `wc` și `file`
+
+La început, mulți folosesc `cat` (*concatenate*) pentru orice fișier — până în ziua în care rulează `cat` pe un jurnal de 600 de megaocteți și privesc neputincioși cum o jumătate de milion de rânduri zboară pe ecran timp de patruzeci de secunde! Fiecare unealtă de citire are un rol precis:
+
+| Comandă | Când este alegerea ideală | Opțiuni și taste esențiale |
+| :--- | :--- | :--- |
+| **`cat /etc/resolv.conf`** | Fișiere scurte (`< 40` de rânduri) pe care vrei să le vezi direct în terminal | `cat -n` numerotează fiecare rând (excelent când o eroare indică linia 17!) |
+| **`less /var/log/messages`** | **Orice fișier mediu sau uriaș** (încarcă doar pagina vizibilă; consumă aproape zero RAM chiar și pe un jurnal de `4 GB`!) | `Space`/`b` pagină jos/sus • `/eroare` caută text • `G` sare la final • `g` sare la început • **`q` pentru ieșire** |
+| **`head -n 15 <fișier>`** | Afișează primele `15` rânduri (implicit `10`) pentru a vedea antetul fișierului | `head -n 5 /etc/passwd` |
+| **`tail -n 20 <fișier>`** | Afișează **cele mai recente** `20` de rânduri de la coada unui jurnal | `tail -f /var/log/messages` (*follow* — urmărește în timp real liniile noi!) |
+| **`wc -l <fișier>`** | Numără exact rândurile (`-l`), cuvintele (`-w`) sau octeții (`-c`) | `wc -l /etc/services` |
+| **`file <orice>`** | Verifică **octeții magici** din antetul fișierului în loc să creadă pe cuvânt extensia | Deconspiră `ELF 64-bit LSB executable`, `ASCII text`, `tcpdump capture file` |
+
+Să testăm aceste lentile de citire (100% inofensive) pe **Alpine Linux**:
+
+```sh node=node-alpine-box title="Inspectează fișierele fără să modifici niciun octet"
+# 1. Afișează un fișier scurt împreună cu numerele de linie:
+cat -n /etc/hosts
+
+# 2. Află câte definiții de porturi conține /etc/services, apoi privește începutul și sfârșitul:
+wc -l /etc/services
+head -n 8 /etc/services
+tail -n 8 /etc/services
+
+# 3. Nu te baza niciodată pe extensia din nume — verifică semnătura binară cu 'file':
+cp /bin/busybox /tmp/pare-un-simplu-text.txt
+file /etc/hosts /tmp/pare-un-simplu-text.txt
+rm /tmp/pare-un-simplu-text.txt
+```
+
+<UnderTheHood title="Cum demască 'file' extensiile false: Octeții magici (/usr/share/misc/magic)">
+  În Windows, redenumirea lui `program.exe` în `factura.txt` îi schimbă pictograma și poate păcăli utilizatorul, deoarece Explorer se uită la sufixul `.txt`. Kernelul UNIX și comanda `file` ignoră complet extensia și citesc **primii octeți („magic bytes”)** de la poziția `0` a fișierului:
+  - `7F 45 4C 46` (`\x7fELF`): Executabil binar compilat ELF (standardul pe Linux, FreeBSD, OpenBSD și NetBSD).
+  - `23 21` (`#!` — *shebang*): Script text executabil interpretat de calea scrisă imediat după `#!` (de exemplu `#!/bin/sh` sau `#!/usr/bin/env python3`).
+  - `D4 C3 B2 A1` sau `A1 B2 C3 D4`: Captură clasică de pachete `.pcap` (`libpcap`), gata de deschis în Wireshark sau în `tcpflowy`!
+  - `0A 0D 0D 0A`: Captură de generație nouă `.pcapng`.
+</UnderTheHood>
+
+---
+
+## 3. Crearea rapidă a fișierelor direct din `Prompt` (și secretul `Heredoc` cu `'EOF'`)
+
+Ai mereu nevoie să deschizi un editor interactiv pe tot ecranul doar ca să creezi un fișier gol, să setezi un server DNS sau să lipești o configurație `/etc/pf.conf` de 12 rânduri într-o mașină virtuală din Etherloom? **Nicidecum!** Trei construcții scurte din `shell` îți permit să scrii fișiere impecabile în două secunde:
+
+1. **`touch nume_fisier`**: Actualizează data modificării sau creează pe loc un fișier gol de `0` octeți dacă nu exista.
+2. **`echo "..." > fisier` (Suprascriere) și `echo "..." >> fisier` (Adăugare la final)**: Scrie rapid câte o singură linie.
+3. **Superputerea pentru fișiere pe mai multe rânduri — `Heredoc` între ghilimele simple (`cat << 'EOF' > fisier`)**: Pe tot parcursul Modulelor 01–04 și în ghidurile laboratoarelor 01–13 vei întâlni blocuri de configurare scrise cu `cat << 'EOF' > /etc/pf.conf`. Iată de ce inginerii adoră această tehnică — și de ce **ghilimelele simple din jurul lui `'EOF'`** fac toată diferența dintre o configurație validă și un bug subtil!
+
+```sh node=node-freebsd-box title="De ce ghilimelele simple din 'EOF' protejează variabilele $ din fișierele de configurare!"
+# Să presupunem că scriem un fișier pf.conf care folosește un macro pf ($ext_if).
+# CORECT — Ghilimelele simple 'EOF' îi spun shell-ului: „Copiază fiecare caracter LITERAL!”
+cat << 'EOF' > /tmp/pf.conf.corect
+ext_if = "vtnet0"
+block drop all
+pass out on $ext_if proto { tcp, udp, icmp } keep state
+EOF
+
+cat /tmp/pf.conf.corect
+
+# CAPCANĂ — Fără ghilimele la EOF, shell-ul curent încearcă să înlocuiască $ext_if
+# (care nu există în shell!), stricând pe tăcute linia în „pass out on  proto...”:
+cat << EOF > /tmp/pf.conf.stricat
+ext_if = "vtnet0"
+pass out on $ext_if proto tcp keep state
+EOF
+
+cat /tmp/pf.conf.stricat
+```
+
+Observă diferența dintre `/tmp/pf.conf.corect` și `/tmp/pf.conf.stricat`! Fără ghilimele în jurul delimitatorului `EOF`, `shell`-ul vede simbolul `$ext_if`, caută o variabilă proprie numită `ext_if`, nu găsește nimic și o înlocuiește cu un șir vid *înainte* ca textul să ajungă pe disc! Încadrând delimitatorul între ghilimele simple (**`<< 'EOF'`**), dezactivezi complet interpretarea caracterelor `$` și `` ` `` până la linia finală `EOF` — garantând că orice macro `pf`, expresie `awk` sau script ajunge pe disc octet cu octet așa cum l-ai scris.
+
+---
+
+## 4. Editoare prietenoase fără moduri: `nano` (Linux) și `ee` (FreeBSD)
+
+Atunci când vrei să modifici interactiv două rânduri dintr-un fișier existent, ai la dispoziție două familii de editoare în terminal: **editoare fără moduri** (unde apăsarea tastei `a` scrie întotdeauna litera `a`, exact ca în Notepad sau TextEdit) și **editoare modale** (`vi`).
+
+### 1. GNU `nano` (Debian, Ubuntu, macOS și disponibil prin `apk` pe Alpine)
+
+Dacă `nano` este instalat (`apk add nano` pe Alpine; preinstalat pe Debian), deschiderea `nano /tmp/notite.txt` îți afișează permanent pe ultimele două rânduri de jos scurtăturile disponibile. În convenția UNIX, simbolul căciuliță **`^`** înseamnă întotdeauna **ține apăsată tasta `Ctrl`** (nu apăsa `Shift+6`!):
+
+- Scrii textul firesc și te deplasezi cu săgețile de pe tastatură.
+- **`^O` (`Ctrl+O` — WriteOut)**: Salvează fișierul pe disc (apeși `Enter` pentru a confirma numele).
+- **`^W` (`Ctrl+W` — Where Is)**: Caută un cuvânt în fișier.
+- **`^K` (`Ctrl+K`) / `^U` (`Ctrl+U`)**: Decupează linia curentă / Lipește linia la loc.
+- **`^X` (`Ctrl+X` — Exit)**: Închide `nano` (dacă ai modificări nesalvate, te întreabă clar dacă dorești salvarea cu `Y` sau `N`).
+
+### 2. Bijuteria clasică preinstalată în FreeBSD: Easy Editor (`ee`)!
+
+FreeBSD include încă din 1995 în sistemul său de bază un editor extrem de intuitiv numit **`ee` (*Easy Editor*)**. Rulează `ee /tmp/salut.txt` pe nodul `freebsd-box`:
+
+- Începi să scrii direct — nu există niciun mod ascuns!
+- Privește indicația din partea de sus a ecranului: **`^[ (escape) menu`**. Când vrei să salvezi sau să ieși, apeși o singură dată tasta **`Esc`**!
+- În mijlocul ecranului se deschide un meniu clar cu săgeți: alegi **`a) leave editor`**, apoi **`a) save changes`** (salvează) sau **`b) no save`** (renunță la modificări). Nimic mai simplu!
+
+---
+
+## 5. Scutul de supraviețuire de 5 minute pentru `vi` / `vim` (Adio panică!)
+
+De ce merită totuși să cunoști elementele de bază din `vi`, dacă `nano` și `ee` sunt atât de comode? Dintr-un motiv practic imbatabil: **`vi` face parte din standardul obligatoriu POSIX și este SINGURUL editor pe tot ecranul garantat să existe preinstalat pe absolut orice mașină virtuală minimalistă Alpine Linux, router OpenWrt, firewall OpenBSD, server NetBSD sau consolă de recuperare din lume.** În plus, utilitare precum `visudo` sau `crontab -e` deschid adesea implicit tot `vi`.
+
+Vestea bună este că **nu** trebuie să înveți 200 de combinații ezoterice! Ai nevoie de **un singur model mental** și de **șapte comenzi scurte**.
+
+### De ce îi încurcă `vi` pe începători: Cele două moduri (`Normal` vs. `Insert`)
+
+Bill Joy a scris `vi` în 1976 la UC Berkeley lucrând printr-un modem lent de `300` baud, pe o tastatură fără mouse unde tasta `Esc` se afla exact lângă degetul mic stâng. Pentru a nu lua mâinile de pe rândul central al tastaturii, `vi` separă lucrul în **două moduri distincte**:
+
+```text
+                       Apasă 'i' (inserare la cursor)
+                       sau 'a' (după cursor) sau 'o' (linie nouă dedesubt)
+        ┌────────────────────────┐      ───────────────────────►      ┌────────────────────────┐
+ Pornire│     MODUL NORMAL       │                                    │     MODUL INSERT       │
+  ───►  │ (Navigare și Acțiuni)  │                                    │  (Scriere de text!)    │
+        │  Tastele sunt COMENZI: │      ◄───────────────────────      │  Literele apar firesc  │
+        │  dd, u, /cuvânt, :wq   │        Apasă 'Esc' oricând!        │  pe ecran ca în Notepad│
+        └───────────┬────────────┘                                    └────────────────────────┘
+                    │  Tastează ':' pentru linia de comandă de jos:
+                    ▼
+        :w (Salvează)  •  :wq (Salvează și ieși)  •  :q! (IEȘI FĂRĂ SALVARE!)
+```
+
+1. **Când deschizi `vi`, pornești ÎNTOTDEAUNA în `MODUL NORMAL`!** În Modul Normal, tastele alfabetice *nu* scriu litere în pagină — ele sunt comenzi de mișcare și editare! De aceea apăsarea la întâmplare a tastelor la prima întâlnire cu `vi` pare de neînțeles.
+2. **Ca să începi să scrii text**, apasă tasta **`i`** (*Insert*). Din această clipă tastatura se comportă ca o mașină de scris obișnuită! Poți scrie liniile de configurare și poți folosi `Backspace` și `Enter`.
+3. **Imediat ce ai terminat de scris — sau ori de câte ori nu mai ești sigur în ce mod te afli — apasă de două ori tasta `Esc`!** Tasta `Esc` te readuce întotdeauna în siguranță în **Modul Normal**, pregătit să salvezi sau să ieși.
+
+### Cartonașul tău cu cele 7 comenzi esențiale în `vi`
+
+| Secvență (din Modul Normal `Esc`) | Efect exact | Reper mnemotehnic |
+| :--- | :--- | :--- |
+| **`i`** | Intră în **Modul Insert** chiar la poziția cursorului (`o` deschide un rând nou dedesubt în Modul Insert) | **`i`** = **i**nserare text |
+| **`Esc`** | Revine oricând din Modul Insert înapoi în **Modul Normal** | „Baza de siguranță” |
+| **`:w` + `Enter`** | **Scrie** (*Write* / salvează) fișierul pe disc fără a închide `vi` | **`:w`** = **w**rite |
+| **`:wq` + `Enter`** | **Salvează și închide** curat editorul, revenind la `prompt` | **`:wq`** = **w**rite + **q**uit |
+| **`:q!` + `Enter`** | **Ieșire imediată FĂRĂ salvare** (butonul de catapultare dacă ai șters ceva din greșeală!) | **`:q!`** = **q**uit forțat (`!`) |
+| **`dd`** / **`u`** | **`dd`** șterge întregul rând curent; **`u`** **anulează (`Undo`)** ultima modificare! | **`d`**elete / **`u`**ndo |
+| **`/cuvânt` + `Enter`** | Caută `cuvânt` în fișier (`n` sare la următoarea apariție — identic cu `man` și `less`!) | Același `/` în tot universul UNIX! |
+
+Observă ultima linie din tabel: `/` pentru căutare, `n` pentru rezultatul următor și `q` pentru ieșire funcționează identic în `man`, în `less` **și** în `vi`! Odată învățate, aceleași reflexe te servesc peste tot.
+
+### Exercițiul de 60 de secunde care vindecă definitiv teama de `vi`
+
+Rulează acest mic antrenament pe `alpine-box` pentru a-ți demonstra practic că deții controlul complet asupra lui `vi`:
+
+```sh node=node-alpine-box title="Antrenament de 60 de secunde în vi: salvare (:wq) și ieșire de urgență (:q!)"
+# 1. Deschide un fișier nou de test în vi:
+vi /tmp/victorie-vi.txt
+
+# În interiorul lui vi:
+#   - Apasă 'i'
+#   - Tastează: Salut de pe Alpine! Acum controlez vi fara nicio grija.
+#   - Apasă 'Esc'
+#   - Tastează ':wq' și apasă Enter.
+
+# 2. Verifică fișierul salvat pe disc:
+cat /tmp/victorie-vi.txt
+
+# 3. Testează acum butonul de urgență (:q!):
+#   - Rulează din nou: vi /tmp/victorie-vi.txt
+#   - În Modul Normal apasă 'dd' (rândul tocmai a dispărut de pe ecran!)
+#   - Zero panică: apasă 'Esc', scrie ':q!' și apasă Enter.
+#   - Convinge-te că fișierul de pe disc a rămas 100% intact:
+cat /tmp/victorie-vi.txt
+```
+
+În clipa în care vezi că `Salut de pe Alpine! Acum controlez vi fara nicio grija.` a rămas neatins pe disc după `:q!`, mitul rămânerii blocat în `vi` dispare pentru totdeauna.
+
+<EtherloomLabCard labId="lab-00-unix-terminal-sandbox" />
+
+În Capitolul 04 deblocăm cea mai elegantă invenție din istoria UNIX: conectarea fluxurilor standard (`stdin`, `stdout` și `stderr`) prin **înlănțuiri de comenzi (`pipes` `|`)**, astfel încât o singură linie din cinci comenzi simple să înlocuiască un program întreg de 500 de linii!

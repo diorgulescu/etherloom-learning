@@ -1,0 +1,179 @@
+---
+title: "Thinking Like a Security Engineer Safely Inside Etherloom's Userspace Fabric"
+subtitle: "Why 1970s–80s protocols trusted every speaker on the wire, how Etherloom's loopback UDP PacketFabric guarantees architectural air-gapping, threat modeling across Layers 2–4 & BGP, and reading forensic anomalies in Wireshark and tcpflowy."
+track: "04-security-and-whitehat"
+chapterOrder: 1
+difficulty: "Intermediate"
+estimatedMinutes: 25
+linkedLabId: "10-layer2-arp-mitm-cam-flood"
+---
+
+import { UnderTheHood, AttackDefenseSplit, EtherloomLabCard } from '../../../../components/interactive';
+
+## 1. Crash-Testing Protocols on a Closed Proving Ground
+
+Automotive safety engineers do not learn how crumple zones, anti-lock brakes, and airbags behave by reading PDF brochures—nor do they test brake failures on a crowded public motorway. They take real cars onto a **closed, instrumented proving ground** lined with thousand-frame-per-second cameras on every axle, push mechanical assumptions past their breaking point, study the slow-motion telemetry, and engineer stronger chassis frames.
+
+Network security engineering works the exact same way.
+
+If you have read Tracks 01 through 03 carefully, you have probably already noticed an uncomfortable historical truth hiding inside the headers of **Ethernet (`1980`)**, **ARP (`RFC 826, 1982`)**, **IPv4 (`RFC 791, 1981`)**, **TCP (`RFC 793, 1981`)**, and **BGP-4 (`RFC 1771, 1995`)**:
+
+**Not one of those foundational protocols includes built-in cryptographic sender authentication.**
+
+When Vint Cerf, Bob Kahn, David Plummer, and their colleagues designed the early ARPANET and university Ethernet segments, plugging a minicomputer into a thick yellow coaxial cable required physical badge access to a locked campus machine room. Every protocol therefore relied on **implicit cooperative trust**:
+- If an Ethernet frame claims `Source MAC = 52:54:00:a0:10:01`, an unhardened switch updates its CAM forwarding table without asking for a signature.
+- If an unsolicited `ARP Reply` announces *"10.100.10.1 is at my MAC address"*, an unhardened workstation overwrites its neighbor cache even if it never sent an `ARP Request`!
+- If an IPv4 packet claims `Source IP = 198.51.100.10`, plain routers forward it based solely on `Destination IP`.
+- If an `eBGP UPDATE` claims *"I can reach `198.51.100.0/24` in 1 hop"*, an unfiltered transit router installs that `/24` ahead of the legitimate owner's `/23` via Longest-Prefix Match!
+
+To defend production networks—and to triage real incidents as a Blue Team or SOC engineer—you must witness **how** those implicit trust assumptions break on the wire, recognize their **exact forensic fingerprints** inside `.pcap` captures, and deploy **verifiable kernel, switch, firewall, and routing countermeasures**.
+
+### Why Etherloom Is Architecturally Air-Gapped by Design
+Practicing protocol security on a bridged VM attached to corporate Wi-Fi or university Ethernet is reckless—a single stray DHCP reply, ARP announcement, or routing advertisement can disrupt real colleagues and trigger security alarms.
+
+Inside **Etherloom**, every Track 04 topology (`Labs 10–13`) is **physically incapable of leaking a single frame onto your MacBook's real network**:
+1. **Zero Host Bridges, Zero `sudo`**: QEMU VMs do not attach to `en0`, `bridge0`, or kernel `tap` interfaces. Every virtual NIC speaks raw Ethernet encapsulated inside unprivileged userspace UDP datagrams bound exclusively to **`127.0.0.1`** (`loopback`) inside Etherloom's Rust `PacketFabric`.
+2. **Zero `nat_gateway` Nodes in Track 04**: None of Labs `10`–`13` instantiate a `Host NAT Gateway` appliance—meaning there is literally no code path between the simulated topology and your host OS's Internet socket layer.
+3. **1-Second Copy-on-Write (`CoW`) Recovery**: Every VM boots off an ephemeral `.qcow2` differential overlay atop your read-only Golden Template. Clicking **Reset Lab** discards broken state tables or misconfigured firewall rules in under a second!
+
+### What You Will Master in This Chapter
+- How to build a structured **Layer-by-Layer Protocol Threat Model** spanning Layer 2 (`Ethernet`/`ARP`), Layer 3 (`IP`/`ICMP`), Layer 4 (`TCP` state), and Control Plane (`eBGP`).
+- How Etherloom's userspace `PacketFabric` isolates multi-OS audit labs (`Alpine`, `Debian`, `OpenWrt`, `OpenBSD`, `MikroTik CHR`) on `127.0.0.1` without root privileges.
+- The **four core forensic wire anomalies** every incident responder looks for in **Wireshark** and **`tcpflowy`**: MAC-IP flips, `IPv4 TTL` jumps, `SEQ`/`ACK` desynchronization storms, and **Shannon Entropy / `SPLT`** profiles.
+- How to set up a clean, repeatable multi-wire forensic capture workflow across Linux and OpenBSD diagnostic nodes.
+
+---
+
+## 2. Threat Modeling the TCP/IP Stack & Reading Forensic Wire Anomalies
+
+### 2.1 The Protocol Trust-Gap Matrix (Layers 2 through Control Plane)
+
+Whenever a security engineer audits a network segment, they never treat "the network" as a black box—they evaluate each layer's **unauthenticated state transitions** and pair every weakness with an architectural control:
+
+| Layer & Protocol | 1980s Implicit Trust Assumption | Wire-Level Failure Mode | Deterministic Defensive Control (Blue Team) |
+| :--- | :--- | :--- | :--- |
+| **L2 • Ethernet II** | Every frame's `Src MAC` is genuine and bounded per port. | **MAC / FDB Table Exhaustion**: excessive distinct `Src MAC`s fill finite bridge RAM/CAM, causing fail-open unicast flooding. | Switch **Port MAC Learning Quotas** (`bridge link set learning_limit`), `802.1X` port auth, & VLAN segmentation (`Lab 07`, `Lab 10`). |
+| **L2/L3 • ARP (`RFC 826`)** | Any `OPER=2` `ARP Reply` on the broadcast domain is honest. | **Neighbor Cache Poisoning (`MITM`)**: unsolicited replies redirect victim ↔ gateway frames through an intermediate host. | **Dynamic ARP Inspection (`DAI`)** / `nftables bridge` MAC-IP pinning, static `arp -s` / `nud permanent`, + **AEAD (`TLS`/`SSH`/`WireGuard`)** (`Lab 10`). |
+| **L3 • IPv4 / ICMP** | `Src IP` belongs to the sender's subnet; ICMP errors are genuine. | **Source IP Forgery & Rogue Redirects**: forged `Src IP` hides sender identity and fuels amplification or half-open exhaustion. | **uRPF / `rp_filter=1`**, OpenBSD `pf` **`antispoof quick`**, `accept_redirects=0`, & **BCP 38** ISP ingress filtering (`Lab 11`). |
+| **L4 • TCP (`RFC 9293`)** | Every `SYN` represents a real client; in-window `RST`/data is authentic. | **`SYN_RCVD` Backlog Saturation**, anomalous flag probes (`FIN`/`Xmas`), & cleartext stream desynchronization. | **`SYN` Cookies**, OpenBSD **`pf synproxy state`**, `flags S/SA`, `scrub`, **RFC 5961 Challenge ACKs**, & `overload` rate-ban tables (`Labs 11–12`). |
+| **Control • eBGP (`TCP/179`)** | Peers only advertise prefixes they legitimately own. | **Sub-Prefix Route Interception**: unauthorized `/24` wins FIB Longest-Prefix Match over legitimate `/23` worldwide. | **MANRS** strict per-peer `prefix-set` allowlists, `max-prefix` caps, **`RFC 8212`**, & cryptographic **`RPKI ROA` (`ovs invalid`)** (`Lab 13`). |
+
+<AttackDefenseSplit
+  title="1980s Implicit Wire Trust vs. Zero-Trust Cryptographic & Stateful Verification"
+  vectorTag="Threat Modeling"
+  attackTitle="Unverified Protocol State Transitions"
+  defenseTitle="Defense-in-Depth Verification Architecture"
+>
+  <div slot="attack">
+    <p class="mb-2">Why single-layer defenses fail when lower-layer state remains unauthenticated:</p>
+    <ul class="list-disc pl-5 space-y-1.5">
+      <li><strong>L2 Bypass of L3 Habits:</strong> An IP firewall sitting at the subnet edge never sees intra-VLAN neighbor cache redirection happening directly on the local switch!</li>
+      <li><strong>Control-Plane Bypass of Firewalls:</strong> Even the strongest TLS certificate or stateful firewall cannot prevent an upstream Denial-of-Service blackhole if an unfiltered eBGP peer diverts your entire <code>/24</code> prefix away from your data center!</li>
+      <li><strong>State-Table Exhaustion:</strong> Unauthenticated allocation of kernel memory on the very first packet (e.g., naive <code>SYN_RCVD</code> queues or unbounded bridge FDBs) turns tiny 60-byte frames into asymmetric memory multipliers.</li>
+    </ul>
+  </div>
+  <div slot="defense">
+    <p class="mb-2">How modern systems engineers close every layer systematically:</p>
+    <ul class="list-disc pl-5 space-y-1.5">
+      <li><strong>Stateless Proof Before Memory Allocation:</strong> Verify return reachability <em>before</em> allocating kernel state—using cryptographic <strong>SYN Cookies</strong>, OpenBSD <code>pf synproxy state</code>, or WireGuard <code>mac2</code> cookies!</li>
+      <li><strong>Bind Identity at Ingress:</strong> Pin <code>(Switch Port, MAC, IP)</code> on access bridges (DAI), enforce <code>antispoof</code> / <code>BCP 38</code> at L3 edges, and validate <code>(Prefix, MaxLen, Origin ASN)</code> via <strong>RPKI ROAs</strong> in BGP!</li>
+      <li><strong>Assume the Wire Is Hostile (AEAD):</strong> Mandate end-to-end authenticated encryption (<code>TLS 1.3</code>, <code>SSH</code>, <code>WireGuard</code>) so passive wiretaps yield only indistinguishable random noise.</li>
+    </ul>
+  </div>
+</AttackDefenseSplit>
+
+### 2.2 The Four Forensic Signatures Every Responder Looks For in `.pcap`s
+
+When a user reports *"the internal portal feels slow"* or *"our monitoring probe saw brief connection resets"*, a forensic network engineer captures `.pcap` files at **multiple vantage points simultaneously** and hunts for four deterministic anomalies:
+
+```text
+  FORENSIC CHECK 1: Unexpected L2 MAC Flip + Extra TTL Decrement
+  ──────────────────────────────────────────────────────────────
+  Normal LAN Frame  (victim -> gw):  SrcMAC = 52:54:00:a0:10:10 ──▶ DstMAC = 52:54:00:a0:10:01 | IPv4 TTL = 64
+  Intercepted Frame (wire 1):        SrcMAC = 52:54:00:a0:10:10 ──▶ DstMAC = 52:54:00:a0:10:66 | IPv4 TTL = 64
+  Relayed Frame     (wire 2, +0.2ms):SrcMAC = 52:54:00:a0:10:66 ──▶ DstMAC = 52:54:00:a0:10:01 | IPv4 TTL = 63 (!!)
+```
+
+1. **The Double-Frame + `TTL = 63` Smoking Gun on a Local Subnet**:
+   - On a healthy switched `/24` LAN, two workstations talk directly at Layer 2—neither crosses a router, so `IPv4 TTL` arrives at **`64`** (Linux/BSD) or **`128`** (Windows).
+   - If an intermediate Linux/BSD box relays frames via Layer-3 `ip_forward=1` during an ARP redirection event, the kernel **decrements `TTL` from `64` to `63`**! Seeing `TTL = 63` arrive from a supposedly local `/24` neighbor—alongside Wireshark's `arp.duplicate-address-detected` filter—immediately proves an extra L3 hop sits on your LAN!
+2. **Sudden `IPv4 TTL` & TCP Window Jumps Mid-Connection**:
+   - Every OS has a characteristic initial `TTL` (`64` on Linux/OpenBSD/FreeBSD/macOS, `128` on Windows, `255` on Cisco/Solaris/CARP) and path hop count. If packets `1..15` of a TCP session arrive from `198.51.100.10` with **`TTL = 58`** (`6` hops away) and `Window = 502`, and suddenly packet `16` arrives claiming `Src IP = 198.51.100.10` with **`TTL = 63`** (`1` hop away) and `Window = 8192`, packet `16` did **not** come from the real client!
+3. **Post-Injection `ACK` Desynchronization Storms in `tcpflowy`**:
+   - Whenever two TCP endpoints lose agreement on `SND.NXT` vs. `RCV.NXT` (for instance, if unexpected data entered one side of an unencrypted stream), every segment sent by the real client looks out-of-window or already-seen to the server, triggering an unmistakable **ping-pong volley of Duplicate `ACK`s** in `tcpflowy`'s Packet Ladder!
+4. **Payload Shannon Entropy (`bits/byte`) & `SPLT` Cadence**:
+   - **Shannon Entropy** measures byte randomness from `0.0` (all identical bytes `0x00..0x00`) to **`8.00 bits/byte`** (uniform cryptographic randomness):
+     - Plain ASCII HTTP headers, JSON, SQL, or `9P2000` `ctl` strings: **`~4.4 – 5.3 bits/byte`** (immediately readable in `tcpflowy`'s Stream Payload viewer—proving why cleartext credentials on internal VLANs are indefensible!).
+     - Encrypted `TLS 1.3`, `SSH`, or `WireGuard Type 4` payloads: **`~7.97 – 8.00 bits/byte`** with zero ASCII patterns!
+
+---
+
+## 3. Sandbox Internals: How `PacketFabric` Guarantees Zero Leakage
+
+<UnderTheHood title="Why Userspace UDP Sockets Beat Bridged Kernel Promiscuous Interfaces for Security Forensics Labs" tag="src-tauri/src/fabric.rs & QEMU CoW">
+Traditional desktop virtualization labs wire guest VMs together using **host kernel bridges** (`bridge0` / `vmnet` on macOS, `br0` + `tap0` on Linux), which require `root` / `CAP_NET_ADMIN` privileges and sit perilously close to the host's physical network stack and Wi-Fi routing table.
+
+Look at how **Etherloom (`src-tauri/src/fabric.rs`)** eliminates that entire class of risk:
+1. **Pure `127.0.0.1` Loopback UDP Framing**:
+   - Each QEMU guest NIC connects via `-netdev socket,id=net0,udp=127.0.0.1:<fabric_port>,localaddr=127.0.0.1:<vm_port>`.
+   - Because `127.0.0.1` sockets are kernel-isolated inside your Mac's loopback interface (`lo0`), the macOS kernel **cannot** transmit those UDP datagrams out of physical Wi-Fi (`en0`) or Thunderbolt Ethernet—even if a guest VM inside QEMU transmits raw broadcast `ff:ff:ff:ff:ff:ff` frames, malformed `802.1Q` tags, or `198.51.100.0/24` BGP updates!
+2. **Non-Intrusive Wiretaps (`Live Wireshark` & `.pcap` Writers)**:
+   - Because every single Ethernet frame between two VMs passes through `PacketFabric`'s userspace Rust forwarding loop, tapping a wire does **not** put any host NIC into promiscuous mode (`chmod /dev/bpf*` is never needed!). Etherloom simply tees a copy of the exact L2 Ethernet frame (`14`-byte header + payload) into a nanosecond-timestamped `.pcap` file or a named FIFO pipe straight into `Wireshark.app`!
+</UnderTheHood>
+
+---
+
+## 4. Multi-OS Forensic Workbench CLI: Linux & OpenBSD
+
+Before starting Labs `10`–`13`, master these essential **read-only diagnostic & forensic commands** on both Linux (`Alpine` / `Debian`) and `OpenBSD`—including verifying air-gap isolation and capturing clean Ethernet-level headers (`-e` prints Layer 2 MAC addresses and `802.1Q` tags, which default `tcpdump` hides!):
+
+### 4.1 Verifying Loopback Air-Gapping on macOS + Capturing with L2 MACs on Linux
+
+```sh os="macOS Host & Linux Forensic Sensor" title="Verify 127.0.0.1 isolation on macOS & run L2-aware tcpdump on Linux"
+# On your macOS terminal: prove QEMU guest sockets bind ONLY to 127.0.0.1!
+lsof -nP -iUDP | grep -E "qemu|etherloom" | head -n 6
+# qemu-syst 48210 user 24u IPv4 ... UDP 127.0.0.1:21401->127.0.0.1:21400
+
+# Inside an Alpine / Debian sensor VM:
+# -n (no DNS noise!), -e (print L2 Src/Dst MACs!), -vv (print IPv4 TTL + IP ID + checksums!)
+tcpdump -n -e -vv -i eth0 'arp or icmp or tcp'
+
+# Inspect neighbor cache states (REACHABLE, STALE, PERMANENT) & link error counters:
+ip -s -s neigh show dev eth0
+ip -s link show dev eth0
+ss -tanpi
+```
+
+### 4.2 Forensic Packet & State Inspection on OpenBSD
+
+On OpenBSD gateways (`gw-openbsd`, `pf-fw`, `pf-sensor`, `isp-as65001`), combine `tcpdump -nettti` on both physical interfaces (`vio0`) and virtual firewall telemetry (`pflog0`) with `arp -an` and `pfctl -ss -vv`:
+
+```sh os="OpenBSD Security Gateway" title="Inspect L2 MACs, TTLs, ARP permanence, and detailed pf states on OpenBSD"
+# Capture on vio0 showing delta timestamps (-ttt), L2 MACs (-e), and IPv4 TTLs (-v)
+tcpdump -n -e -ttt -v -i vio0
+
+# Inspect ARP cache flags: 'l' = local, 's' = static/permanent (immune to overwrite!)
+arp -an
+# Host          Ethernet Address   Netif Expire    Flags
+# 10.100.10.1   52:54:00:a0:10:01  vio0  permanent l
+# 10.100.10.10  52:54:00:a0:10:10  vio0  permanent s
+
+# Show full TCP sequence-window bounds ([lo..hi]) & packet/byte counters per state!
+pfctl -ss -vv
+```
+
+Notice that `-vv` flag on `pfctl -ss`: OpenBSD prints the exact `[seqlo + win]` sequence window bounds it is enforcing on both sides of every active TCP flow!
+
+---
+
+## 5. Hands-On Etherloom Wire Exercise: Multi-Wire Forensic Baseline
+
+<EtherloomLabCard labId="10-layer2-arp-mitm-cam-flood" />
+
+### Verify It Yourself on the Wire
+1. **Download or Open Lab 10 (`10-layer2-arp-mitm-cam-flood`)**—notice you can grab either the standalone `.toml` or the complete **Lab Bundle (`.zip`)** containing `lab.toml`, `topology.toml`, `guide.md`, and `guide.ro.md`!
+2. **Confirm Zero External Routes**: Boot the four VMs, bring up `sw-managed` (`br-lan`) and the `10.100.10.0/24` interfaces from Step 1, and verify `ip route show` has zero Internet connectivity—100% isolated inside `PacketFabric`.
+3. **Simultaneous Three-Wire Vantage Point Test**: Start **Record `.pcap`** on **`link-victim-sw`**, **`link-attacker-sw`**, and **`link-sw-gw`** at the exact same time, then run `ping -c 1 10.100.10.1` and a single HTTP `GET` from `victim-client` to `gw-openbsd:80`.
+4. **Compare Vantage Points in `tcpflowy` & Wireshark**:
+   - Confirm **`link-victim-sw`** and **`link-sw-gw`** carry identical frames (`Src MAC 52:54:00:a0:10:10 → Dst MAC 52:54:00:a0:10:01`, `IPv4 TTL = 64`, HTTP Shannon entropy `~4.8 bits/byte`).
+   - Confirm **`link-attacker-sw`** saw **only** the `ff:ff:ff:ff:ff:ff` broadcast `ARP Request` (`1` frame) and **zero** unicast TCP packets—establishing your clean baseline before studying Layer 2 threats and `nftables bridge` defenses in Chapter 4.2!

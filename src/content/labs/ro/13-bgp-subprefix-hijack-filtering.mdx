@@ -1,0 +1,111 @@
+---
+title: "Validarea originii rutelor BGP (RPKI roa-set) și filtrarea prefixelor MANRS"
+subtitle: "Compară prioritatea /24 față de /23 (Longest-Prefix Match) în eBGP și blindează routerele de tranzit prin liste MANRS per vecin și validarea criptografică RFC 6811 RPKI roa-set (ovs invalid)."
+labId: "13-bgp-subprefix-hijack-filtering"
+number: 13
+difficulty: "Advanced"
+estimatedMinutes: 35
+---
+
+## Tabelul nodurilor și adresării interfețelor
+
+| Nod | Sistem de operare & ASN | Interfețe | Adresare IPv4 / Rol în rutare |
+| :--- | :--- | :--- | :--- |
+| `client-eye` (`node-client-eye`) | Alpine Linux | `eth0` (`52:54:00:d0:01:10`) | `10.130.0.10/24` (Client al operatorului ISP) |
+| `isp-as65001` (`node-isp-as65001`) | OpenBSD `OpenBGPD` (`AS 65001`) | `vio0`, `vio1`, `vio2` | `10.130.0.1/24`, `172.16.13.1/30`, `172.16.66.1/30` |
+| `legit-as65002` (`node-legit-as65002`) | MikroTik CHR v7 (`AS 65002`) | `ether1`, `ether2` | `172.16.13.2/30` • Originea legitimă **`198.51.100.0/23`** |
+| `rogue-as65066` (`node-rogue-as65066`) | OpenBSD `OpenBGPD` (`AS 65066`) | `vio0`, `lo1` | `172.16.66.2/30` • Anunță sub-prefixul neautorizat `/24` |
+
+---
+
+## Ghid practic pas cu pas în consolă
+
+### Pasul 1: Configurarea `client-eye`, `isp-as65001` și a originii `AS 65002`
+
+```sh node=node-client-eye title="Configurare client-eye (10.130.0.10/24)"
+ip addr flush dev eth0
+ip addr add 10.130.0.10/24 dev eth0
+ip link set eth0 up
+ip route replace default via 10.130.0.1
+```
+
+```sh node=node-isp-as65001 title="Configurare interfețe pe routerul de tranzit isp-as65001 (OpenBSD)"
+ifconfig vio0 inet 10.130.0.1 netmask 255.255.255.0 up
+ifconfig vio1 inet 172.16.13.1 netmask 255.255.255.252 up
+ifconfig vio2 inet 172.16.66.1 netmask 255.255.255.252 up
+sysctl net.inet.ip.forwarding=1
+```
+
+```sh node=node-legit-as65002 title="Anunțare agregat 198.51.100.0/23 de pe MikroTik CHR v7 (AS 65002)"
+/system/identity set name=legit-as65002
+/ip/dhcp-client remove [find]
+/ip/address add address=172.16.13.2/30 interface=ether1
+/ip/address add address=198.51.100.80/23 interface=ether2
+/ip/firewall/address-list add list=origin-net address=198.51.100.0/23
+/routing/filter/rule add chain=ebgp-out rule="if (dst == 198.51.100.0/23) { accept; }"
+/routing/filter/rule add chain=ebgp-in rule="accept;"
+/routing/bgp/connection add name=to-isp as=65002 router-id=172.16.13.2 \
+    local.address=172.16.13.2 local.role=ebgp remote.address=172.16.13.1 remote.as=65001 \
+    output.network=origin-net input.filter=ebgp-in output.filter=ebgp-out \
+    hold-time=15s keepalive-time=5s
+```
+
+### Pasul 2: Activarea `RPKI roa-set` (`ovs invalid`) și a filtrelor MANRS
+
+```sh node=node-isp-as65001 title="Implementare RPKI roa-set + filtre stricte MANRS pe isp-as65001"
+cat << 'EOF' > /etc/bgpd.conf
+AS 65001
+router-id 172.16.13.1
+holdtime 15
+network 10.130.0.0/24
+
+roa-set {
+    198.51.100.0/23 maxlen 23 source-as 65002
+}
+
+prefix-set "cust-as65002" { 198.51.100.0/23 }
+prefix-set "cust-as65066" { 192.0.2.0/24 }
+
+neighbor 172.16.13.2 {
+    remote-as 65002
+    max-prefix 10 restart 5
+}
+neighbor 172.16.66.2 {
+    remote-as 65066
+    max-prefix 10 restart 5
+}
+
+deny quick from ebgp ovs invalid
+deny quick from ebgp inet prefixlen > 24
+allow from 172.16.13.2 prefix-set "cust-as65002" source-as 65002
+allow from 172.16.66.2 prefix-set "cust-as65066" source-as 65066
+allow to ebgp prefix 10.130.0.0/24
+EOF
+chmod 0600 /etc/bgpd.conf && bgpd -nv -f /etc/bgpd.conf && rcctl -f start bgpd
+```
+
+```sh node=node-rogue-as65066 title="Testare sub-prefix neautorizat /24 din AS 65066 contra filtrului RPKI"
+ifconfig vio0 inet 172.16.66.2 netmask 255.255.255.252 up
+ifconfig lo1 create inet 198.51.100.80 netmask 255.255.255.0 up
+cat << 'EOF' > /etc/bgpd.conf
+AS 65066
+router-id 172.16.66.2
+holdtime 15
+network 198.51.100.0/24
+neighbor 172.16.66.1 { remote-as 65001 }
+allow from ebgp
+allow to ebgp prefix 198.51.100.0/24
+EOF
+chmod 0600 /etc/bgpd.conf && rcctl -f start bgpd
+```
+
+```sh node=node-isp-as65001 title="Verificare respingere ovs: invalid și rută curată spre AS 65002"
+bgpctl show rib all
+bgpctl show fib 198.51.100.80
+```
+
+---
+
+## Ce să urmărești în Wireshark și `tcpflowy`
+- **Filtre Wireshark recomandate**: `bgp.type == 2` (`UPDATE` cu `NLRI 198.51.100.0/24` pe `link-isp-rogue`).
+- **Dovada în planul de control și de date**: Fără `roa-set`, `/24` câștigă în `FIB` în fața lui `/23`; cu regula `deny quick from ebgp ovs invalid`, `OpenBGPD` marchează sub-prefixul drept **`ovs: invalid`**, păstrând `100%` din traficul lui `client-eye` pe legătura legitimă `link-isp-legit`!

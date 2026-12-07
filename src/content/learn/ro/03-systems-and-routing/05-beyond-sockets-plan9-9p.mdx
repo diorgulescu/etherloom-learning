@@ -1,0 +1,207 @@
+---
+title: "Totul este un fișier — Stive /net distribuite cu Plan 9 (9front) și 9P2000"
+subtitle: "De ce creatorii UNIX au renunțat la apelul BSD socket(), cum deschizi conexiuni TCP prin simple citiri și scrieri în /net/tcp/clone, disecția celor 14 perechi de mesaje 9P2000, importul unei stive /net fără NAT și montarea 9P din Linux v9fs."
+track: "03-systems-and-routing"
+chapterOrder: 5
+difficulty: "Intermediate"
+estimatedMinutes: 32
+linkedLabId: "09-plan9-9p2000-remote-net"
+---
+
+import { PacketXRay, UnderTheHood, EtherloomLabCard } from '../../../../components/interactive';
+
+## 1. Ziua în care UNIX și-a încălcat propria promisiune
+
+În 1973, la Bell Labs, **Ken Thompson** și **Dennis Ritchie** au construit eleganța sistemului UNIX în jurul unei singure idei unificatoare: **totul este un fișier**. Fie că programul tău C sau un script din linia de comandă comunica cu un disc, un terminal serial, o conductă (`pipe`) sau o imprimantă, folosea exact aceleași cinci apeluri de sistem — `open()`, `read()`, `write()`, `seek()` și `close()` — în interiorul aceluiași arbore de directoare.
+
+Apoi, în 1983, versiunea `4.2BSD` a atașat stiva TCP/IP în UNIX — și a spart această simetrie.
+
+Rețelistica din BSD UNIX **nu mai era un fișier**. Nu puteai da `ls` ca să vezi conexiunile TCP active, nu puteai deschide un socket dintr-un script simplu folosind `echo` și `cat` și nu puteai monta placa de rețea a altui calculator! În schimb, orice programator trebuia să învețe un univers paralel de 15 apeluri speciale și structuri opace în C: `socket(AF_INET, SOCK_STREAM, 0)`, `struct sockaddr_in`, `htons()`, `inet_pton()`, `setsockopt()`, `bind()`, `listen()`, `accept()`, `connect()` și `ioctl()`.
+
+La sfârșitul anilor 1980, chiar echipa de la Bell Labs care crease UNIX (**Ken Thompson, Rob Pike, Dave Presotto și Phil Winterbottom**) a proiectat de la zero succesorul său spiritual — **Plan 9 from Bell Labs**, dezvoltat activ astăzi sub numele **`9front`** — punând o întrebare radicală: *Ce s-ar întâmpla dacă am respecta până la capăt regula că **absolut totul** — inclusiv stiva TCP/IP — este un sistem de fișiere?*
+
+Întreaga arhitectură Plan 9 se sprijină pe trei piloni de o claritate uimitoare:
+1. **Sisteme de fișiere sintetice expuse de kernel (`/net`)**: În Plan 9 **nu există apelul `socket()`**! Stiva IP din kernel (`#I`) expune o ierarhie vie de fișiere text în **`/net`** (`/net/ether0`, `/net/arp`, `/net/iproute`, `/net/tcp/clone`, `/net/udp/clone`, `/net/dns`). Inițierea unei conexiuni TCP înseamnă, la propriu, deschiderea unui fișier și scrierea șirului `"connect 10.0.99.80!8080"`!
+2. **Un singur protocol universal pe fir (`9P2000`)**: Orice operație cu fișiere — locală sau la zece mii de kilometri distanță — folosește același protocol compact cu 14 perechi de mesaje numit **`9P2000`** (`TCP/564`).
+3. **Spații de nume private per proces (`rfork n`)**: Fiindcă `/net` este un simplu director de fișiere, o mașină complet izolată (**fără rută implicită și fără NAT**) poate monta prin `9P2000` directorul `/net` al unui `gateway` peste propriul său `/net` — folosind transparent plăcile fizice de rețea și stiva TCP/IP ale acelui `gateway`, fără să modifice nicio linie de cod în aplicații!
+
+### Ce vei demonstra direct pe fir
+- Cum deschizi o conexiune TCP/HTTP reală **fără `socket()`**, folosind exclusiv citiri și scrieri de fișiere în `/net/tcp/clone`, `ctl`, `data` și `status`.
+- Structura pe octeți a protocolului **`9P2000`** (codificarea `little-endian`, multiplexarea asincronă prin `tag[2]`, descriptorii `fid`, identificatorii `qid` de 13 octeți și **toate cele 14 perechi de mesaje `T*`/`R*`**).
+- Cum accesează clientul izolat `p9-client` (`10.0.9.2`) o subrețea nerutată (`10.0.99.80`) cu **zero `IP forwarding` și zero NAT**, importând stiva `/net` de pe `p9-gateway` prin `TCP/564`.
+- Cum montezi exact aceeași stivă `/net` din Plan 9 direct într-o mașină **Linux** folosind driverul nativ din kernel **`v9fs` (`mount -t 9p`)**!
+
+---
+
+## 2. Interiorul lui `/net/tcp/clone` și protocolul pe fir `9P2000`
+
+### 2.1 Rețelistică fără `socket()`: arborele sintetic `/net/tcp`
+
+Dacă listezi directorul `/net/tcp` pe o mașină `9front`, găsești un fișier `clone` însoțit de subdirectoare numerotate (`0/`, `1/`, `2/`…) — câte un director pentru fiecare conexiune TCP activă:
+
+```text
+  /net/
+  ├── arp                  # Citești cache-ul ARP; scrii "flush" ca să îl golești!
+  ├── iproute              # Citești tabela FIB; scrii "add ..." ca să adaugi rute!
+  ├── ipifc/               # Interfețele IP configurate (0/status, 1/status...)
+  └── tcp/
+      ├── clone            # Deschiderea acestui fișier alocă automat un slot TCP nou!
+      └── 0/               # Creat dinamic la deschiderea lui /net/tcp/clone
+          ├── ctl          # Scrii "connect 10.0.99.80!8080" sau "announce *!80"
+          ├── data         # Citești și scrii direct fluxul de octeți TCP!
+          ├── listen       # open() blocant așteaptă următorul client (= accept!)
+          ├── local        # Text: "10.0.99.1!49210"
+          ├── remote       # Text: "10.0.99.80!8080"
+          └── status       # Text: "Established 0 0 ..." (starea și fereastra TCP!)
+```
+
+Urmărește cele patru operații cu fișiere care înlocuiesc `45` de linii de cod C cu `socket()` în BSD/Linux:
+1. **`ctl_fd = open("/net/tcp/clone", ORDWR)`**: Kernelul alocă primul subdirector liber (de exemplu `/net/tcp/0`) și returnează un descriptor deja deschis pe fișierul de control `/net/tcp/0/ctl`.
+2. **`read(ctl_fd, buf, ...)`**: Returnează șirul ASCII `"0"`, spunându-i procesului ce număr de conexiune `<N>` i-a fost alocat!
+3. **`write(ctl_fd, "connect 10.0.99.80!8080", 23)`**: Acest simplu `write()` text declanșează în kernel rezoluția ARP și **inițierea în trei pași (`SYN → SYN,ACK → ACK`)**! Dacă serverul țintă răspunde cu `TCP RST`, apelul `write()` eșuează curat cu mesajul text `"connection refused"`! *(În C, funcția standard Plan 9 `dial("tcp!10.0.99.80!8080", 0, 0, 0)` încapsulează acești pași într-un **singur apel** identic pentru TCP, UDP sau TLS!)*
+4. **`data_fd = open("/net/tcp/0/data", ORDWR)`**: Orice `write()` trimite segmente `PSH, ACK` pe cablu; orice `read()` citește octeții primiți până la `FIN` (`EOF`)!
+
+### 2.2 Disecția protocolului `9P2000` pe fir (`Codurile 100..127`)
+
+Privește acum ce circulă pe cablu când `p9-gateway` își exportă directorul `/net` pe portul `TCP/564` (`exportfs -r /net`), iar `p9-client` îl montează! Apasă pe **`size[4]`**, **`type[1]`**, **`tag[2]`**, **`fid[4]`** și **`wname`** în `<PacketXRay />` de mai jos:
+
+<PacketXRay protocol="ninep" defaultField="ninep_type" />
+
+Observă în `<PacketXRay />` trei decizii inginerești care diferențiază radical `9P2000` de antetele clasice IP/TCP:
+1. **Întregi codificați în `Little-Endian` (`1d 00 00 00 = 29` octeți)**: În timp ce Ethernet, IP și TCP folosesc ordinea `big-endian`, Thompson și Pike au codificat toți întregii din `9P2000` (`size[4]`, `tag[2]`, `fid[4]`, `offset[8]`, `count[4]`) în **little-endian**, eliminând conversiile inutile pe procesoarele moderne x86/ARM! Câmpul `size[4]` include și cei 4 octeți proprii, delimitând exact mesajele peste fluxul continuu TCP.
+2. **Multiplexare asincronă prin `tag[2]`**: Fiecare cerere trimisă de client (**mesaj `T*`**, cod par) poartă o etichetă `tag` pe 16 biți (`0xFFFF = NOTAG` doar la `Tversion`). Zeci de procese pot avea operații `Tread` și `Twrite` simultane pe **aceeași conexiune `TCP/564`**, iar serverul răspunde în orice ordine pe măsură ce operațiile se încheie, copiind același `tag[2]` în răspunsul **`R*`** (cod impar)!
+3. **Diferența dintre `fid[4]` și `qid[13]`**:
+   - **`fid`** (întreg pe `32` de biți ales de *client*) este echivalentul unui descriptor de fișier la distanță care indică un director sau fișier curent. Mesajul `Twalk` parcurge mai multe niveluri (`["tcp", "clone"]`) într-un **singur drum dus-întors**!
+   - **`qid`** (structură de `13 octeți` generată de *server*: `type[1]` director/fișier + `vers[4]` contor de versiune + `path[8]` identificator unic pe 64 de biți) este amprenta unică a fișierului pe server (echivalentul unui `inode`).
+
+Iată tabelul complet al **tuturor celor 14 perechi de mesaje `9P2000`** (`Codurile 100..127`) — întregul sistem distribuit Plan 9 încape în aceste 14 operații:
+
+| Cod T / R | Perechea de mesaje | Argumente pe fir și rolul exact în Plan 9 / `9front` |
+| :--- | :--- | :--- |
+| **`100 / 101`** | `Tversion` / `Rversion` | Negociază dimensiunea maximă a cadrului `msize[4]` (ex. `8192`) și versiunea `"9P2000"` (`tag = 0xFFFF`). |
+| **`102 / 103`** | `Tauth` / `Rauth` | Canal opțional de autentificare criptografică prin serviciul `factotum` (`afid[4]`) înainte de `Tattach`. |
+| **`104 / 105`** | `Tattach` / `Rattach` | Atașează arborele exportat `aname` (ex. `"/net"`) la `fid`-ul rădăcină al clientului, returnând `qid`-ul rădăcinii. |
+| **`(106) / 107`** | *(Terror)* / **`Rerror`** | Codul `106` nu circulă niciodată pe fir! Orice cerere `T*` eșuată primește `Rerror (107)` cu șirul UTF-8 `ename[s]` (eliminând incompatibilitățile de coduri `errno` între sisteme!). |
+| **`108 / 109`** | `Tflush` / `Rflush` | Anulează o cerere blocantă aflată în așteptare (`oldtag[2]`) — de pildă când apeși `Del` în timpul unui `Tread` pe `/net/tcp/0/data`! |
+| **`110 / 111`** | `Twalk` / `Rwalk` | Parcurge atomic `0..16` nume de cale (`["tcp", "0", "ctl"]`) din `fid` în `newfid`, returnând vectorul de `qid`-uri. |
+| **`112 / 113`** | `Topen` / `Ropen` | Pregătește `fid` pentru citire/scriere (`OREAD=0`, `OWRITE=1`, `ORDWR=2`), returnând `qid[13]` și `iounit[4]`. |
+| **`114 / 115`** | `Tcreate` / `Rcreate` | Creează un fișier sau subdirector nou în interiorul directorului indicat de `fid`. |
+| **`116 / 117`** | `Tread` / `Rread` | Citește până la `count[4]` octeți de la poziția `offset[8]` (pentru `/net/tcp/0/data`, livrează direct datele sosite pe socket!). |
+| **`118 / 119`** | `Twrite` / `Rwrite` | Scrie `count[4]` octeți la `offset[8]` — ex. scrierea comenzii `"connect 10.0.99.80!8080"` în `/net/tcp/0/ctl` de la distanță! |
+| **`120 / 121`** | `Tclunk` / `Rclunk` | Eliberează descriptorul `fid[4]` pe server (echivalentul lui `close(fd)` — închide conexiunea TCP când descriptorii sunt eliberați!). |
+| **`122 / 123`** | `Tremove` / `Rremove` | Eliberează `fid` și șterge intrarea din sistemul de fișiere. |
+| **`124 / 125`** | `Tstat` / `Rstat` | Citește metadatele fișierului (`name`, `uid`, `gid`, `mode`, `mtime`, `length`, `qid`). |
+| **`126 / 127`** | `Twstat` / `Rwstat` | Modifică atomic metadatele (`chmod`, `rename`, `truncate`). |
+
+### 2.3 Două fire, zero rutare IP și zero NAT (`Laboratorul 09`)
+
+Urmărește acum comparația fascinantă dintre **Firul A** și **Firul B** în **Laboratorul 09 Etherloom**, când nodul izolat `p9-client` (`10.0.9.2/24`) montează `/net`-ul lui `p9-gateway` și execută `hget http://10.0.99.80:8080/`:
+
+```text
+   p9-client (10.0.9.2/24)         Firul A (TCP/564: mesaje 9P2000!)      p9-gateway (.9.1 + .99.1)        Firul B (TCP/8080 standard!)    alpine-web (10.0.99.80)
+  ┌───────────────────────┐                                              ┌─────────────────────────┐                                     ┌───────────────────────┐
+  │ Fără gateway implicit!│ ── Twalk fid=1→4 ["tcp","clone"] ───────────▶│ exportfs -r /net        │                                     │ Fără rută spre 10.0.9!│
+  │ srv tcp!10.0.9.1!564  │ ◀─ Rwalk qids=[tcp, clone] ──────────────────┤ (IP forwarding = OPRIT!)│                                     │ Ascultă pe :8080      │
+  │   gw /net             │ ── Topen fid=4 / Tread → Rread "0" ─────────▶│ (NAT = INEXISTENT!)     │                                     │                       │
+  │ hget http://.99.80..  │ ── Twalk ["tcp","0","ctl"] ─────────────────▶│                         │                                     │                       │
+  │                       │ ── Twrite "connect 10.0.99.80!8080" ────────▶│ Stiva #I apelează! ─────┼── TCP SYN (10.0.99.1 → .99.80:8080)▶│                       │
+  │                       │ ◀─ Rwrite (count=23) ────────────────────────┤                         │◀─ SYN,ACK / HTTP 200 OK ────────────┤                       │
+  │                       │ ── Twalk ["tcp","0","data"] + Tread ────────▶│                         │                                     │                       │
+  │ Afișează pagina HTTP! │ ◀─ Rread "HTTP/1.0 200 OK\r\n...Hello..." ───┤                         │                                     │                       │
+  └───────────────────────┘                                              └─────────────────────────┘                                     └───────────────────────┘
+```
+
+Privește cu atenție ce demonstrează cele două capturi:
+- **`p9-gateway` NU face rutare de pachete IP (`ip_forward`)** și **NU rulează NAT!**
+- Pe **Firul A** circulă **exclusiv** conexiunea `TCP/564` (`10.0.9.2 ↔ 10.0.9.1`) care transportă operații de fișiere `9P2000`!
+- Fiindcă `p9-client` a scris `"connect 10.0.99.80!8080"` în fișierul sintetic `/net/tcp/0/ctl` al gateway-ului, **propriul kernel al lui `p9-gateway`** a deschis pe **Firul B** o conexiune locală autentică (`10.0.99.1 → 10.0.99.80:8080`) și a returnat răspunsul HTTP prin mesaje `Rread`!
+
+---
+
+## 3. Sub capotă: stive multiple `#I`, Linux `v9fs`, WSL2 și `ninep_dissector.rs`
+
+<UnderTheHood title="Cum a inventat Plan 9 spațiile de nume de rețea (#I0, #I1) în 1992 — și unde rulează azi 9P2000 în Linux, QEMU și WSL2" tag="Plan 9 sys/src/9/ip & ninep_dissector.rs">
+Chiar dacă nu folosești zilnic `9front` pe desktop, ideile din Plan 9 rulează chiar acum pe miliarde de sisteme moderne:
+1. **Plan 9 a inventat `/proc`, UTF-8, containerele și spațiile de nume de rețea (`#I0..#I15`)**:
+   - Cu cincisprezece ani înainte ca Linux să introducă `ip netns` (`2007`), driverul IP din kernelul Plan 9 (`sys/src/9/ip/devip.c`) oferea **16 stive IP complet independente** (`#I0`, `#I1`…): comanda `bind '#I1' /net.alt` oferea oricărui proces o tabelă de rutare, un cache ARP și porturi TCP complet izolate! Inclusiv codificarea **UTF-8** a fost creată în 1992 de Ken Thompson și Rob Pike special pentru Plan 9!
+2. **`9P2000` în kernelul Linux (`v9fs`), QEMU VirtFS și Windows WSL2**:
+   - Kernelul Linux include nativ subsistemul **`v9fs` (`fs/9p/`)**, compatibil cu `9P2000`, `9P2000.u` și `9P2000.L` (`virtio-9p` / **QEMU VirtFS**). De fiecare dată când accesezi fișierele Linux din Windows Explorer (`\\wsl$\`) în **WSL2**, Windows și kernelul Linux comunică prin protocolul **`9P2000`**!
+3. **Disectorul nativ `ninep_dissector.rs` din Etherloom**:
+   - Analizoarele obișnuite tratează portul `564` ca pe un șir opac de octeți. Modulul Rust `src-tauri/src/ninep_dissector.rs` din Etherloom reasamblează fluxul TCP în ambele sensuri, extrage cadrele `little-endian` chiar și atunci când sunt împărțite între mai multe segmente TCP, urmărește istoricul fiecărui **`fid → cale`** (`fid 4 -> /net/tcp/0/ctl`) și împerechează fiecare cerere `T*` cu răspunsul `R*` după `tag[2]` pentru a calcula latența exactă (`rtt_ms`) în fila **`9P2000 Protocol`**!
+</UnderTheHood>
+
+---
+
+## 4. Exemple CLI multi-OS: `9front` (`rc`) și montarea `/net` direct din Linux (`v9fs`)
+
+### 4.1 Conexiune TCP fără `socket()` și exportul `/net` în Plan 9 (`9front` `rc`)
+
+Pe **`p9-gateway`** (`10.0.9.1` pe `/net/ether0` și `10.0.99.1` pe `/net/ether1`), atașează a doua placă de rețea (`#l1`), deschide o conexiune TCP folosind exclusiv operatorul `<>` din shell-ul `rc` (care menține deschis descriptorul `/net/tcp/clone` pe `fd 0` pe toată durata blocului!) și exportă `/net` pe `TCP/564`:
+
+```sh node=node-p9-gateway title="Configurare interfețe, apel TCP prin /net/tcp/clone și export /net pe p9-gateway"
+# 1. Atașează a doua placă VirtIO (#l1) în /net și configurează ambele subrețele /24
+ip/ipconfig ether /net/ether0 10.0.9.1 255.255.255.0
+bind -a '#l1' /net
+ip/ipconfig ether /net/ether1 10.0.99.1 255.255.255.0
+
+# 2. Deschide o conexiune TCP către 10.0.99.80:8080 cu ZERO apeluri socket()!
+<> /net/tcp/clone {
+    n=`{read}
+    echo 'Conversație alocată în /net/tcp/'^$n
+    echo 'connect 10.0.99.80!8080' >[1=0]
+    cat /net/tcp/$n/data
+}
+
+# 3. Exportă arborele sintetic /net prin 9P2000 pe portul TCP 564
+aux/listen1 -tv 'tcp!*!564' /bin/exportfs -r /net &
+```
+
+Acum, pe nodul izolat **`p9-client`** (`10.0.9.2`), izolează spațiul de nume al ferestrei curente (`rfork n`), montează stiva `/net` de la distanță și descarcă pagina de pe serverul inaccesibil `10.0.99.80:8080`:
+
+```sh node=node-p9-client title="Izolare namespace (rfork n) și montare /net prin 9P2000 pe p9-client"
+ip/ipconfig ether /net/ether0 10.0.9.2 255.255.255.0
+
+# Creează o copie privată a spațiului de nume doar pentru acest proces shell!
+rfork n
+srv tcp!10.0.9.1!564 gw /net
+
+# Vezi plăcile de rețea ale lui p9-gateway ca și cum ar fi locale!
+cat /net/ipifc/*/status
+
+# Descarcă prin HTTP din subrețeaua izolată 10.0.99.80 fără rutare și fără NAT!
+hget http://10.0.99.80:8080/
+```
+
+### 4.2 Montarea stivei `/net` din Plan 9 direct în Linux (`v9fs`)!
+
+Deoarece `9P2000` este un protocol curat și independent de sistemul de operare, orice mașină **Debian / Alpine Linux** aflată pe Firul A (`10.0.9.50`) cu modulul de kernel `9p` încărcat poate monta arborele `/net` de pe `p9-gateway` și poate deschide conexiuni TCP la distanță direct din `bash`!
+
+```sh os="Linux (Client v9fs în 10.0.9.0/24)" title="Montarea arborelui Plan 9 /net în Linux prin v9fs și apel TCP din bash"
+mkdir -p /mnt/p9net
+mount -t 9p -o trans=tcp,port=564,version=9p2000,uname=glenda,aname=/net \
+    10.0.9.1 /mnt/p9net
+
+# Listează fișierele sintetice TCP/UDP/ARP ale kernelului Plan 9 direct din Linux!
+ls -la /mnt/p9net /mnt/p9net/tcp
+
+# Conectează-te la 10.0.99.80:8080 din bash-ul Linux prin /net/tcp/clone exportat!
+exec 3<>/mnt/p9net/tcp/clone
+read -r conn_id <&3
+printf "connect 10.0.99.80!8080" >&3
+cat "/mnt/p9net/tcp/${conn_id}/data"
+exec 3>&-
+```
+
+---
+
+## 5. Exercițiu practic pe două fire în Etherloom: disecția `9P2000`
+
+<EtherloomLabCard labId="lab-09-plan9-distributed-net" />
+
+### Verifică singur pe fir
+1. **Pornește Laboratorul 09 (`09-plan9-9p2000-remote-net`)**, configurează `alpine-web` (`10.0.99.80:8080`), `p9-gateway` (`10.0.9.1` + `10.0.99.1`) și `p9-client` (`10.0.9.2`) și verifică faptul că `ip/ping -n 2 10.0.99.80` eșuează pe `p9-client`.
+2. **Înregistrează simultan ambele cabluri**: Pornește **Record `.pcap`** pe **Firul A (`link-wire-a`)** și pe **Firul B (`link-wire-b`)**, lansează `exportfs -r /net` pe `p9-gateway` și execută `srv` + `hget http://10.0.99.80:8080/` pe `p9-client`.
+3. **Compară Firul A cu Firul B în disectorul `9P2000`**:
+   - Oprește captura pe **Firul A** și deschide fila **`9P2000 Protocol`** din **`tcpflowy`**: urmărește secvența `Tversion (100)` → `Tattach (104)` → `Twalk (110) ["tcp", "clone"]` → `Twrite (118) "connect 10.0.99.80!8080"` → `Rread (117)` care aduce textul `"Hello from isolated subnet via Plan 9 /net!"`!
+   - Oprește captura pe **Firul B**: verifică faptul că adresa `10.0.9.2` **nu apare niciodată** pe Firul B — există doar conexiunea `10.0.99.1 → 10.0.99.80:8080` (`COMPLETE (FIN)`)!
+4. **Strică intenționat și diagnostichează (conversia `TCP RST` → `9P2000 Rerror`!)**: Cu ambele capturi pornite, încearcă de pe `p9-client` conectarea la un port **închis** (`` <> /net/tcp/clone { n=`{read}; echo 'connect 10.0.99.80!9999' >[1=0] } ``). Compară cele două fire: pe **Firul B**, `alpine-web` respinge pachetul `SYN` al gateway-ului cu **`TCP [RST, ACK]`**, iar `p9-gateway` traduce acel `RST` într-un mesaj **`Rerror` (`opcode 107`, `ename = "connection refused"`)** trimis curat pe **Firul A** către `p9-client`!

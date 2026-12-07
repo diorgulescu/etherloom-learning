@@ -1,0 +1,83 @@
+---
+title: "Segmentare VLAN 802.1Q, legături trunk și rutare inter-VLAN pe OpenWrt"
+subtitle: "Configurează filtrarea modernă bridge-vlan în OpenWrt, verifică izolarea broadcast între VLAN 10 și VLAN 20 și disecă etichetele 0x8100 pe legătura trunk Router-on-a-Stick."
+labId: "07-openwrt-8021q-vlans"
+number: 7
+difficulty: "Intermediate"
+estimatedMinutes: 30
+---
+
+## Tabelul nodurilor și adresării interfețelor
+
+| Nod | Sistem de operare | Interfețe | Rol VLAN / IPv4 |
+| :--- | :--- | :--- | :--- |
+| `host-eng` (`node-host-eng`) | Alpine Linux (`aarch64`) | `eth0` (`52:54:00:70:10:10`) | Untagged **VLAN 10** • `10.10.10.10/24` (gw `.10.1`) |
+| `host-guest` (`node-host-guest`) | Alpine Linux (`aarch64`) | `eth0` (`52:54:00:70:20:20`) | Untagged **VLAN 20** • `10.10.20.20/24` (gw `.20.1`) |
+| `openwrt-sw1` (`node-openwrt-sw1`) | OpenWrt (`bridge-vlan`) | `eth0` (`10:u*`), `eth1` (`20:u*`), `eth2` (`10:t, 20:t`) | Switch gestionat `802.1Q` (`br-sw`) |
+| `openwrt-rtr` (`node-openwrt-rtr`) | OpenWrt (`fw4` + Router) | `eth0.10` (`.10.1/24`), `eth0.20` (`.20.1/24`) | Router-on-a-Stick peste `link-dot1q-trunk` |
+
+---
+
+## Ghid practic pas cu pas în consolă
+
+### Pasul 1: Configurarea stațiilor pe porturi `access` neetichetate (`VLAN 10` și `VLAN 20`)
+
+```sh node=node-host-eng title="Configurare host-eng (10.10.10.10/24)"
+ip addr flush dev eth0
+ip addr add 10.10.10.10/24 dev eth0
+ip link set eth0 up
+ip route replace default via 10.10.10.1
+```
+
+```sh node=node-host-guest title="Configurare host-guest (10.10.20.20/24)"
+ip addr flush dev eth0
+ip addr add 10.10.20.20/24 dev eth0
+ip link set eth0 up
+ip route replace default via 10.10.20.1
+```
+
+### Pasul 2: Configurarea filtrării `bridge-vlan` pe `openwrt-sw1`
+
+```sh node=node-openwrt-sw1 title="Configurare punte VLAN br-sw (eth0=10u*, eth1=20u*, eth2=10t/20t)"
+ip link add name br-sw type bridge vlan_filtering 1 2>/dev/null || true
+for p in eth0 eth1 eth2; do
+    ip addr flush dev $p
+    ip link set $p master br-sw
+    ip link set $p up
+done
+ip link set br-sw up
+bridge vlan del dev eth0 vid 1 2>/dev/null || true
+bridge vlan del dev eth1 vid 1 2>/dev/null || true
+bridge vlan del dev eth2 vid 1 2>/dev/null || true
+bridge vlan add dev eth0 vid 10 pvid untagged
+bridge vlan add dev eth1 vid 20 pvid untagged
+bridge vlan add dev eth2 vid 10
+bridge vlan add dev eth2 vid 20
+bridge vlan show
+```
+
+### Pasul 3: Sub-interfețele Router-on-a-Stick pe `openwrt-rtr`
+Pornește **Record `.pcap`** pe **`link-dot1q-trunk`** și pe **`link-guest-access`**, apoi ridică `eth0.10` și `eth0.20`:
+
+```sh node=node-openwrt-rtr title="Creare sub-interfețe 802.1Q eth0.10 și eth0.20 pe openwrt-rtr"
+ip addr flush dev eth0
+ip link set eth0 up
+ip link add link eth0 name eth0.10 type vlan id 10
+ip link add link eth0 name eth0.20 type vlan id 20
+ip addr add 10.10.10.1/24 dev eth0.10
+ip addr add 10.10.20.1/24 dev eth0.20
+ip link set eth0.10 up
+ip link set eth0.20 up
+sysctl -w net.ipv4.ip_forward=1
+```
+
+```sh node=node-host-eng title="Testare rutare inter-VLAN peste trunk-ul 802.1Q"
+ping -c 2 10.10.20.20
+```
+
+---
+
+## Ce să urmărești în Wireshark și `tcpflowy`
+- **Filtre Wireshark recomandate**: `vlan.id == 10 || vlan.id == 20` și `eth.type == 0x8100`.
+- **Izolarea difuzării (`link-guest-access`)**: Cererile broadcast ARP din VLAN 10 **nu apar niciodată** pe portul din VLAN 20!
+- **Dubla traversare pe trunk (`link-dot1q-trunk`)**: Fiecare pachet rutat între VLAN 10 și VLAN 20 apare pe trunk **de două ori** — prima dată cu eticheta `VID = 10` (`TTL = 64`) spre router, apoi cu `VID = 20` (`TTL = 63`) înapoi spre switch!

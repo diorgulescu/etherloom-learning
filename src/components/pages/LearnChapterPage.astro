@@ -1,0 +1,175 @@
+---
+import fs from 'node:fs';
+import path from 'node:path';
+import { getCollection, render } from 'astro:content';
+import LearningLayout from '../../layouts/LearningLayout.astro';
+import {
+  mdxInteractiveComponents,
+  PacketXRay,
+  SubnetVisualizer,
+  UnderTheHood,
+  EtherloomLabCard,
+  AttackDefenseSplit,
+  PipelineVisualizer,
+  UnixRosetta,
+} from '../interactive';
+import type { ChapterMeta } from '../../data/syllabus';
+import type { PacketProtocol } from '../../data/protocols';
+import type { Locale } from '../../i18n/routes';
+
+interface Props {
+  chapter: ChapterMeta;
+  lang: Locale;
+}
+
+const { chapter, lang } = Astro.props;
+const isRo = lang === 'ro';
+
+function hasAnyMdxFiles(dir: string): boolean {
+  if (!fs.existsSync(dir)) return false;
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory() && hasAnyMdxFiles(full)) return true;
+    if (/\.(md|mdx)$/.test(entry.name)) return true;
+  }
+  return false;
+}
+
+const learnContentDir = path.resolve(process.cwd(), 'src', 'content', 'learn');
+const allLearnEntries = hasAnyMdxFiles(learnContentDir)
+  ? await getCollection('learn')
+  : [];
+const targetEntryIdPrefix = `${lang}/${chapter.track}/${chapter.slug}`;
+const mdxEntry = allLearnEntries.find(
+  (e) => e.id === targetEntryIdPrefix || e.id.replace(/\.(md|mdx)$/, '') === targetEntryIdPrefix
+);
+
+const availableSlugs = new Set(
+  allLearnEntries
+    .filter((e) => e.id.startsWith(`${lang}/`))
+    .map((e) => e.id.replace(new RegExp(`^${lang}/`), '').replace(/\.(md|mdx)$/, ''))
+);
+
+const rendered = mdxEntry ? await render(mdxEntry) : null;
+const Content = rendered?.Content;
+
+function pickProtocolForSlug(slug: string): PacketProtocol {
+  if (slug.includes('arp') || slug.includes('layer2')) return 'arp';
+  if (slug.includes('vlan')) return 'vlan';
+  if (slug.includes('plan9')) return 'ninep';
+  if (slug.includes('tcp') || slug.includes('nat') || slug.includes('firewall') || slug.includes('ebgp') || slug.includes('recon')) {
+    return 'tcp';
+  }
+  if (slug.includes('ip-') || slug.includes('routing') || slug.includes('dhcp') || slug.includes('carp') || slug.includes('wireguard')) {
+    return 'ipv4';
+  }
+  return 'ethernet';
+}
+
+const previewProto = pickProtocolForSlug(chapter.slug);
+const usesSubnet =
+  chapter.slug.includes('subnetting') || chapter.slug.includes('bgp');
+const usesAttackDefense = chapter.track === '04-security-and-whitehat';
+
+const blueprintHeadings = mdxEntry
+  ? rendered!.headings
+  : [
+      {
+        depth: 2,
+        slug: 'interactive-inspector',
+        text: isRo ? 'Explorare interactivă pe fir' : 'Interactive Wire Inspector',
+      },
+      {
+        depth: 2,
+        slug: 'hands-on-lab',
+        text: isRo ? 'Laborator Etherloom asociat' : 'Paired Etherloom Lab',
+      },
+    ];
+---
+
+<LearningLayout
+  title={mdxEntry ? mdxEntry.data.title : chapter[lang].title}
+  subtitle={mdxEntry ? mdxEntry.data.subtitle : chapter[lang].summary}
+  trackId={chapter.track}
+  chapterSlug={chapter.slug}
+  difficulty={mdxEntry ? mdxEntry.data.difficulty : chapter.difficulty}
+  estimatedMinutes={mdxEntry ? mdxEntry.data.estimatedMinutes : chapter.estimatedMinutes}
+  linkedLabId={mdxEntry?.data.linkedLabId ?? chapter.linkedLabId}
+  headings={blueprintHeadings}
+  availableSlugs={availableSlugs.size > 0 ? availableSlugs : undefined}
+  lang={lang}
+>
+  {
+    Content ? (
+      <Content components={mdxInteractiveComponents} />
+    ) : (
+      <div>
+        <p>
+          {chapter[lang].summary}
+        </p>
+
+        <h2 id="interactive-inspector">
+          {isRo ? 'Explorare interactivă pe fir' : 'Interactive Wire Inspector'}
+        </h2>
+
+        {chapter.slug.includes('streams-redirection') ? (
+          <PipelineVisualizer lang={lang} />
+        ) : chapter.slug.includes('filesystem-navigation') ? (
+          <UnixRosetta lang={lang} />
+        ) : usesSubnet ? (
+          <SubnetVisualizer
+            initialIp={chapter.slug.includes('bgp') ? '198.51.100.80' : '10.10.1.42'}
+            initialPrefix={chapter.slug.includes('bgp') ? 23 : 26}
+            lang={lang}
+          />
+        ) : (
+          <PacketXRay protocol={previewProto} lang={lang} />
+        )}
+
+        {usesAttackDefense && (
+          <AttackDefenseSplit
+            title={chapter[lang].shortTitle}
+            vectorTag="Track 04 • Air-Gapped Fabric"
+            lang={lang}
+          >
+            <div slot="attack">
+              <p>
+                {isRo
+                  ? 'Analizează în siguranță pachetele artizanale pe socket-urile UDP locale din PacketFabric fără niciun risc de scurgere în rețeaua fizică Wi-Fi/Ethernet.'
+                  : 'Inspect crafted protocol frames safely inside Etherloom’s unprivileged loopback UDP PacketFabric with zero leakage onto your host Wi-Fi/LAN.'}
+              </p>
+            </div>
+            <div slot="defense">
+              <p>
+                {isRo
+                  ? 'Verifică pe fir eficiența regulilor defensive din OpenBSD pf (synproxy, scrub, antispoof), nftables bridge (DAI) și OpenBGPD (RPKI roa-set).'
+                  : 'Prove mitigation efficacy on the wire using OpenBSD pf (synproxy, scrub, antispoof), Linux nftables bridge DAI, and OpenBGPD RPKI roa-set policies.'}
+              </p>
+            </div>
+          </AttackDefenseSplit>
+        )}
+
+        <UnderTheHood
+          title={
+            isRo
+              ? 'Cum sunt izolate cadrele în Etherloom PacketFabric'
+              : 'How Frames Traverse Etherloom PacketFabric in Userspace'
+          }
+          tag="QEMU UDP Netdev"
+          lang={lang}
+        >
+          <p>
+            {isRo
+              ? 'Fiecare interfață virtuală QEMU transmite câte un cadru brut Ethernet II per datagramă UDP pe 127.0.0.1 către motorul asincron Tokio din Etherloom — permițând capturi .pcap și streaming live către Wireshark fără permisiuni bpf sau sudo.'
+              : 'Every QEMU guest NIC transmits one raw Ethernet II frame per loopback UDP datagram (127.0.0.1) into Etherloom’s async Tokio PacketFabric—enabling zero-root .pcap captures and live Wireshark FIFO streaming without sudo or bpf group modifications.'}
+          </p>
+        </UnderTheHood>
+
+        <h2 id="hands-on-lab">
+          {isRo ? 'Laborator Etherloom asociat' : 'Paired Etherloom Lab'}
+        </h2>
+        <EtherloomLabCard labId={chapter.linkedLabId} lang={lang} />
+      </div>
+    )
+  }
+</LearningLayout>

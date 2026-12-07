@@ -1,0 +1,222 @@
+---
+title: "Gateway-uri nemuritoare — Failover sub o secundă cu CARP și pfsync"
+subtitle: "Eliminarea punctelor unice de avarie: alegerea adresei virtuale MAC/IP prin OpenBSD CARP (protocolul IP 112), replicarea în timp real a stărilor TCP prin pfsync (protocolul IP 240), prevenirea split-brain și tăierea cablului în direct."
+track: "03-systems-and-routing"
+chapterOrder: 2
+difficulty: "Advanced"
+estimatedMinutes: 35
+linkedLabId: "04-openbsd-carp-pfsync-ha"
+---
+
+import { PacketXRay, UnderTheHood, EtherloomLabCard } from '../../../../components/interactive';
+
+## 1. De ce al doilea router cumpărat degeaba nu te salvează la ora 03:00
+
+Orice inginer de rețea ajunge mai devreme sau mai târziu la apelul de urgență de la ora 03:00 dimineața: sursa de alimentare a routerului principal (`pf-gw`) cedează — sau un cablu de fibră este agățat accidental în rack — și întreaga companie rămâne instantaneu în beznă.
+
+Așa că instalezi un al doilea server OpenBSD identic (`fw-backup`) lângă `fw-master` și îl conectezi în aceleași switch-uri LAN (`sw-lan`) și WAN (`sw-wan`). Problema pare rezolvată, nu-i așa?
+
+**Nicidecum.** În secunda în care scoți din priză `fw-master` la test, te izbești frontal de **două ziduri fatale**:
+
+1. **Zidul #1 — `Gateway`-ul static și cache-ul ARP înghețat**:
+   Fiecare stație din LAN (`10.20.1.50`) are configurată **o singură adresă IP de `gateway` implicit** (`10.20.1.1`), iar cache-ul ei ARP asociază `10.20.1.1` cu adresa MAC fizică a lui `fw-master`. Dacă `fw-master` (`10.20.1.2`) moare, niciun laptop nu își va muta singur ruta implicită pe `fw-backup` (`10.20.1.3`)! Și chiar dacă un script ar muta în grabă IP-ul `10.20.1.1` pe placa fizică a lui `fw-backup`, calculatoarele cu intrări ARP deja memorate ar continua să trimită cadre către MAC-ul mort al lui `fw-master` minute în șir!
+2. **Zidul #2 — Amnezia firewall-ului cu stare (apocalipsa `TCP RST`)**:
+   Să presupunem că rezolvi Zidul #1 partajând între cele două routere atât un **IP virtual (`10.20.1.1`)**, cât și un **MAC virtual (`00:00:5e:00:01:0a`)**. Acum tai cablul lui `fw-master` exact când `lan-client` se află la jumătatea unui backup PostgreSQL de 10 GB sau într-o sesiune SSH interactivă (`Seq=144900, Ack=8920`). După câteva milisecunde, următorul segment `PSH, ACK` ajunge impecabil la `fw-backup`. Ce face `fw-backup`?
+   Amintește-ți Capitolul 3.1: `fw-backup` este un **`firewall` cu stare** (`flags S/SA`), iar tabela lui `pf` este **complet goală**, fiindcă pachetul inițial `SYN` a trecut prin `fw-master` acum zece minute! Văzând un pachet `PSH, ACK` din mijlocul unei conversații necunoscute, `fw-backup` **omoară pe loc absolut toate conexiunile active din rețea!**
+
+Adevărata **înaltă disponibilitate (`High Availability` — `HA`)** cere **două protocoale care lucrează ca emisferele aceluiași creier**:
+- **`CARP` (*Common Address Redundancy Protocol*, Protocolul IP `112`)** gestionează **IP-ul virtual și MAC-ul virtual**, alegând un nod activ `MASTER` în timp ce nodul `BACKUP` veghează pulsul rețelei.
+- **`pfsync` (Protocolul IP `240`)** rulează pe un cablu dedicat de sincronizare (`vio2`), clonând în câteva milisecunde fiecare stare nouă, fiecare avans al ferestrei `SEQ`/`ACK` și fiecare translatare NAT din memoria RAM a lui `fw-master` direct în memoria lui `fw-backup`!
+
+### Ce vei demonstra direct pe fir
+- Cum asociază `CARP` (`224.0.0.18`, `IPv4 TTL = 255`) un identificator virtual (`vhid`) cu adresa MAC deterministă `00:00:5e:00:01:<vhid>`, astfel încât cache-ul ARP al clienților **să nu expire niciodată** la comutare (`failover`).
+- De ce omiterea parametrului `net.inet.carp.preempt=1` pe un router cu două interfețe provoacă un blocaj asimetric de tip **`split-brain`** — și cum poți face mentenanță în mijlocul zilei fără niciun pachet pierdut folosind `carpdemote`.
+- Cum sincronizează `pfsync` (`IP Protocol 240`) arborii de stare `pf` pe interfața `vio2` fără a intra în bucle infinite (`keep state (no-sync)`).
+- Cum supraviețuiește o conexiune TCP în plin transfer atunci când **tai la propriu cablul lui `fw-master`** în **Laboratorul 04**, încheindu-se curat cu `COMPLETE (FIN)` în **`tcpflowy`**.
+
+---
+
+## 2. Mecanica pe fir: alegerea `CARP`, prevenirea `split-brain` și `pfsync`
+
+### 2.1 Anatomia protocolului `CARP` (`Protocolul IP 112`) și adresele MAC virtuale
+
+Apasă pe câmpurile **`Protocol încapsulat`** (`ipv4_proto`) și **`Durată de viață (TTL)`** (`ipv4_ttl`) în `<PacketXRay />` de mai jos:
+
+<PacketXRay protocol="ipv4" defaultField="ipv4_proto" />
+
+Observă un detaliu arhitectural esențial: `CARP` nu rulează peste TCP sau UDP, ci este încapsulat **direct în IPv4 cu numărul de protocol `112`** (respectiv Next Header `112` în IPv6), trimițând anunțuri multicast către **`224.0.0.18`** (`ff02::12` pe IPv6) cu **`IPv4 TTL = 255`**.
+
+De ce este valoarea **`TTL = 255`** o barieră critică de securitate? Deoarece fiecare router scade `TTL`-ul cu `1` la rutare! Codul din kernelul OpenBSD (`ip_carp.c`) verifică strict `ip_ttl == 255` pe fiecare pachet CARP recepționat: dacă un atacator aflat la două hop-uri distanță în Internet încearcă să injecteze un anunț CARP falsificat ca să uzurpe rolul `MASTER`, routerul intermediar îi scade `TTL`-ul la `254`, iar OpenBSD îl aruncă instantaneu!
+
+Urmărește arhitectura completă a clusterului din **Laboratorul 04 Etherloom**:
+
+```text
+                                 ┌───────────────────────────────┐
+                        ✂ TĂIAT! │           fw-master           │  Fizic: .1.2 / .100.2
+                     ┌───✕──────▶│ vio0 (carp0)  vio2  vio1(carp1)│────────┐  (advskew 10 = MASTER)
+  ┌────────────┐  ┌──┴───┐       └───────────────┬───────────────┘     ┌──▼───┐  ┌────────────┐
+  │ lan-client │─▶│sw-lan│                       │ link-pfsync         │sw-wan│─▶│  wan-srv   │
+  │10.20.1.50  │  └──┬───┘       ┌───────────────▼───────────────┐     └──▲───┘  │198.51.100.80
+  └────────────┘     └──────────▶│ vio0 (carp0)  vio2  vio1(carp1)│────────┘      └────────────┘
+   GW implicit:                   │           fw-backup           │  Fizic: .1.3 / .100.3
+   VIP 10.20.1.1                  └───────────────────────────────┘  (advskew 100 → MASTER!)
+   MAC 00:00:5e:00:01:0a               172.16.254.0/30 (Proto 240)
+```
+
+Iată cum decurge exact comutarea la Nivelul 2 și Nivelul 3:
+1. **MAC-ul virtual determinist (`00:00:5e:00:01:<vhid>`)**:
+   - Când configurezi `carp0` cu **`vhid 10`** (`0x0a` în hexazecimal) peste placa `vio0`, OpenBSD îi atribuie automat adresa MAC virtuală standardizată IANA **`00:00:5e:00:01:0a`**. Pe latura WAN (`carp1`, **`vhid 20`** = `0x14`), adresa MAC devine **`00:00:5e:00:01:14`**.
+   - Când `lan-client` întreabă prin ARP cine deține `10.20.1.1`, nodul aflat în starea `MASTER` răspunde: *„10.20.1.1 se află la `00:00:5e:00:01:0a`.”*
+2. **Formula frecvenței de anunțare (`advbase` și `advskew`)**:
+   - Intervalul dintre două bătăi de inimă (`heartbeats`) CARP este dat de formula:
+     `Interval anunț (secunde) = advbase + (advskew / 256)`
+   - Un `advskew` mai mic produce **anunțuri mai dese**, iar **routerul care anunță mai des câștigă rolul `MASTER`!**
+   - Cu `advbase = 1`, `fw-master` (`advskew 10`) emite un pachet la fiecare `1 + 10/256 = 1,039 s`, în timp ce `fw-backup` (`advskew 100`) așteaptă în tăcere cât timp aude un partener valid cu `advskew` inferior.
+3. **Ce se întâmplă în switch-ul `sw-lan` în milisecunda preluării**:
+   - Când cablul `link-master-lan` este tăiat, `fw-backup` nu mai aude bătăile de inimă pe `vio0`, își promovează interfața `carp0` în **`MASTER`** și transmite imediat un **anunț CARP + un cadru Gratuitous ARP** având ca adresă MAC sursă **`00:00:5e:00:01:0a`** pe portul `p3` al switch-ului `sw-lan`.
+   - Switch-ul `sw-lan` vede MAC-ul sursă `00:00:5e:00:01:0a` sosind acum pe `p3` și își mută instantaneu intrarea din tabela CAM de pe `p2` pe `p3`! Clientul `lan-client` nici măcar nu știe că vorbește cu alt server fizic!
+
+### 2.2 Capcana `Split-Brain` — de ce `net.inet.carp.preempt=1` este obligatoriu
+
+Privește din nou topologia de mai sus și pune-ți întrebarea esențială: *Ce se întâmplă dacă se rupe doar cablul dinspre LAN (`link-master-lan`), **dar cablul dinspre WAN (`link-master-wan`) rămâne intact**, iar parametrul `net.inet.carp.preempt` a rămas `0` (valoarea implicită)?!*
+
+- Pe **LAN**, `fw-backup` nu îl mai aude pe `fw-master` și devine **`MASTER`** pe `carp0` (`10.20.1.1`).
+- Pe **WAN**, cablul `vio1` al lui `fw-master` este perfect funcțional! Fără preempțiune de grup, `fw-master` continuă să trimită anunțuri `vhid 20` în `sw-wan` și **rămâne `MASTER` pe `carp1` (`198.51.100.1`)**!
+- **Gaură neagră asimetrică (`Split-Brain`)**: Pachetele trimise de `lan-client` ies prin `fw-backup` către `wan-srv`. Când `wan-srv` răspunde către `gateway`-ul `198.51.100.1`, switch-ul `sw-wan` livrează răspunsul la **`fw-master`** — care are cablul spre LAN tăiat și aruncă toate pachetele la gunoi!
+
+Activarea **`sysctl net.inet.carp.preempt=1`** elimină complet acest risc prin **contorul de penalizare de grup (`carpdemote`)**:
+1. Toate interfețele `carp` din OpenBSD fac parte automat din grupul `carp` (`ifconfig -g carp`).
+2. În clipa în care placa fizică `fw-master:vio0` pierde semnalul (`no carrier`), kernelul crește contorul de penalizare `carpdemote` al lui `fw-master` cu **`+1`**, anunțând o prioritate degradată (`advskew 240+`) pe **toate** interfețele `carp` simultan!
+3. Văzând anunțul penalizat pe WAN (`240 > 100`), `fw-backup` (cu `preempt=1`) **preia imediat rolul `MASTER` și pe `carp1`**, mutând ambele fețe ale routerului ca un tot indivizibil!
+
+### 2.3 Replicarea memoriei active prin `pfsync` (`Protocolul IP 240`)
+
+Cum știe `fw-backup` numerele exacte `SEQ`/`ACK` ale conexiunii în curs atunci când cablul cedează?
+- Interfața **`pfsync0`** atașată pe cablul dedicat `vio2` (`172.16.254.0/30`) transmite pachete **`IP Protocol 240`** (multicast către `224.0.0.240` sau unicast prin `syncpeer 172.16.254.2`).
+- Fiecare stare creată (`SYN`), avans al ferestrei TCP sau ștergere (`FIN`) pe `fw-master` este împachetată și replicată pe `vio2` în câteva milisecunde. Iar când `fw-master` repornește după o pană, `pfsync0` cere mai întâi un **transfer complet al tabelei (`bulk update`)** de la `fw-backup` *înainte* să își preia înapoi rolul `MASTER`!
+- Reține două reguli de aur în `/etc/pf.conf`:
+  1. Nu rula niciodată `pfsync` necriptat într-un VLAN cu utilizatori — cine poate injecta pachete `IP proto 240` poate insera stări arbitrare în firewall! Izolează mereu `vio2` pe un cablu dedicat (sau într-un tunel `wg0` / `ipsec`).
+  2. Marchează regulile pentru `carp` și `pfsync` cu opțiunea **`keep state (no-sync)`**, astfel încât `pfsync` să nu își replice la infinit propriile stări!
+
+---
+
+## 3. Sub capotă: istoria clean-room a `CARP` și autentificarea `HMAC-SHA1`
+
+<UnderTheHood title="Cum s-a născut CARP de la zero în OpenBSD din cauza brevetelor Cisco pe HSRP/VRRP — și protecția HMAC-SHA1" tag="OpenBSD sys/netinet/ip_carp.c">
+De ce a creat OpenBSD propriul protocol `CARP` (folosind exact același număr de protocol IANA `112` ca `VRRP`!) în loc să implementeze pur și simplu `VRRP`?
+
+La sfârșitul anilor 1990, când IETF a standardizat **VRRP (`RFC 2338` / `RFC 3768`)**, Cisco Systems a notificat oficial grupul de lucru că VRRP atinge brevete Cisco aferente protocolului proprietar **HSRP (*Hot Standby Router Protocol*)**, impunând condiții de licențiere incompatibile cu licențele libere BSD/ISC.
+
+Refuzând să expună utilizatorii OpenBSD la riscuri juridice, dezvoltatorii OpenBSD (**Ryan McBride**, **Niklas Hallqvist**, **Marco Pfatschbacher** și **Theo de Raadt**) au proiectat **`CARP`** de la zero în octombrie 2003 (`OpenBSD 3.5`), construindu-l simultan neîncărcat de brevete și **net superior criptografic** față de VRRPv2:
+- VRRPv2 fie trimitea parola **în clar** pe LAN, fie a eliminat complet autentificarea în RFC 3768!
+- În schimb, fiecare antet `struct carp_header` (`36 octeți`) include un **contor strict monoton pe 64 de biți contra atacurilor `replay` (`carp_counter[2]`)** și o semnătură criptografică **`HMAC-SHA1` pe 160 de biți (`20 octeți`)** calculată peste cheia `pass`, lista adreselor VIP și `vhid`. Chiar dacă un atacator capturează pe switch un pachet `MASTER` autentic și îl retransmite după `10 ms`, contorul anti-replay respinge cadrul duplicat!
+</UnderTheHood>
+
+---
+
+## 4. Configurații HA de producție: OpenBSD vs. Linux (`keepalived` + `conntrackd`)
+
+### 4.1 Cluster persistent în OpenBSD (`fw-master` și `fw-backup`) + mentenanță fără întreruperi
+
+Într-un sistem OpenBSD de producție, fișierele `/etc/hostname.<if>` și `/etc/sysctl.conf` ridică întregul cluster determinist la pornire:
+
+```sh os="OpenBSD (/etc/hostname.* & /etc/pf.conf)" title="Configurație persistentă CARP + pfsync pe fw-master (OpenBSD)"
+# /etc/sysctl.conf
+net.inet.ip.forwarding=1
+net.inet.carp.preempt=1
+
+# /etc/hostname.vio0  (Interfața fizică LAN; fw-backup folosește .1.3)
+inet 10.20.1.2 255.255.255.0 NONE description "LAN-Underlay"
+
+# /etc/hostname.vio1  (Interfața fizică WAN; fw-backup folosește .100.3)
+inet 198.51.100.2 255.255.255.0 NONE description "WAN-Underlay"
+
+# /etc/hostname.vio2  (Cablul /30 dedicat pfsync; fw-backup folosește .254.2)
+inet 172.16.254.1 255.255.255.252 NONE description "HA-State-Sync"
+
+# /etc/hostname.carp0 (VIP LAN; fw-backup folosește advskew 100)
+inet 10.20.1.1 255.255.255.0 NONE vhid 10 pass s3cr3tL00mHA carpdev vio0 advskew 10
+
+# /etc/hostname.carp1 (VIP WAN; fw-backup folosește advskew 100)
+inet 198.51.100.1 255.255.255.0 NONE vhid 20 pass s3cr3tL00mHA carpdev vio1 advskew 10
+
+# /etc/hostname.pfsync0 (syncpeer unicast evită traficul multicast inutil!)
+syncdev vio2 syncpeer 172.16.254.2 up
+```
+
+Iată cum efectuează inginerii OpenBSD un **upgrade de kernel la ora 14:00 marțea**, fără să piardă niciun pachet — mutând grațios rolul `MASTER` prin creșterea temporară a contorului `carpdemote`:
+
+```sh node=node-fw-master title="Comutare controlată pentru mentenanță prin carpdemote"
+# Verifică penalizarea curentă a grupului carp
+ifconfig -g carp
+# carp: carp demote count 0
+
+# Predă grațios rolul MASTER către fw-backup în <50ms ÎNAINTE de reboot!
+ifconfig -g carp carpdemote 50
+ifconfig carp | grep carp:
+#         carp: BACKUP carpdev vio0 vhid 10 advbase 1 advskew 10
+#         carp: BACKUP carpdev vio1 vhid 20 advbase 1 advskew 10
+
+# Revendică înapoi rolul MASTER după terminarea mentenanței:
+ifconfig -g carp -carpdemote 50
+```
+
+### 4.2 Echivalentul în Linux (`keepalived` VRRP + `conntrackd`)
+
+Pe **Debian / RHEL / Alpine Linux**, aceleași două funcții sunt asigurate de două servicii din spațiul utilizator conectate prin Netlink la kernel:
+1. **`keepalived`** rulează protocolul IETF **VRRP (`IP Protocol 112`)** și grupează interfețele LAN + WAN în `vrrp_sync_group`.
+2. **`conntrackd`** ascultă evenimentele din `nf_conntrack` și le replică către nodul de rezervă, injectându-le în tabela activă a kernelului la preluarea rolului `MASTER`:
+
+```sh os="Linux (/etc/keepalived/keepalived.conf)" title="Grup sincronizat VRRP + conntrackd echivalent în Linux"
+vrrp_sync_group VG_EDGE_FIREWALL {
+    # Echivalentul lui net.inet.carp.preempt=1 pentru failover atomic LAN + WAN!
+    group {
+        VI_LAN
+        VI_WAN
+    }
+    notify_master "/etc/conntrackd/primary-backup.sh primary"
+    notify_backup "/etc/conntrackd/primary-backup.sh backup"
+    notify_fault  "/etc/conntrackd/primary-backup.sh fault"
+}
+
+vrrp_instance VI_LAN {
+    state MASTER
+    interface eth0
+    virtual_router_id 10
+    priority 200          # Nodul backup folosește priority 100 (în VRRP câștigă valoarea MAI MARE!)
+    advert_int 1
+    use_vmac              # Creează interfața macvlan 00:00:5e:00:01:0a exact ca în CARP!
+    virtual_ipaddress {
+        10.20.1.1/24
+    }
+}
+
+vrrp_instance VI_WAN {
+    state MASTER
+    interface eth1
+    virtual_router_id 20
+    priority 200
+    advert_int 1
+    use_vmac
+    virtual_ipaddress {
+        198.51.100.1/24
+    }
+}
+```
+
+*(Atenție la o diferență clasică atunci când lucrezi pe ambele familii OS: în **OpenBSD `CARP`** câștigă **`advskew` mai mic** (`10` bate `100`, fiindcă `advskew` reprezintă întârziere!), pe când în **Linux/Cisco `VRRP`** câștigă **`priority` mai mare** (`200` bate `100`)!)*
+
+---
+
+## 5. Exercițiu practic de haos în Etherloom: taie cablul lui `fw-master` în plin transfer!
+
+<EtherloomLabCard labId="lab-04-openbsd-carp-ha" />
+
+### Verifică singur pe fir
+1. **Pornește Laboratorul 04 (`04-openbsd-carp-pfsync-ha`)** și configurează `lan-client`, `wan-srv`, `fw-master` (`advskew 10`) și `fw-backup` (`advskew 100`) cu `carp0`, `carp1` și `pfsync0`.
+2. **Ascultă simultan firul de sincronizare și firul clientului**:
+   - Deschide **Live Wireshark** pe **`link-pfsync`** (`fw-master:vio2 ── fw-backup:vio2`) cu filtrul `ip.proto == 240` și pornește **Record `.pcap`** pe **`link-client-lan`**.
+3. **Taie cablul în timpul fluxului TCP**: Pornește generatorul de 10 secunde (`TICK_1..TICK_10`) pe `wan-srv:7000`, conectează-te de pe `lan-client` (`nc 198.51.100.80 7000`) și, imediat după afișarea lui `TICK_3`, apasă pe cablul **`link-master-lan`** de pe pânză și alege **Cut Cable**!
+   - Urmărește cum **tabela MAC a lui `sw-lan`** mută adresa `00:00:5e:00:01:0a` de pe portul `p2` pe `p3`, iar în consola lui `lan-client` continuă să curgă `TICK_5..TICK_10` fără întreruperea conexiunii!
+   - Oprește captura pe `link-client-lan` și verifică în **`tcpflowy`** starea **`COMPLETE (FIN)`** (zero pachete `RST` și cel mult 1–2 segmente `RETRANS` în secunda de preluare!).
+4. **Strică intenționat și diagnostichează (demonstrează rolul lui `pfsync`!)**: Reconectează `link-master-lan` astfel încât `fw-master` să redevină `MASTER`. Acum, pe `fw-backup`, oprește sincronizarea stărilor (`ifconfig pfsync0 down && pfctl -F state`). Deschide un flux nou `nc 198.51.100.80 7000`, așteaptă `TICK_2` și **taie din nou `link-master-lan`**! Privește cum conexiunea îngheață definitiv: deși `CARP` l-a promovat pe `fw-backup` ca `MASTER` în `1,4s`, `pflog0` blochează toate segmentele `ACK` din zbor fiindcă tabela de stări nu fusese clonată!

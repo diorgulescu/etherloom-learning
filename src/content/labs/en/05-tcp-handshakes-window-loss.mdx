@@ -1,0 +1,60 @@
+---
+title: "Dissecting TCP: Handshakes, Window Scaling & Packet Loss"
+subtitle: "Stream 128 KB across an impaired WAN wire (80ms latency, 5% packet loss) to inspect 3× Dup ACKs, Fast Retransmits, SACK blocks, and Mathis throughput collapse in tcpflowy."
+labId: "05-tcp-handshakes-window-loss"
+number: 5
+difficulty: "Intermediate"
+estimatedMinutes: 25
+---
+
+## Node & Interface Addressing Table
+
+| Node | Guest OS *(Linux / FreeBSD Compatible)* | Interface | Hardware MAC | IPv4 / Wire Role |
+| :--- | :--- | :--- | :--- | :--- |
+| `tcp-client` (`node-tcp-client`) | Alpine Linux *(or FreeBSD `vtnet0`)* | `eth0` | `52:54:00:50:00:10` | `10.50.0.10/24` (Sender) |
+| `tcp-server` (`node-tcp-server`) | Alpine Linux (`aarch64` HVF) | `eth0` | `52:54:00:50:00:20` | `10.50.0.20/24` (`:9001` Sink) |
+| `link-lossy-wan` | `PacketFabric` Impaired Wire | — | — | `80 ms` one-way (`160 ms` RTT), `5%` loss |
+
+---
+
+## Step-by-Step Console Walkthrough
+
+### Step 1: Bring Up Endpoints & Verify `160 ms` RTT + `5%` Loss
+
+```sh node=node-tcp-server title="Configure tcp-server (10.50.0.20/24) & start :9001 sink"
+ip addr flush dev eth0
+ip addr add 10.50.0.20/24 dev eth0
+ip link set eth0 up
+sh -c 'nc -l -p 9001 > /tmp/rx.bin &'
+```
+
+```sh node=node-tcp-client title="Configure tcp-client (10.50.0.10/24) & measure 160ms RTT"
+ip addr flush dev eth0
+ip addr add 10.50.0.10/24 dev eth0
+ip link set eth0 up
+ping -c 4 10.50.0.20
+```
+
+### Step 2: Stream `128 KB` Over `5%` Packet Loss While Recording `.pcap`
+1. Click **Record `.pcap`** on **`link-lossy-wan`** *before* starting the transfer (so `tcpflowy` captures the `SYN` `Window Scale` & `SACK_PERM` options!).
+2. Stream `128 KB` of deterministic data from `tcp-client` to `tcp-server:9001` and inspect live kernel `cwnd` / retransmits (`ss -ti`, or `netstat -x` on **FreeBSD**):
+
+```sh node=node-tcp-client title="Stream 128 KB across 5% loss & inspect kernel TCP cwnd"
+dd if=/dev/zero bs=1024 count=128 2>/dev/null | tr '\0' 'A' | nc -w 5 10.50.0.20 9001
+ss -ti dst 10.50.0.20
+```
+
+```sh node=node-tcp-server title="Verify all 131,072 bytes arrived intact despite 5% wire loss!"
+wc -c /tmp/rx.bin
+```
+
+### Step 3: Dial Loss to `15%` & Witness RTO Exponential Backoff
+Select **`link-lossy-wan`** in the **Link & Wiretap** panel, raise **Packet Loss** from `5%` to **`15%`**, restart the `:9001` sink, and repeat the `128 KB` transfer to contrast Fast Retransmit against multi-second **RTO Exponential Backoff**!
+
+---
+
+## What to Look For in Wireshark & `tcpflowy`
+- **Wireshark Display Filters**: `tcp.analysis.duplicate_ack || tcp.analysis.retransmission` and `tcp.options.wscale.shift`.
+- **In `tcpflowy`'s Packet Ladder**:
+  - **Handshake (`0 → 160 ms`)**: Negotiates `MSS = 1460`, `SACK Permitted`, and `Window Scale = 7` (`×128`).
+  - **`5%` Loss Recovery**: Spot **`3× Dup ACK`** carrying `SACK` blocks immediately triggering **Fast Retransmit** without waiting for RTO—delivering all `131,072` bytes with zero corruption!
